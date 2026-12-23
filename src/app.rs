@@ -9,8 +9,6 @@ use axum::{http::StatusCode, Router};
 use axum_server::tls_rustls::RustlsConfig;
 
 use std::env;
-use std::net::SocketAddr;
-use std::str::FromStr;
 use std::time::Duration;
 use tokio::signal;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -45,35 +43,35 @@ impl App {
     pub fn app_name() -> &'static str {
         env!("CARGO_CRATE_NAME")
     }
-    pub async fn db_init(self) -> Self {
+    async fn db_init(&self) -> Result<(), Box<dyn std::error::Error>> {
         DB().await;
         crate::model::tg::schema::ensure_schema()
             .await
-            .expect("Failed to initialize Telegram database schema");
+            .map_err(|e| format!("Failed to initialize Telegram database schema: {e}"))?;
+        CacheManager::init()
+            .await
+            .map_err(|e| format!("Failed to initialize cache manager: {e}"))?;
         if let Err(error) = stg_download::restore_tasks().await {
             tracing::warn!("无法恢复 TG 下载任务: {}", error);
         }
         if let Err(error) = SysMenuModel::normalize_tg_download_menu().await {
             tracing::warn!("无法归一化 TG 下载菜单: {}", error);
         }
-        CacheManager::init()
-            .await
-            .expect("Failed to initialize cache manager");
-        self.worker_init().await
+        self.worker_init().await;
+        Ok(())
     }
-    pub async fn worker_init(self) -> Self {
+    async fn worker_init(&self) {
         let p = processor_job().await;
         tokio::spawn(async move {
             p.run().await;
         });
         s_sys_job::update_job().await;
-        self
     }
-    pub async fn run() {
+    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let lconfig = APPCOFIG.logger.clone();
 
         let file_appender = tracing_appender::rolling::hourly(lconfig.log_dir, lconfig.file_name);
-        let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+        let (non_blocking, _file_guard) = tracing_appender::non_blocking(file_appender);
 
         let (std_non_blocking, _guard) = tracing_appender::non_blocking(std::io::stdout());
 
@@ -107,10 +105,10 @@ impl App {
                     .event_format(format),
             );
 
-        tracing::subscriber::set_global_default(logger).expect("Unable to set global subscriber");
-        let mut app = App;
-        app = app.db_init().await;
-        let _ = app.start().await;
+        tracing::subscriber::set_global_default(logger)?;
+        App.start()
+            .await
+            .inspect_err(|error| tracing::error!(%error, "Server stopped with an error"))
     }
 
     fn routes(&self) -> Router {
@@ -137,68 +135,48 @@ impl App {
         let serverconfig = APPCOFIG.server.clone();
         let addr = format!("{}:{}", serverconfig.binding, serverconfig.port);
 
-        tracing::info!(
-            "Server is running on {}:{}",
-            serverconfig.host,
-            serverconfig.port
-        );
-        let app = self.routes();
-        let app = self.configure_middlewares(app);
-
-        if serverconfig.ssl.enable {
-            self.start_https_server(app, &addr).await
+        // Hold the actual listener throughout initialization so a second instance
+        // cannot start workers on the same address, even during a slow restore.
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .map_err(|e| format!("Failed to bind to address {addr}: {e}"))?;
+        let tls = if serverconfig.ssl.enable {
+            // The client and server dependencies enable both ring and aws-lc-rs.
+            // Rustls cannot infer a default in this build. Honor an existing one.
+            let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let config = RustlsConfig::from_pem_file(serverconfig.ssl.cert, serverconfig.ssl.key)
+                .await
+                .map_err(|e| format!("Failed to load TLS config for {addr}: {e}"))?;
+            Some(config)
         } else {
-            self.start_http_server(app, &addr).await
+            None
+        };
+        let app = self.configure_middlewares(self.routes());
+        if let Some(config) = tls {
+            let server = axum_server::from_tcp_rustls(listener.into_std()?, config)?;
+            self.db_init().await?;
+            let handle = axum_server::Handle::new();
+            tokio::spawn({
+                let handle = handle.clone();
+                async move {
+                    App::shutdown_signal().await;
+                    handle.graceful_shutdown(Some(Duration::from_secs(30)));
+                }
+            });
+            info!("Starting HTTPS server on {addr}");
+            server
+                .handle(handle)
+                .serve(app.into_make_service())
+                .await
+                .map_err(|e| format!("HTTPS server error on {addr}: {e}"))?;
+        } else {
+            self.db_init().await?;
+            info!("Starting HTTP server on {addr}");
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(App::shutdown_signal())
+                .await
+                .map_err(|e| format!("HTTP server error on {addr}: {e}"))?;
         }
-    }
-
-    async fn start_https_server(
-        &self,
-        app: Router,
-        addr: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let serverconfig = APPCOFIG.server.clone();
-        let config = RustlsConfig::from_pem_file(serverconfig.ssl.cert, serverconfig.ssl.key)
-            .await
-            .map_err(|e| format!("Failed to load TLS config: {}", e))?;
-
-        let socket_addr = SocketAddr::from_str(addr)
-            .map_err(|e| format!("Failed to parse socket address: {}", e))?;
-
-        let handle = axum_server::Handle::new();
-
-        tokio::spawn({
-            let handle = handle.clone();
-            async move {
-                App::shutdown_signal().await;
-                handle.graceful_shutdown(Some(Duration::from_secs(30)));
-            }
-        });
-
-        tracing::info!("Starting HTTPS server on {}", addr);
-        axum_server::bind_rustls(socket_addr, config)
-            .handle(handle)
-            .serve(app.into_make_service())
-            .await
-            .map_err(|e| format!("HTTPS server error: {}", e))?;
-
-        Ok(())
-    }
-
-    async fn start_http_server(
-        &self,
-        app: Router,
-        addr: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("Failed to bind to address: {}", e))?;
-
-        tracing::info!("Starting HTTP server on {}", addr);
-        axum::serve(listener, app.into_make_service())
-            .with_graceful_shutdown(App::shutdown_signal())
-            .await
-            .map_err(|e| format!("HTTP server error: {}", e))?;
 
         Ok(())
     }

@@ -3,7 +3,7 @@
 import argparse
 from contextlib import closing, contextmanager
 from hashlib import sha256
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -12,6 +12,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -43,8 +44,10 @@ def initialize(work, web):
     return db
 
 
-def fetch(port, path):
-    with closing(HTTPConnection('127.0.0.1', port, timeout=5)) as conn:
+def fetch(port, path, tls=None):
+    connection = (HTTPSConnection('127.0.0.1', port, timeout=5, context=tls) if tls
+                  else HTTPConnection('127.0.0.1', port, timeout=5))
+    with closing(connection) as conn:
         conn.request('GET', path)
         response = conn.getresponse()
         if response.status != 200:
@@ -52,27 +55,55 @@ def fetch(port, path):
         return response.read()
 
 
-@contextmanager
-def server(binary, work, db):
+def server_env(work, db, port, https=False):
     config = (ROOT / 'config/lowmem.yaml').read_text(encoding='utf-8')
     if not all(field in config for field in (
         '  binding: 127.0.0.1\n', '  port: 5001\n', 'TGDOWN_DATABASE_URL', 'TGDOWN_JWT_SECRET',
     )):
         raise RuntimeError('Review the lowmem configuration before using this isolated test')
+    if https:
+        original = "ssl: { enable: false, key: '', cert: '' }"
+        assert original in config
+        config = config.replace(original, "ssl: { enable: true, key: 'key.pem', cert: 'cert.pem' }")
+    config = config.replace(':5001', f':{port}').replace('  port: 5001\n', f'  port: {port}\n')
+    (work / 'config/smoke.yaml').write_text(config, encoding='utf-8')
+    return dict(PATH=os.environ['PATH'], HOME=str(work), environment='smoke',
+               TGDOWN_DATABASE_URL=f'sqlite://{db}', TGDOWN_JWT_SECRET=secrets.token_hex(32),
+               TOKIO_WORKER_THREADS='1')
+
+
+def check_failed_startup(binary, work, db, conn):
+    def fails(port, https, message):
+        attempt = subprocess.run([binary], cwd=work, env=server_env(work, db, port, https),
+                                 capture_output=True, timeout=15, text=True)
+        output = attempt.stdout + attempt.stderr
+        assert attempt.returncode > 0 and message in output and f'127.0.0.1:{port}' in output, output
+        assert 'Starting HTTP' not in output
+        assert not conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'tg_%'").fetchall()
+        assert not conn.execute('SELECT id FROM sys_menu').fetchall()
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        sock.listen()
+        port = sock.getsockname()[1]
+        for https in (False, True):
+            fails(port, https, 'Failed to bind to address')
+    fails(port, True, 'Failed to load TLS config')
+    print('PASS  HTTP/HTTPS port conflicts and missing TLS files exit nonzero before database setup')
+
+
+@contextmanager
+def server(binary, work, db, tls=None):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    config = config.replace(':5001', f':{port}').replace('  port: 5001\n', f'  port: {port}\n')
-    (work / 'config/smoke.yaml').write_text(config, encoding='utf-8')
-    env = dict(PATH=os.environ['PATH'], HOME=str(work), environment='smoke',
-               TGDOWN_DATABASE_URL=f'sqlite://{db}', TGDOWN_JWT_SECRET=secrets.token_hex(32),
-               TOKIO_WORKER_THREADS='1')
+    env = server_env(work, db, port, tls is not None)
     proc = subprocess.Popen([binary], cwd=work, env=env, stdout=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 20
         while proc.poll() is None:
             try:
-                page = fetch(port, '/')
+                page = fetch(port, '/', tls)
                 break
             except ConnectionRefusedError:
                 if time.monotonic() >= deadline:
@@ -81,7 +112,7 @@ def server(binary, work, db):
         else:
             raise RuntimeError(f'Server exited during startup with code {proc.returncode}')
         assert page == (work / 'data/web/index.html').read_bytes()
-        captcha = json.loads(fetch(port, '/api/sys/auth/get_captcha?client_id=tg-smoke'))['data']
+        captcha = json.loads(fetch(port, '/api/sys/auth/get_captcha?client_id=tg-smoke', tls))['data']
         assert captcha['captcha_on_off'] is True and captcha['img'] and captcha['uuid']
         yield port
         assert proc.poll() is None, 'Server exited during the test'
@@ -150,10 +181,19 @@ def pending_long_name(work):
 def run(binary, web, work):
     db = initialize(work, web)
     with closing(sqlite3.connect(db)) as conn:
+        check_failed_startup(binary, work, db, conn)
         with server(binary, work, db):
             menus = check_schema(conn)
             assert snapshots(conn) == {}
         print('PASS 1  Empty SQLite startup, TG tables, menus, web index and captcha')
+        if shutil.which('openssl'):
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
+                            '-out', 'cert.pem', '-keyout', 'key.pem'],
+                           cwd=work, check=True, capture_output=True, timeout=15)
+            with server(binary, work, db, ssl.create_default_context(cafile=work / 'cert.pem')):
+                assert menus == check_schema(conn) and snapshots(conn) == {}
+            print('PASS  HTTPS startup, trusted local certificate and graceful shutdown')
         good, missing = frozen_task(1), frozen_task(2)
         long_name, long_source = pending_long_name(work)
         source = work / good['records'][0]['local_path']
