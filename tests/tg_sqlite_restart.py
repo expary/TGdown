@@ -160,6 +160,78 @@ def snapshots(conn):
         'SELECT task_id,snapshot_json FROM tg_download_task_state')}
 
 
+def check_copy_recovery(binary, work, db, conn):
+    def cycle(seeds):
+        with conn:
+            conn.executemany('INSERT OR REPLACE INTO tg_download_task_state(task_id,snapshot_json) VALUES (?,?)',
+                             [(key, json.dumps(snapshot)) for key, snapshot in seeds.items()])
+        with server(binary, work, db):
+            deadline = time.monotonic() + 15
+            while True:
+                rows = snapshots(conn)
+                if all(rows[key]['task']['status'] in ('completed', 'error') for key in seeds):
+                    return rows
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Template recovery did not finish')
+                time.sleep(0.1)
+
+    seeds = {key: frozen_task(key) for key in range(11, 20)}
+    outputs = {}
+    for key, snapshot in seeds.items():
+        snapshot['task']['rules'].update(filename_mode='template', filename_template='copy-{original_filename}')
+        if key == 18:
+            snapshot['task']['rules']['checksum_mode'] = 'sha256'
+        source = work / snapshot['records'][0]['local_path']
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'test')
+        outputs[key] = source.parent / f'processed/{key}/21/copy-sample.bin'
+
+    # Simulate interruption after the journal write but before the cursor commit.
+    initial = cycle(seeds)
+    for key, snapshot in seeds.items():
+        assert initial[key]['task']['status'] == 'completed'
+        snapshot['records'] = initial[key]['records']
+        assert work / snapshot['records'][0]['processed_path'] == outputs[key]
+        assert outputs[key].read_bytes() == b'test'
+    untouched = outputs[11].stat().st_mtime_ns
+    outputs[12].unlink()
+    outputs[13].unlink()
+    seeds[13]['records'][0]['processed_path'] = None
+    (work / seeds[14]['records'][0]['local_path']).unlink()
+    outputs[15].write_bytes(b'')
+    outputs[16].write_bytes(b'te')
+    outputs[17].unlink()
+    outputs[17].mkdir()  # Block atomic replacement. Do not remove existing directories.
+    outputs[18].write_bytes(b'xxxx')
+    outputs[19].unlink()
+    seeds[19]['records'][0]['processed_path'] = seeds[19]['records'][0]['local_path']
+    recovered = cycle(seeds)
+    for key in seeds:
+        row = recovered[key]
+        if key in (14, 17):
+            assert row['task']['status'] == 'error' and '消息 21' in row['task']['error']
+            assert row['last_scanned_message_id'] == 15 and row['pending_scan_through'] == 25
+            continue
+        assert row['task']['status'] == 'completed', row['task'].get('error')
+        assert row['last_scanned_message_id'] == 25 and row.get('pending_scan_through') is None
+        assert work / row['records'][0]['processed_path'] == outputs[key]
+        assert outputs[key].read_bytes() == (work / row['records'][0]['local_path']).read_bytes() == b'test'
+    assert outputs[11].stat().st_mtime_ns == untouched
+    assert outputs[14].read_bytes() == b'test'
+    assert recovered[18]['records'][0]['checksum'] == sha256(b'test').hexdigest()
+    assert list(outputs[17].parent.iterdir()) == [outputs[17]]
+    outputs[17].rmdir()
+    retry = recovered[17]
+    retry['task']['status'] = 'running'
+    finished = cycle({17: retry})
+    assert finished[17]['task']['status'] == 'completed' and outputs[17].read_bytes() == b'test'
+    assert finished[17]['last_scanned_message_id'] == 25 and finished[17].get('pending_scan_through') is None
+    outputs[12].unlink()
+    with server(binary, work, db):
+        assert snapshots(conn) == finished and not outputs[12].exists()
+    print('PASS  Template outputs validated, failed rebuild retried, completed history left alone')
+
+
 def pending_long_name(work):
     # Reuse a complete local file without a Telegram login. Include the message
     # prefix in the length check and retain the full original name in the task.
@@ -244,6 +316,7 @@ def run(binary, web, work):
         print('PASS  Group snapshots (empty and populated) and avatar survived restarts')
         assert snapshots(conn) == rows and source.read_bytes() == b'test'
         assert long_source.read_bytes() == processed.read_bytes() == b'long'
+        check_copy_recovery(binary, work, db, conn)
         assert conn.execute('PRAGMA integrity_check').fetchone() == ('ok',)
         print('PASS 3  Stable snapshots, file bytes, deduplication counts, menus and SQLite integrity')
 

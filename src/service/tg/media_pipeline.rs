@@ -50,7 +50,11 @@ pub(super) fn needs_preview(record: &TgDownloadRecord, rules: &TgTemplateRules) 
 pub(super) fn needs_processing(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
     record.processed_path.is_none()
         && record.local_path.is_some()
-        && rules.publish_mode == "none"
+        && requires_local_copy(record, rules)
+}
+
+pub(super) fn requires_local_copy(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
+    rules.publish_mode == "none"
         && (rules.filename_mode == "template"
             || rules.checksum_mode != "none"
             || (record.media_type == "image" && rules.image_format != "original")
@@ -233,7 +237,14 @@ fn rendered_file_name(
     } else {
         record.original_file_name.clone()
     };
-    sanitized_name(&name)
+    let mut file_name = sanitized_name(&name);
+    if record.media_type == "image" && task.rules.image_format != "original" {
+        file_name = Path::new(&file_name)
+            .with_extension(&task.rules.image_format)
+            .to_string_lossy()
+            .into_owned();
+    }
+    bounded_file_name(file_name)
 }
 
 fn processed_file_path(task_id: i64, record: &TgDownloadRecord, file_name: &str) -> PathBuf {
@@ -247,26 +258,75 @@ fn processed_file_path(task_id: i64, record: &TgDownloadRecord, file_name: &str)
         .join(file_name)
 }
 
-/// The checksum marker is a transform of the immutable downloaded source.
-/// Rebuilding a processed copy for each retry keeps it idempotent.
-fn prepare_processed_copy(source: &Path, destination: &Path) -> Result<()> {
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
+fn checksum_algorithm(rules: &TgTemplateRules) -> &str {
+    match rules.checksum_mode.as_str() {
+        "md5" | "sha256" => &rules.checksum_mode,
+        "record" => &rules.checksum,
+        _ => "none",
     }
-    if source == destination {
-        return Ok(());
+}
+
+// The album position and count are part of the filename template. Recompute
+// from the original group, never follow a destination supplied by the snapshot.
+pub(super) fn valid_local_copy(
+    task: &TgDownloadTask,
+    record: &TgDownloadRecord,
+    batch: &[TgDownloadRecord],
+    source: &Path,
+    check_digest: bool,
+) -> Result<bool> {
+    let name = rendered_file_name(task, record, batch);
+    let expected = processed_file_path(task.task_id, record, &name);
+    if record.processed_path.as_deref().map(Path::new) != Some(&expected) {
+        return Ok(false);
     }
-    let sequence = PROCESSED_COPY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = destination.with_file_name(format!(
-        ".tgdown-copy-{}-{sequence}.part",
-        std::process::id()
-    ));
-    match std::fs::copy(source, &temporary).and_then(|_| std::fs::rename(&temporary, destination)) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = std::fs::remove_file(&temporary);
-            Err(error.into())
+    let rules = &task.rules;
+    let algorithm = checksum_algorithm(rules);
+    let transformed = (record.media_type == "video" && rules.video_mode != "original")
+        || (record.media_type == "image" && rules.image_format != "original");
+    let size = if transformed {
+        None
+    } else {
+        let extra = if rules.checksum_rewrite && algorithm != "none" {
+            checksum_marker(record.message_id).len() as u64
+        } else {
+            0
+        };
+        Some(std::fs::metadata(source)?.len() + extra)
+    };
+    if !super::stg_download::file_complete(&expected, size) {
+        return Ok(false);
+    }
+    // Only re-read a saved digest on recovery. New output was just hashed
+    // before renaming, and the final cursor check should stay metadata-only.
+    Ok(algorithm == "none"
+        || (record.checksum_algorithm.as_deref() == Some(algorithm)
+            && record.checksum.is_some()
+            && (!check_digest || calculate_checksum(&expected, algorithm)? == record.checksum)))
+}
+
+// Every transform, including FFmpeg, finishes in a sibling file. A failed
+// retry must leave the last completed output and the original unchanged.
+struct PendingCopy(PathBuf);
+
+impl PendingCopy {
+    fn new(destination: &Path, video: bool) -> Result<Self> {
+        let sequence = PROCESSED_COPY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut path = destination.with_file_name(format!(
+            ".tgdown-copy-{}-{sequence}.part",
+            std::process::id()
+        ));
+        if let Some(extension) = destination.extension().filter(|_| video) {
+            path.add_extension(extension);
         }
+        std::fs::File::create_new(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PendingCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -575,6 +635,10 @@ fn calculate_checksum(path: &Path, algorithm: &str) -> Result<Option<String>> {
     }
 }
 
+fn checksum_marker(message_id: i32) -> String {
+    format!("\nTGdown-checksum-rewrite:{message_id}\n")
+}
+
 /// Change the hash of a processed copy while leaving the original downloaded
 /// file untouched. Most Telegram media formats tolerate trailing bytes, and a
 /// fixed marker keeps this operation local and deterministic for retries.
@@ -583,7 +647,7 @@ fn rewrite_checksum_marker(path: &Path, message_id: i32) -> Result<()> {
         .append(true)
         .open(path)
         .map_err(|error| pipeline_error(format!("打开校验和修改副本失败: {error}")))?;
-    file.write_all(format!("\nTGdown-checksum-rewrite:{message_id}\n").as_bytes())
+    file.write_all(checksum_marker(message_id).as_bytes())
         .map_err(|error| pipeline_error(format!("写入校验和修改标记失败: {error}")))?;
     file.flush()
         .map_err(|error| pipeline_error(format!("刷新校验和修改副本失败: {error}")))?;
@@ -610,28 +674,11 @@ async fn prepare_media(
             continue;
         }
         let source = super::stg_download::verified_source(task, record)?;
-        let mut file_name = rendered_file_name(task, record, records);
-        if record.media_type == "image" && task.rules.image_format != "original" {
-            file_name = Path::new(&file_name)
-                .with_extension(&task.rules.image_format)
-                .to_string_lossy()
-                .into_owned();
-        }
-        let file_name = bounded_file_name(file_name);
+        let file_name = rendered_file_name(task, record, records);
         let destination = processed_file_path(task.task_id, record, &file_name);
-        if let Some(parent) = destination.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let checksum_algorithm = match task.rules.checksum_mode.as_str() {
-            "md5" | "sha256" => task.rules.checksum_mode.as_str(),
-            "record" => task.rules.checksum.as_str(),
-            _ => "none",
-        };
-        let rewrite_checksum = task.rules.checksum_rewrite && checksum_algorithm != "none";
-        let video = record.media_type == "video" && task.rules.video_mode != "original";
-        if video {
-            process_video(&source, &destination, task).await?;
-        }
+        let checksum_algorithm = checksum_algorithm(rules);
+        let rewrite_checksum = rules.checksum_rewrite && checksum_algorithm != "none";
+        let video = record.media_type == "video" && rules.video_mode != "original";
         let image =
             (record.media_type == "image" && task.rules.image_format != "original").then(|| {
                 (
@@ -642,20 +689,39 @@ async fn prepare_media(
             });
         let algorithm = checksum_algorithm.to_owned();
         let message_id = record.message_id;
-        let (destination, checksum) = media_io(move || {
-            if let Some((width, format, quality)) = image {
-                convert_image(&source, &destination, width, &format, quality)?;
-            } else if !video {
-                // Always recreate derived output; retries must not reuse partial files.
-                prepare_processed_copy(&source, &destination)?;
+        let (destination, checksum) = async {
+            if let Some(parent) = destination.parent() {
+                tokio::fs::create_dir_all(parent).await?;
             }
-            if rewrite_checksum && source != destination {
-                rewrite_checksum_marker(&destination, message_id)?;
+            let temporary = PendingCopy::new(&destination, video)?;
+            if video {
+                process_video(&source, &temporary.0, task).await?;
             }
-            let checksum = calculate_checksum(&destination, &algorithm)?;
-            Ok((destination, checksum))
-        })
-        .await?;
+            media_io(move || {
+                let path = &temporary.0;
+                if let Some((width, format, quality)) = image {
+                    convert_image(&source, path, width, &format, quality)?;
+                } else if !video {
+                    std::fs::copy(&source, path)?;
+                }
+                if !super::stg_download::file_complete(path, None) {
+                    return Err(pipeline_error("处理副本为空"));
+                }
+                if rewrite_checksum {
+                    rewrite_checksum_marker(path, message_id)?;
+                }
+                let checksum = calculate_checksum(path, &algorithm)?;
+                std::fs::rename(path, &destination)?;
+                Ok((destination, checksum))
+            })
+            .await
+        }
+        .await
+        .map_err(|error: Error| {
+            pipeline_error(format!(
+                "消息 {message_id} 的处理副本生成失败，已保留进度: {error}"
+            ))
+        })?;
         prepared.push(PreparedMedia {
             message_id: record.message_id,
             processed_path: destination,
@@ -1857,10 +1923,9 @@ async fn publish_prepared(
 #[cfg(test)]
 mod tests {
     use super::{
-        cover_canvas_size, prepare_processed_copy, process_hashtags, rewrite_checksum_marker,
-        sample_video_timestamps, sanitized_name, valid_bot_api_url,
+        cover_canvas_size, process_hashtags, sample_video_timestamps, sanitized_name,
+        valid_bot_api_url,
     };
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn optional_nice_preserves_ffmpeg_arguments_and_handles_missing_utility() {
@@ -1884,41 +1949,6 @@ mod tests {
     fn file_names_cannot_escape_the_media_directory() {
         assert_eq!(sanitized_name("../folder/video.mp4"), "_folder_video.mp4");
         assert_eq!(sanitized_name("  "), "media.bin");
-    }
-
-    #[test]
-    fn checksum_rewrite_rebuilds_from_source_on_every_attempt() {
-        let directory = std::env::temp_dir().join(format!(
-            "tgdown-rewrite-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let source = directory.join("source.bin");
-        let destination = directory.join("processed.bin");
-        std::fs::write(&source, b"original").unwrap();
-
-        prepare_processed_copy(&source, &destination).unwrap();
-        rewrite_checksum_marker(&destination, 42).unwrap();
-        let first = std::fs::read(&destination).unwrap();
-        prepare_processed_copy(&source, &destination).unwrap();
-        rewrite_checksum_marker(&destination, 42).unwrap();
-        let second = std::fs::read(&destination).unwrap();
-
-        assert_eq!(std::fs::read(source).unwrap(), b"original");
-        assert_eq!(first, second);
-        let marker = b"TGdown-checksum-rewrite:42";
-        assert_eq!(
-            second
-                .windows(marker.len())
-                .filter(|window| *window == marker)
-                .count(),
-            1
-        );
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2202,6 +2232,36 @@ mod delivery_tests {
                 .unwrap()
                 .count(),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn checksum_rewrite_rebuilds_from_source_on_every_attempt() {
+        let dir = TempDir::new();
+        let mut task = filter_task();
+        task.rules.checksum_mode = "sha256".into();
+        task.rules.checksum_rewrite = true;
+        let mut batch = [file_record(&dir, 42, "file")];
+        let source = PathBuf::from(batch[0].local_path.as_ref().unwrap());
+        let media = prepare_media(&task, &batch).await.unwrap();
+        let destination = &media[0].processed_path;
+        let first = std::fs::read(destination).unwrap();
+        record_prepared(&mut batch, &media, &task.rules).unwrap();
+        assert!(valid_local_copy(&task, &batch[0], &batch, &source, true).unwrap());
+        std::fs::write(destination, vec![0; first.len()]).unwrap();
+        assert!(!valid_local_copy(&task, &batch[0], &batch, &source, true).unwrap());
+        batch[0].processed_path = None;
+        prepare_media(&task, &batch).await.unwrap();
+        let second = std::fs::read(destination).unwrap();
+        assert_eq!(std::fs::read(source).unwrap(), b"fixture");
+        assert_eq!(first, second);
+        let marker = b"TGdown-checksum-rewrite:42";
+        assert_eq!(
+            second
+                .windows(marker.len())
+                .filter(|window| *window == marker)
+                .count(),
+            1
         );
     }
 
