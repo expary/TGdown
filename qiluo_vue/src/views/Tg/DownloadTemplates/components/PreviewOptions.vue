@@ -1,0 +1,162 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  ElDivider,
+  ElInputNumber,
+  ElMessage,
+  ElOption,
+  ElRadio,
+  ElRadioGroup,
+  ElSelect
+} from 'element-plus'
+import { GetTgAccountList } from '@/api/tgaccount'
+import { GetTgGroups } from '@/api/tglogin'
+import type { TgAccountType } from '@/api/tgaccount'
+import type { TgChatItem } from '@/api/tglogin'
+import type { TgTemplateRules } from '@/api/tgdownload'
+
+const rules = defineModel<TgTemplateRules>({ required: true })
+let active = true
+const tgAccounts = ref<TgAccountType[]>([])
+const previewGroups = ref<TgChatItem[]>([])
+const previewGroupsLoading = ref(false)
+let previewGroupsGeneration = 0
+const loadPreviewAccounts = async () => {
+  try {
+    const res = await GetTgAccountList({
+      page_num: 1,
+      page_size: 100,
+      account_type: 'tg',
+      status: '0'
+    })
+    if (active) tgAccounts.value = res.data?.list || []
+  } catch (e: any) {
+    if (!active) return
+    ElMessage.error(e?.response?.data?.message || e?.message || '加载发送账号失败')
+  }
+}
+const loadPreviewGroups = async () => {
+  const generation = ++previewGroupsGeneration
+  const currentRules = rules.value
+  const accountId = currentRules.preview_account_id
+  previewGroups.value = []
+  previewGroupsLoading.value = false
+  if (!active || !accountId) return
+  const isCurrent = () =>
+    generation === previewGroupsGeneration &&
+    active &&
+    currentRules === rules.value &&
+    accountId === rules.value.preview_account_id
+  previewGroupsLoading.value = true
+  try {
+    const res = await GetTgGroups({ id: accountId })
+    if (!isCurrent()) return
+    previewGroups.value = res.data || []
+  } catch (e: any) {
+    if (!isCurrent()) return
+    ElMessage.error(e?.response?.data?.message || e?.message || '加载发送群组失败')
+  } finally {
+    if (isCurrent()) previewGroupsLoading.value = false
+  }
+}
+const handlePreviewAccountChange = () => {
+  rules.value.preview_target_chat_id = null
+  rules.value.preview_target_chat_type = null
+}
+const previewTargetKey = computed({
+  get: () =>
+    rules.value.preview_target_chat_id && rules.value.preview_target_chat_type
+      ? [rules.value.preview_target_chat_id, rules.value.preview_target_chat_type].join(':')
+      : '',
+  set: (value: string) => {
+    const [id, type] = value.split(':')
+    rules.value.preview_target_chat_id = id || null
+    rules.value.preview_target_chat_type =
+      type === 'group' || type === 'supergroup' || type === 'channel' ? type : null
+  }
+})
+watch([rules, () => rules.value.preview_account_id], loadPreviewGroups, { immediate: true })
+onMounted(loadPreviewAccounts)
+onBeforeUnmount(() => {
+  active = false
+  previewGroupsGeneration++
+})
+</script>
+
+<template>
+  <ElDivider content-position="left">视频预览</ElDivider>
+  <div class="tg-template__field"
+    ><span>预览视频时长（秒）</span
+    ><ElInputNumber
+      v-model="rules.preview_duration_secs"
+      :min="1"
+      :max="3600"
+      controls-position="right"
+      :precision="0" /></div
+  ><div class="tg-template__field"
+    ><span>预览取帧方式</span
+    ><ElRadioGroup v-model="rules.frame_mode"
+      ><ElRadio value="count">按数量均匀分段</ElRadio
+      ><ElRadio value="interval">按固定间隔</ElRadio></ElRadioGroup
+    ></div
+  ><div v-if="rules.frame_mode === 'count'" class="tg-template__field"
+    ><span>预览取帧数量</span
+    ><ElInputNumber
+      v-model="rules.preview_frame_count"
+      :min="1"
+      :max="12"
+      controls-position="right"
+      :precision="0"
+    /><span class="tg-template__hint">例如 9 分钟视频取 9 帧，会按时间均匀分段抽取。</span></div
+  ><div v-else class="tg-template__field"
+    ><span>取帧间隔（秒）</span
+    ><ElInputNumber
+      v-model="rules.frame_interval_secs"
+      :min="1"
+      :max="3600"
+      controls-position="right"
+      :precision="0"
+    /><span class="tg-template__hint">例如设置 60，表示每 60 秒取一帧。</span></div
+  ><div class="tg-template__field"
+    ><span>{{ rules.upload_mode === 'bot' ? '查询群组的账号' : '发送账号' }}</span
+    ><ElSelect
+      v-model="rules.preview_account_id"
+      placeholder="选择已登录 TG 账号"
+      @change="handlePreviewAccountChange"
+      ><ElOption
+        v-for="account in tgAccounts"
+        :key="account.id"
+        :label="account.name"
+        :value="account.id" /></ElSelect></div
+  ><div class="tg-template__field"
+    ><span>发送群组或频道</span
+    ><ElSelect
+      v-model="previewTargetKey"
+      :loading="previewGroupsLoading"
+      placeholder="先选择发送账号"
+      ><ElOption
+        v-for="group in previewGroups"
+        :key="group.peer_id + ':' + group.chat_type"
+        :label="group.title || group.username || group.peer_id"
+        :value="group.peer_id + ':' + group.chat_type" /></ElSelect
+    ><span class="tg-template__hint">{{
+      rules.upload_mode === 'bot'
+        ? '使用任务选择的机器人发送，请确认机器人在预览目标有发言权限。'
+        : '列表来自所选发送账号已加入的群组和频道。'
+    }}</span></div
+  ><div class="tg-template__field"
+    ><span>预览文案</span
+    ><ElSelect v-model="rules.preview_caption_mode"
+      ><ElOption label="使用发布文案" value="original" /><ElOption
+        label="不附带文案"
+        value="none" /></ElSelect></div
+  ><div class="tg-template__field"
+    ><span>预览发送间隔（秒）</span
+    ><ElInputNumber
+      v-model="rules.preview_send_interval_secs"
+      :min="1"
+      :max="3600"
+      controls-position="right"
+      :precision="0"
+  /></div>
+</template>

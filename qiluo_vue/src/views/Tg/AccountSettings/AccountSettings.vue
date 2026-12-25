@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElSkeleton, ElTabPane, ElTabs } from 'element-plus'
 
-const activeTab = ref('app')
+const route = useRoute()
+const activeTab = ref(route.query.tab === 'account' ? 'account' : 'app')
 
 const panels = {
   app: defineAsyncComponent({

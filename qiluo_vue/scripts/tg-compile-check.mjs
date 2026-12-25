@@ -1,5 +1,5 @@
 import { readdirSync } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import vue from '@vitejs/plugin-vue'
@@ -16,9 +16,9 @@ const files = (directory) =>
 const views = files(tgViews).filter((path) => path.endsWith('.vue'))
 const entries = [...views, ...tgApis.map((directory) => resolve(directory, 'index.ts'))]
 const isTgModule = (path) => {
-  const clean = path.split('?')[0]
+  const clean = normalize(path.split('?')[0])
   return [tgViews, ...tgApis].some(
-    (directory) => clean === directory || clean.startsWith(directory + '/')
+    (directory) => clean === directory || clean.startsWith(directory + sep)
   )
 }
 const external = (id, importer) => {

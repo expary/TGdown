@@ -100,7 +100,12 @@ fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[T
     });
     if sending && (interrupted || pending) {
         task.status = "error".into();
-        task.error = Some("发布或预览进度未完成，请先核对目标群组，再手动继续".into());
+        let message = if task.rules.publish_mode == "forward" {
+            "转发进度未完成，请先核对转发目标，再手动继续"
+        } else {
+            "发布或预览进度未完成，请先核对目标群组，再手动继续"
+        };
+        task.error = Some(message.into());
     } else if pause_requested || task.status == "pausing" {
         task.status = "paused".into();
     } else if interrupted {
@@ -1685,16 +1690,37 @@ fn transfer_pending(record: &TgDownloadRecord) -> bool {
     matches!(record.status.as_str(), "pending" | "downloading" | "failed")
 }
 
+// 同一会话内转发时，下一次增量扫描会再次读到本任务发出的消息。
+// 回执只在目标会话内有效。用本批 ID 做索引，额外内存不随监听历史增长。
+fn skip_own_forwards(state: &DownloadTaskState, items: &mut Vec<TgMediaItem>) {
+    let task = &state.task;
+    if items.is_empty()
+        || !task.monitor
+        || task.rules.publish_mode != "forward"
+        || task.target_chat_id.as_deref().and_then(|id| id.parse().ok()) != Some(task.peer_id)
+    {
+        return;
+    }
+    let mut pending: HashSet<_> = items.iter().map(|item| item.message_id).collect();
+    for record in state.records.iter() {
+        for id in &record.published_message_ids {
+            pending.remove(id);
+        }
+    }
+    items.retain(|item| pending.contains(&item.message_id));
+}
+
 // Freeze the whole selection before starting transfers. A fresh newest-first
 // query on resume could displace an unfinished item or split its album.
 fn stage_downloads(
     state: &mut DownloadTaskState,
-    items: Vec<TgMediaItem>,
+    mut items: Vec<TgMediaItem>,
     scanned_through: Option<i32>,
 ) -> Result<Vec<usize>> {
     if state.pending_scan_through.is_some() && !items.is_empty() {
         return Err(Error::Message("上一批下载尚未完成，已保留原进度".into()));
     }
+    skip_own_forwards(state, &mut items);
     if !items.is_empty() {
         let through =
             scanned_through.ok_or_else(|| Error::Message("扫描结果缺少消息游标".into()))?;
@@ -3430,6 +3456,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn monitored_forward_skips_its_own_receipts_only_in_the_destination_chat() {
+        let mut state = running_state();
+        state.task.rules.publish_mode = "forward".into();
+        state.task.target_chat_id = Some(state.task.peer_id.to_string());
+        state.records = Arc::new(vec![download_record(12, None, "message", vec![16])]);
+        state.record_positions.insert(12, 0);
+        state.next_record_id = 2;
+        state.task.target_count = 1;
+        let mut other = super::restore_snapshot(state.snapshot());
+        other.task.target_chat_id = Some((state.task.peer_id - 1).to_string());
+        let items = vec![media_item(16, "copy"), media_item(17, "new")];
+        super::stage_downloads(&mut other, items.clone(), Some(17)).unwrap();
+        assert_eq!(other.task.target_count, 3);
+
+        super::stage_downloads(&mut state, items, Some(17)).unwrap();
+        assert_eq!(state.task.target_count, 2);
+        assert_eq!(state.records[1].message_id, 17);
+        assert_eq!(state.pending_scan_through, Some(17));
+    }
+
+    #[test]
     fn staged_forward_counts_once_and_restarts_with_outstanding_receipts_only() {
         let mut state = running_state();
         state.task.rules.publish_mode = "forward".into();
@@ -3448,6 +3495,7 @@ pub(super) mod tests {
             .push(999);
         let mut recovered = super::restore_snapshot(state.snapshot());
         assert_eq!(recovered.task.status, "error");
+        assert!(recovered.task.error.as_deref().unwrap().contains("转发目标"));
         assert!(!super::can_start(&recovered));
         assert!(super::stage_downloads(&mut recovered, Vec::new(), Some(17))
             .unwrap()

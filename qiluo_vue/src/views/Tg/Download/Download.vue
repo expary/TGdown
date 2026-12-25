@@ -1,14 +1,5 @@
 <script setup lang="tsx">
-import {
-  computed,
-  onActivated,
-  onDeactivated,
-  onMounted,
-  onUnmounted,
-  ref,
-  shallowRef,
-  watch
-} from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ElAlert,
@@ -28,6 +19,8 @@ import {
 } from 'element-plus'
 import { ContentWrap } from '@/components/ContentWrap'
 import TransferProgress from './components/TransferProgress.vue'
+import { useTaskDetail } from './useTaskDetail'
+import { modeLabel, rangeLabel, taskMode, usesHistoryCount } from '../task-mode'
 import { BaseButton } from '@/components/Button'
 import { GetTgAccountList } from '@/api/tgaccount'
 import type { TgAccountType } from '@/api/tgaccount'
@@ -38,13 +31,12 @@ import type { TgBotChatType } from '@/api/tgbotchat'
 import {
   CreateTgDownloadTask,
   DeleteTgDownloadTask,
-  GetTgDownloadTaskDetail,
   GetTgDownloadTasks,
   PauseTgDownloadTask,
   ResumeTgDownloadTask,
   GetTgDownloadTemplates
 } from '@/api/tgdownload'
-import type { TgDownloadRecord, TgDownloadTask, TgDownloadTemplate } from '@/api/tgdownload'
+import type { TgDownloadTask, TgDownloadTemplate } from '@/api/tgdownload'
 
 const accounts = ref<TgAccountType[]>([])
 const router = useRouter()
@@ -53,7 +45,11 @@ const loading = ref(false)
 const accountsError = ref('')
 const tasksError = ref('')
 const templatesError = ref('')
-const error = computed(() => accountsError.value || tasksError.value || templatesError.value)
+const taskSetupError = computed(() => accountsError.value || templatesError.value)
+const error = computed(() => tasksError.value || taskSetupError.value)
+const needsTgAccount = computed(
+  () => !loading.value && !accountsError.value && !accounts.value.length
+)
 const taskDialogVisible = ref(false)
 const taskDialogInitializing = ref(false)
 const taskAccountId = ref('')
@@ -73,12 +69,27 @@ const tasksLoading = ref(false)
 const tasks = ref<TgDownloadTask[]>([])
 const deletingTask = ref<string | null>(null)
 const taskActionId = ref<string | null>(null)
-const detailDialogVisible = ref(false)
-const detailLoading = ref(false)
-const detailTask = ref<TgDownloadTask | null>(null)
-// Detail rows are read-only snapshots, replaced as a whole by each response.
-const detailRecords = shallowRef<TgDownloadRecord[]>([])
-const detailRelationFilter = ref<{ type: 'album' | 'reply'; value: string | number } | null>(null)
+const {
+  detailDialogVisible,
+  detailLoading,
+  detailError,
+  detailTask,
+  detailRecords,
+  detailRelationFilter,
+  detailIsForward,
+  forwardedCount,
+  albumGroups,
+  replyRelations,
+  visibleDetailRecords,
+  filterByAlbum,
+  filterByReply,
+  replyTargetExists,
+  albumGroupSize,
+  openTaskDetail,
+  refreshTaskDetail,
+  publishReceiptLabel,
+  recordStatus
+} = useTaskDetail()
 const avatarCache = new Map<string, string>()
 const pendingGroups = new Map<string, ReturnType<typeof GetTgGroups>>()
 const pendingAvatars = new Map<string, ReturnType<typeof GetTgGroupAvatar>>()
@@ -90,7 +101,6 @@ let taskDialogGeneration = 0
 let taskGroupsGeneration = 0
 let uploadGroupsGeneration = 0
 let targetChatsGeneration = 0
-let detailGeneration = 0
 let taskPollTimer: number | undefined
 
 const taskSelectedGroup = computed(() => {
@@ -109,24 +119,29 @@ const targetChatsLoading = ref(false)
 const selectedTemplate = computed(() =>
   templates.value.find((template) => template.id === selectedTemplateId.value)
 )
-const templatePublishes = computed(
+const templateMissing = computed(() => Boolean(selectedTemplateId.value && !selectedTemplate.value))
+const templateRules = computed(() => selectedTemplate.value?.rules)
+const selectedMode = computed(() => taskMode(templateRules.value))
+const isForwardMode = computed(() => selectedMode.value === 'forward')
+const forwardsToSource = computed(
   () =>
-    selectedTemplate.value?.rules?.publish_mode !== undefined &&
-    selectedTemplate.value.rules.publish_mode !== 'none'
+    isForwardMode.value &&
+    Boolean(taskSelectedGroup.value) &&
+    taskSelectedGroup.value?.peer_id === targetSelectedGroup.value?.peer_id
 )
-const templateNeedsUpload = computed(
-  () => templatePublishes.value || Boolean(selectedTemplate.value?.rules?.preview_enabled)
+const needsTarget = computed(() => (templateRules.value?.publish_mode ?? 'none') !== 'none')
+const needsSender = computed(() => selectedMode.value !== 'download')
+const usesAccountSender = computed(
+  () => isForwardMode.value || templateRules.value?.upload_mode !== 'bot'
 )
-const taskMonitors = computed(() => selectedTemplate.value?.rules?.download_mode !== 'history')
+const taskMonitors = computed(() => templateRules.value?.download_mode !== 'history')
+const showHistoryCount = computed(() => usesHistoryCount(templateRules.value))
 const taskModeDescription = computed(() => {
-  if (!taskMonitors.value) return '仅下载历史媒体，处理完成后结束，不持续监听新媒体。'
-  if (selectedTemplate.value?.rules?.download_mode === 'monitor') {
-    return '仅监听新媒体，每 15 秒检查一次；点击任务上的“暂停”可停止。'
-  }
-  return '先回溯历史媒体，再持续监听新媒体，每 15 秒检查一次；点击任务上的“暂停”可停止。'
+  const range = rangeLabel(templateRules.value, taskLimit.value || 0)
+  const ending = taskMonitors.value ? '每 15 秒检查一次' : '处理完成后结束'
+  return `${modeLabel(templateRules.value)} · ${range}，${ending}。`
 })
-const uploadMode = computed(() => selectedTemplate.value?.rules?.upload_mode || 'account')
-const usesAccountUpload = computed(() => uploadMode.value === 'account')
+const isForwardTask = (task: TgDownloadTask | null) => taskMode(task?.rules) === 'forward'
 const isPublishChatType = (type?: string) =>
   type === 'group' || type === 'supergroup' || type === 'channel'
 const selectedTargetChat = computed(() =>
@@ -138,68 +153,22 @@ const canCreateTask = computed(
   () =>
     taskDialogVisible.value &&
     !taskDialogInitializing.value &&
+    !templateMissing.value &&
     !creatingTask.value &&
     !taskGroupsLoading.value &&
     Boolean(taskSelectedGroup.value) &&
     accounts.value.some((account) => account.id === taskAccountId.value) &&
-    Number.isInteger(taskLimit.value) &&
-    taskLimit.value >= 1 &&
-    taskLimit.value <= 5000 &&
-    (!templateNeedsUpload.value ||
-      (usesAccountUpload.value
+    (!showHistoryCount.value ||
+      (Number.isInteger(taskLimit.value) && taskLimit.value >= 1 && taskLimit.value <= 5000)) &&
+    (!needsSender.value ||
+      (usesAccountSender.value
         ? accounts.value.some((account) => account.id === uploadAccountId.value)
         : botAccounts.value.some((account) => account.id === selectedBotId.value))) &&
-    (!templatePublishes.value ||
-      (usesAccountUpload.value
+    (!needsTarget.value ||
+      (usesAccountSender.value
         ? !uploadGroupsLoading.value && Boolean(targetSelectedGroup.value)
         : !targetChatsLoading.value && Boolean(selectedTargetChat.value)))
 )
-const albumGroups = computed(() => {
-  const groups = new Map<string, TgDownloadRecord[]>()
-  for (const record of detailRecords.value) {
-    if (!record.grouped_id) continue
-    const group = groups.get(record.grouped_id) || []
-    group.push(record)
-    groups.set(record.grouped_id, group)
-  }
-  return Array.from(groups, ([groupId, records]) => ({
-    groupId,
-    records,
-    totalSize: records.reduce((total, record) => total + (record.size || 0), 0)
-  }))
-    .filter((group) => group.records.length > 1)
-    .sort((left, right) => right.records.length - left.records.length)
-})
-const recordsByMessageId = computed(() => {
-  const records = new Map<number, TgDownloadRecord>()
-  for (const record of detailRecords.value) {
-    if (!records.has(record.message_id)) records.set(record.message_id, record)
-  }
-  return records
-})
-const albumSizes = computed(
-  () => new Map(albumGroups.value.map((g) => [g.groupId, g.records.length]))
-)
-const replyRelations = computed(() =>
-  detailRecords.value
-    .filter((record) => record.reply_to_message_id != null)
-    .map((record) => ({
-      record,
-      target: recordsByMessageId.value.get(record.reply_to_message_id!)
-    }))
-)
-const visibleDetailRecords = computed(() => {
-  const filter = detailRelationFilter.value
-  if (!filter) return detailRecords.value
-  if (filter.type === 'album') {
-    return detailRecords.value.filter((record) => record.grouped_id === filter.value)
-  }
-  const targetMessageId = Number(filter.value)
-  return detailRecords.value.filter(
-    (record) =>
-      record.message_id === targetMessageId || record.reply_to_message_id === targetMessageId
-  )
-})
 const filteredTasks = computed(() => {
   const query = taskSearch.value.trim().toLowerCase()
   if (!query) return tasks.value
@@ -213,7 +182,8 @@ const filteredTasks = computed(() => {
       task.status,
       taskStatusLabels[task.status] || '',
       task.template_name || '',
-      task.current_file_name || ''
+      modeLabel(task.rules),
+      isForwardTask(task) ? '' : task.current_file_name || ''
     ]
       .join(' ')
       .toLowerCase()
@@ -233,6 +203,10 @@ const accountNames = computed(() => new Map(accounts.value.map((item) => [item.i
 const accountName = (id: string) => accountNames.value.get(id) || id
 const groupInitial = (group?: TgChatItem) => (group?.title || '?').slice(0, 1)
 const goToTemplates = () => router.push({ name: 'TgDownloadTemplates' })
+const handleAccountSetup = () => {
+  taskDialogVisible.value = false
+  return router.push({ name: 'TgAccountSettings', query: { tab: 'account' } })
+}
 
 const loadAccounts = async () => {
   const generation = ++accountsGeneration
@@ -268,14 +242,11 @@ const loadTasks = async () => {
     const res = await GetTgDownloadTasks()
     if (!componentActive || generation !== tasksGeneration) return
     tasks.value = res.data?.list || []
-    if (detailDialogVisible.value && detailTask.value) {
-      const current = tasks.value.find((item) => item.task_id === detailTask.value?.task_id)
-      if (current) detailTask.value = current
-    }
+    refreshTaskDetail(tasks.value)
     tasksError.value = ''
   } catch (e: any) {
     if (componentActive && generation === tasksGeneration) {
-      tasksError.value = e?.response?.data?.message || e?.message || '加载下载任务失败'
+      tasksError.value = e?.response?.data?.message || e?.message || '加载任务失败'
     }
   } finally {
     if (componentActive && generation === tasksGeneration) tasksLoading.value = false
@@ -296,7 +267,7 @@ const loadTemplates = async () => {
     return false
   }
 }
-// 来源与上传账号可能相同。只共享本次弹窗内尚未完成的请求，失败后可重试。
+// 来源与发送账号可能相同。只共享本次弹窗内尚未完成的请求，失败后可重试。
 const sharePending = <T,>(
   pending: Map<string, Promise<T>>,
   key: string,
@@ -386,10 +357,10 @@ const loadUploadGroups = async () => {
     uploadGroups.value = res.data || []
     void loadGroupAvatars(uploadGroups.value, accountId, isCurrent)
     const first = uploadGroups.value[0]
-    if (first) targetGroupKey.value = first.peer_id + ':' + first.chat_type
+    if (first && !isForwardMode.value) targetGroupKey.value = first.peer_id + ':' + first.chat_type
   } catch (e: any) {
     if (isCurrent()) {
-      ElMessage.error(e?.response?.data?.message || e?.message || '加载上传账号群组失败')
+      ElMessage.error(e?.response?.data?.message || e?.message || '加载目标群组失败')
     }
   } finally {
     if (isCurrent()) uploadGroupsLoading.value = false
@@ -459,21 +430,35 @@ const openTaskDialog = async (preferredTemplateId?: string, listsReady = false) 
       const [accountsLoaded, templatesLoaded] = await Promise.all([loadAccounts(), loadTemplates()])
       if (!isCurrent() || !accountsLoaded || !templatesLoaded) return
     }
-    taskAccountId.value = accounts.value[0]?.id || ''
+    if (!accounts.value.length) return
+    taskAccountId.value = accounts.value[0].id
     uploadAccountId.value = taskAccountId.value
     selectedBotId.value = botAccounts.value[0]?.id || ''
     if (typeof routeTemplateId === 'string') applySelectedTemplate(routeTemplateId)
-    await Promise.all([loadTaskGroups(), loadUploadGroups(), loadTargetChats()])
+    await Promise.all([
+      loadTaskGroups(),
+      loadUploadGroups(),
+      !usesAccountSender.value && needsTarget.value ? loadTargetChats() : undefined
+    ])
   } finally {
     if (isCurrent()) taskDialogInitializing.value = false
   }
 }
 const applySelectedTemplate = (templateId?: string) => {
   const template = templates.value.find((item) => item.id === templateId)
-  selectedTemplateId.value = template?.id || ''
-  if (!template) return
-  taskLimit.value = template.initial_limit
-  taskOrder.value = template.order
+  const wasForward = isForwardMode.value
+  selectedTemplateId.value = templateId || ''
+  taskLimit.value = template?.initial_limit ?? 50
+  taskOrder.value = template?.order ?? 'desc'
+  // 原样转发需要明确选择目标，避免默认选中来源群组。
+  if (isForwardMode.value !== wasForward) targetGroupKey.value = ''
+  if (taskDialogInitializing.value) return
+  if (!usesAccountSender.value && needsTarget.value) {
+    void loadTargetChats()
+  } else {
+    targetChatsGeneration++
+    targetChatsLoading.value = false
+  }
 }
 const handleTaskAccountChange = async (value: string) => {
   taskAccountId.value = value
@@ -490,36 +475,35 @@ const handleTaskBotChange = async (value: string) => {
 const createTask = async () => {
   if (!canCreateTask.value || !taskSelectedGroup.value) return
   const generation = taskDialogGeneration
+  const mode = selectedMode.value
   creatingTask.value = true
   try {
     const response = await CreateTgDownloadTask({
       account_id: taskAccountId.value,
       upload_account_id:
-        templateNeedsUpload.value && usesAccountUpload.value ? uploadAccountId.value : undefined,
+        needsSender.value && usesAccountSender.value ? uploadAccountId.value : undefined,
       peer_id: taskSelectedGroup.value.peer_id,
       chat_type: taskSelectedGroup.value.chat_type,
-      limit: taskLimit.value,
+      limit: showHistoryCount.value ? taskLimit.value : undefined,
       order: taskOrder.value,
       monitor: taskMonitors.value,
       template_id: selectedTemplateId.value || undefined,
-      bot_id:
-        templateNeedsUpload.value && !usesAccountUpload.value ? selectedBotId.value : undefined,
-      target_chat_id: templatePublishes.value
-        ? usesAccountUpload.value
+      bot_id: needsSender.value && !usesAccountSender.value ? selectedBotId.value : undefined,
+      target_chat_id: needsTarget.value
+        ? usesAccountSender.value
           ? targetSelectedGroup.value?.peer_id
           : selectedTargetChat.value?.chat_id
         : undefined,
-      target_chat_type: templatePublishes.value
-        ? usesAccountUpload.value
+      target_chat_type: needsTarget.value
+        ? usesAccountSender.value
           ? targetSelectedGroup.value?.chat_type
           : selectedTargetChat.value?.chat_type
         : undefined
     })
     if (!componentActive) return
     if (generation === taskDialogGeneration) taskDialogVisible.value = false
-    ElMessage.success(
-      response.data.monitor ? '任务已创建，已启用持续监听' : '历史媒体下载任务已创建'
-    )
+    const taskName = { download: '下载任务', publish: '发布任务', forward: '转发任务' }[mode]
+    ElMessage.success(taskName + '已创建' + (response.data.monitor ? '，已启用持续监听' : ''))
     await loadTasks()
   } catch (e: any) {
     if (componentActive && generation === taskDialogGeneration) {
@@ -550,16 +534,16 @@ const toggleTaskPause = async (task: TgDownloadTask) => {
   if (!componentActive || taskActionId.value || task.status === 'pausing') return
   taskActionId.value = task.task_id
   try {
-    if (
-      task.status === 'error' ||
-      (task.status === 'paused' &&
-        (task.rules?.preview_enabled ||
-          (task.rules?.publish_mode && task.rules.publish_mode !== 'none')))
-    ) {
+    const mode = taskMode(task.rules)
+    if (task.status === 'error' || (task.status === 'paused' && mode !== 'download')) {
       try {
+        const action = { download: '下载', publish: '发布', forward: '转发' }[mode]
+        const target = mode === 'forward' ? '转发目标' : '发布和预览目标'
         await ElMessageBox.confirm(
-          '继续前请先核对发布和预览目标。已确认的消息会跳过，未收到回执的消息可能已发出，继续可能导致重复。',
-          '确认继续发布任务',
+          mode === 'download'
+            ? '确认重试此下载任务？'
+            : `继续前请先核对${target}。已确认的消息会跳过，未收到回执的消息可能已发出，继续可能导致重复。`,
+          '确认继续' + action + '任务',
           { type: 'warning', confirmButtonText: '确认继续', cancelButtonText: '取消' }
         )
       } catch {
@@ -575,7 +559,7 @@ const toggleTaskPause = async (task: TgDownloadTask) => {
       await PauseTgDownloadTask({ task_id: task.task_id })
       if (!componentActive) return
       ElMessage.success(
-        task.status === 'running' ? '已请求暂停，当前媒体处理完成后生效' : '任务已暂停'
+        task.status === 'running' ? '已请求暂停，当前消息处理完成后生效' : '任务已暂停'
       )
     }
     await loadTasks()
@@ -587,60 +571,34 @@ const toggleTaskPause = async (task: TgDownloadTask) => {
     taskActionId.value = null
   }
 }
-const openTaskDetail = async (task: TgDownloadTask) => {
-  const generation = ++detailGeneration
-  const isCurrent = () =>
-    componentActive && detailDialogVisible.value && generation === detailGeneration
-  detailTask.value = task
-  detailRecords.value = []
-  detailRelationFilter.value = null
-  detailDialogVisible.value = true
-  detailLoading.value = true
-  try {
-    const res = await GetTgDownloadTaskDetail({ task_id: task.task_id })
-    if (!isCurrent()) return
-    detailTask.value = res.data?.task || task
-    detailRecords.value = res.data?.records || []
-  } catch (e: any) {
-    if (isCurrent()) {
-      ElMessage.error(e?.response?.data?.message || e?.message || '加载下载记录失败')
-    }
-  } finally {
-    if (isCurrent()) detailLoading.value = false
-  }
-}
-const publishReceiptLabel = (row: Partial<TgDownloadRecord>) => {
-  if (
-    detailTask.value?.rules?.publish_mode === 'cover_reply' &&
-    row.media_type !== 'video' &&
-    !row.cover_image_confirmed &&
-    row.cover_published
-  ) {
-    return row.published_message_ids?.length ? '历史封面，待核对' : '未单独发布'
-  }
-  if (row.published_message_ids?.length) return row.published_message_ids.join('、')
-  if (row.publish_in_progress) return '待核对'
-  return row.cover_published ? '仅确认封面或标题' : '未确认'
-}
 const recordStatusLabel = (status: string) =>
   ({
     pending: '等待中',
     downloading: '下载中',
     downloaded: '已下载',
+    forwarded: '已转发',
+    pending_forward: '待转发',
+    unconfirmed: '待核对',
     skipped: '已跳过',
     failed: '失败'
   })[status] || status
 const recordStatusType = (status: string) =>
-  status === 'downloaded'
+  status === 'downloaded' || status === 'forwarded'
     ? 'success'
     : status === 'failed'
       ? 'danger'
-      : status === 'skipped'
+      : status === 'skipped' || status === 'unconfirmed'
         ? 'warning'
         : 'info'
 const recordMediaTypeLabel = (mediaType: string) =>
-  ({ image: '图片', video: '视频', sticker: '贴纸', file: '文件', document: '文件' })[mediaType] ||
-  mediaType
+  ({
+    message: '文字',
+    image: '图片',
+    video: '视频',
+    sticker: '贴纸',
+    file: '文件',
+    document: '文件'
+  })[mediaType] || mediaType
 const formatFileSize = (size?: number | null) => {
   if (size == null || !Number.isFinite(size)) return '未知'
   if (size < 1024) return `${size} B`
@@ -655,15 +613,6 @@ const formatFileSize = (size?: number | null) => {
 }
 const displayFileName = (fileName: string) =>
   fileName.split(/[\\/]/).filter(Boolean).pop() || fileName
-const filterByAlbum = (groupId: string) => {
-  detailRelationFilter.value = { type: 'album', value: groupId }
-}
-const filterByReply = (messageId: number) => {
-  detailRelationFilter.value = { type: 'reply', value: messageId }
-}
-const replyTargetExists = (messageId: number) => recordsByMessageId.value.has(messageId)
-const albumGroupSize = (groupId?: string | null) =>
-  groupId ? albumSizes.value.get(groupId) || 1 : 0
 watch(
   taskDialogVisible,
   (visible) => {
@@ -676,24 +625,6 @@ watch(
     taskGroupsLoading.value = false
     uploadGroupsLoading.value = false
     targetChatsLoading.value = false
-  },
-  { flush: 'sync' }
-)
-watch(
-  detailDialogVisible,
-  (visible) => {
-    if (visible) return
-    detailGeneration += 1
-    detailLoading.value = false
-    detailTask.value = null
-    detailRelationFilter.value = null
-    detailRecords.value = []
-    // The destroyed dialog won't read these lazy computed values again. Refresh
-    // them on the empty array so they don't keep the previous rows alive.
-    void albumSizes.value
-    void recordsByMessageId.value
-    void replyRelations.value
-    void visibleDetailRecords.value
   },
   { flush: 'sync' }
 )
@@ -732,7 +663,10 @@ onMounted(() => {
   )
   watchTaskVisibility()
 })
-onActivated(watchTaskVisibility)
+onActivated(() => {
+  watchTaskVisibility()
+  if (needsTgAccount.value && !taskDialogVisible.value) void loadAccounts()
+})
 onDeactivated(unwatchTaskVisibility)
 onUnmounted(() => {
   componentActive = false
@@ -740,19 +674,25 @@ onUnmounted(() => {
   taskGroupsGeneration += 1
   uploadGroupsGeneration += 1
   targetChatsGeneration += 1
-  detailGeneration += 1
   unwatchTaskVisibility()
 })
 </script>
 
 <template>
   <ContentWrap>
+    <ElAlert v-if="needsTgAccount" type="warning" :closable="false" show-icon class="mb-12px">
+      <template #title>
+        创建任务前，请先添加并登录个人 TG 账号。
+        <BaseButton type="primary" link @click="handleAccountSetup">前往账号设置</BaseButton>
+      </template>
+    </ElAlert>
     <ElAlert
+      v-else
       type="info"
       :closable="false"
       show-icon
       class="mb-12px"
-      title="创建媒体下载任务时选择账号、群组和任务模板，历史回溯与持续监听按模板规则执行。"
+      title="选择已登录的 TG 账号和群组或频道即可创建任务。可选用模板设置历史回溯和持续监听规则。"
     />
     <div class="tg-download__toolbar">
       <BaseButton type="primary" @click="goToTemplates">管理任务模板</BaseButton>
@@ -765,28 +705,31 @@ onUnmounted(() => {
         placeholder="搜索任务 ID、账号、群组或状态"
         class="tg-download__search"
       />
-      <BaseButton type="primary" :disabled="!accounts.length" @click="openTaskDialog()"
-        >创建任务</BaseButton
-      >
+      <BaseButton type="primary" @click="openTaskDialog()">创建任务</BaseButton>
       <BaseButton :loading="tasksLoading" @click="loadTasks">刷新任务</BaseButton>
     </div>
     <ElEmpty
       v-if="!filteredTasks.length && !tasksLoading"
-      :description="taskSearch ? '没有匹配的任务' : '暂无下载任务，点击创建任务开始'"
+      :description="taskSearch ? '没有匹配的任务' : '暂无任务'"
     />
     <div v-else class="tg-download__task-list">
       <div v-for="task in filteredTasks" :key="task.task_id" class="tg-download__task">
-        <div class="tg-download__task-main"
-          ><strong>{{ accountName(task.account_id) }} · {{ task.peer_id }}</strong
-          ><span>目标 {{ task.target_count ?? task.limit }} 个</span
-          ><span>已下载 {{ task.downloaded_count ?? 0 }} 个</span
-          ><span v-if="task.deduplicated_count">去重 {{ task.deduplicated_count }} 个</span
-          ><span v-if="task.current_file_name" class="tg-download__task-current"
-            >当前：{{ task.current_file_name }}</span
-          ><span v-if="task.template_name">模板：{{ task.template_name }}</span
-          ><span>{{ task.order === 'asc' ? '正序（旧 → 新）' : '倒序（新 → 旧）' }}</span
-          ><span>{{ task.monitor ? '持续监听模式' : '历史下载模式' }}</span
-          ><ElTag
+        <div class="tg-download__task-main">
+          <strong>{{ accountName(task.account_id) }} · {{ task.peer_id }}</strong>
+          <span>{{ modeLabel(task.rules) }}</span>
+          <span v-if="isForwardTask(task)">匹配 {{ task.target_count ?? 0 }} 条</span>
+          <template v-else>
+            <span>目标 {{ task.target_count ?? task.limit }} 个</span>
+            <span>已下载 {{ task.downloaded_count ?? 0 }} 个</span>
+            <span v-if="task.deduplicated_count">去重 {{ task.deduplicated_count }} 个</span>
+            <span v-if="task.current_file_name" class="tg-download__task-current"
+              >当前：{{ task.current_file_name }}</span
+            >
+          </template>
+          <span v-if="task.template_name">模板：{{ task.template_name }}</span>
+          <span>{{ task.order === 'asc' ? '正序（旧 → 新）' : '倒序（新 → 旧）' }}</span>
+          <span>{{ task.monitor ? '持续监听' : '仅历史消息' }}</span>
+          <ElTag
             :type="
               task.status === 'error'
                 ? 'danger'
@@ -796,24 +739,16 @@ onUnmounted(() => {
                     ? 'warning'
                     : 'info'
             "
-            >{{
-              task.status === 'monitoring'
-                ? '监听中'
-                : task.status === 'running'
-                  ? '执行中'
-                  : task.status === 'completed'
-                    ? '已完成'
-                    : task.status === 'pausing'
-                      ? '暂停中'
-                      : task.status === 'paused'
-                        ? '已暂停'
-                        : task.status === 'error'
-                          ? '失败'
-                          : '等待中'
-            }}</ElTag
-          ><span v-if="task.error" class="tg-download__task-error">{{ task.error }}</span>
-          <TransferProgress :progress="task.transfer_progress" :task-status="task.status"
-        /></div>
+          >
+            {{ taskStatusLabels[task.status] || '等待中' }}
+          </ElTag>
+          <span v-if="task.error" class="tg-download__task-error">{{ task.error }}</span>
+          <TransferProgress
+            v-if="!isForwardTask(task)"
+            :progress="task.transfer_progress"
+            :task-status="task.status"
+          />
+        </div>
         <div class="tg-download__task-actions"
           ><BaseButton
             v-if="task.status !== 'completed'"
@@ -830,7 +765,9 @@ onUnmounted(() => {
                     ? '继续'
                     : '暂停'
             }}</BaseButton
-          ><BaseButton size="small" @click="openTaskDetail(task)">下载记录</BaseButton
+          ><BaseButton size="small" @click="openTaskDetail(task)">{{
+            isForwardTask(task) ? '转发记录' : '下载记录'
+          }}</BaseButton
           ><BaseButton
             type="danger"
             size="small"
@@ -841,175 +778,256 @@ onUnmounted(() => {
         >
       </div>
     </div>
-    <ElDialog v-model="taskDialogVisible" title="创建下载任务" width="460px" destroy-on-close>
-      <div class="tg-download__dialog-field"
-        ><span class="tg-download__dialog-label">下载账号</span
-        ><ElSelect
-          :disabled="taskDialogInitializing || creatingTask"
-          :model-value="taskAccountId"
-          :loading="loading"
-          class="tg-download__dialog-select"
-          @update:model-value="handleTaskAccountChange"
-          ><ElOption
-            v-for="account in accounts"
-            :key="account.id"
-            :label="account.name"
-            :value="account.id" /></ElSelect
-      ></div>
-      <div class="tg-download__dialog-field"
-        ><span class="tg-download__dialog-label">目标群组</span
-        ><ElSelect
-          :disabled="taskDialogInitializing || creatingTask"
-          v-model="taskGroupKey"
-          :loading="taskGroupsLoading"
-          placeholder="选择群组或频道"
-          class="tg-download__dialog-select"
-          ><ElOption
-            v-for="group in taskGroups"
-            :key="group.peer_id + ':' + group.chat_type"
-            :label="group.title || '未命名'"
-            :value="group.peer_id + ':' + group.chat_type" /></ElSelect
-      ></div>
-      <div class="tg-download__dialog-field"
-        ><span class="tg-download__dialog-label">任务模板</span
-        ><ElSelect
-          :disabled="taskDialogInitializing || creatingTask"
-          :model-value="selectedTemplateId"
-          clearable
-          placeholder="默认规则或选择模板"
-          class="tg-download__dialog-select"
-          @update:model-value="applySelectedTemplate"
-          ><ElOption
-            v-for="template in templates"
-            :key="template.id"
-            :label="template.name"
-            :value="template.id"
-        /></ElSelect>
-      </div>
-      <template v-if="templateNeedsUpload && usesAccountUpload">
-        <div class="tg-download__dialog-field">
-          <span class="tg-download__dialog-label">上传账号</span>
-          <ElSelect
+    <ElDialog
+      v-model="taskDialogVisible"
+      :title="isForwardMode ? '创建转发任务' : '创建任务'"
+      width="min(480px, 94vw)"
+      destroy-on-close
+    >
+      <p v-if="taskDialogInitializing && !taskAccountId" role="status">正在加载账号和任务模板…</p>
+      <ElAlert
+        v-else-if="taskSetupError"
+        type="error"
+        show-icon
+        :closable="false"
+        :title="taskSetupError"
+      />
+      <ElAlert
+        v-else-if="needsTgAccount"
+        type="warning"
+        show-icon
+        :closable="false"
+        title="暂无可用的个人 TG 账号"
+        description="请在「TG 账号」中点击「新增账号」并完成登录，再回来创建任务。"
+      />
+      <template v-else>
+        <div class="tg-download__dialog-field"
+          ><span class="tg-download__dialog-label">任务模板</span
+          ><ElSelect
             :disabled="taskDialogInitializing || creatingTask"
-            v-model="uploadAccountId"
-            :loading="loading"
+            :model-value="selectedTemplateId"
+            clearable
+            placeholder="默认只下载，可选择模板"
             class="tg-download__dialog-select"
-            @change="handleUploadAccountChange"
+            @update:model-value="applySelectedTemplate"
           >
             <ElOption
+              v-if="templateMissing"
+              :value="selectedTemplateId"
+              label="模板已失效"
+              disabled />
+            <ElOption
+              v-for="template in templates"
+              :key="template.id"
+              :label="template.name + ' · ' + modeLabel(template.rules)"
+              :value="template.id"
+          /></ElSelect>
+        </div>
+        <ElAlert
+          v-if="templateMissing"
+          type="error"
+          :closable="false"
+          class="mb-12px"
+          title="任务模板已失效，请重新选择模板，或清空选择以使用默认下载规则。"
+        />
+        <div class="tg-download__dialog-field"
+          ><span class="tg-download__dialog-label">来源账号</span
+          ><ElSelect
+            :disabled="taskDialogInitializing || creatingTask"
+            :model-value="taskAccountId"
+            :loading="loading"
+            class="tg-download__dialog-select"
+            @update:model-value="handleTaskAccountChange"
+            ><ElOption
               v-for="account in accounts"
               :key="account.id"
               :label="account.name"
-              :value="account.id"
-            />
-          </ElSelect>
-        </div>
-        <div v-if="templatePublishes" class="tg-download__dialog-field">
-          <span class="tg-download__dialog-label">发布目标</span>
-          <ElSelect
+              :value="account.id" /></ElSelect
+        ></div>
+        <div class="tg-download__dialog-field"
+          ><span class="tg-download__dialog-label">来源群组</span
+          ><ElSelect
             :disabled="taskDialogInitializing || creatingTask"
-            v-model="targetGroupKey"
-            :loading="uploadGroupsLoading"
-            placeholder="选择该账号已加入的群组或频道"
+            v-model="taskGroupKey"
+            :loading="taskGroupsLoading"
+            placeholder="选择群组或频道"
             class="tg-download__dialog-select"
-          >
-            <ElOption
-              v-for="group in uploadGroups"
+            ><ElOption
+              v-for="group in taskGroups"
               :key="group.peer_id + ':' + group.chat_type"
               :label="group.title || '未命名'"
-              :value="group.peer_id + ':' + group.chat_type"
-            />
-          </ElSelect>
-        </div>
-      </template>
-      <template v-else-if="templateNeedsUpload">
-        <div class="tg-download__dialog-field">
-          <span class="tg-download__dialog-label">上传机器人</span>
-          <ElSelect
+              :value="group.peer_id + ':' + group.chat_type" /></ElSelect
+        ></div>
+        <template v-if="needsSender && usesAccountSender">
+          <div class="tg-download__dialog-field">
+            <span class="tg-download__dialog-label">{{
+              isForwardMode ? '转发账号' : '上传账号'
+            }}</span>
+            <ElSelect
+              :disabled="taskDialogInitializing || creatingTask"
+              v-model="uploadAccountId"
+              :loading="loading"
+              class="tg-download__dialog-select"
+              @change="handleUploadAccountChange"
+            >
+              <ElOption
+                v-for="account in accounts"
+                :key="account.id"
+                :label="account.name"
+                :value="account.id"
+              />
+            </ElSelect>
+          </div>
+          <div v-if="needsTarget" class="tg-download__dialog-field">
+            <span class="tg-download__dialog-label">{{
+              isForwardMode ? '转发目标' : '发布目标'
+            }}</span>
+            <ElSelect
+              :disabled="taskDialogInitializing || creatingTask"
+              v-model="targetGroupKey"
+              :loading="uploadGroupsLoading"
+              placeholder="选择该账号已加入的群组或频道"
+              class="tg-download__dialog-select"
+            >
+              <ElOption
+                v-for="group in uploadGroups"
+                :key="group.peer_id + ':' + group.chat_type"
+                :label="group.title || '未命名'"
+                :value="group.peer_id + ':' + group.chat_type"
+              />
+            </ElSelect>
+          </div>
+        </template>
+        <template v-else-if="needsSender">
+          <div class="tg-download__dialog-field">
+            <span class="tg-download__dialog-label">上传机器人</span>
+            <ElSelect
+              :disabled="taskDialogInitializing || creatingTask"
+              v-model="selectedBotId"
+              :loading="loading"
+              placeholder="选择上传机器人"
+              class="tg-download__dialog-select"
+              @change="handleTaskBotChange"
+            >
+              <ElOption
+                v-for="bot in botAccounts"
+                :key="bot.id"
+                :label="bot.name"
+                :value="bot.id"
+              />
+            </ElSelect>
+          </div>
+          <div v-if="needsTarget" class="tg-download__dialog-field">
+            <span class="tg-download__dialog-label">发布目标</span>
+            <ElSelect
+              :disabled="taskDialogInitializing || creatingTask"
+              v-model="selectedTargetChatId"
+              :loading="targetChatsLoading"
+              placeholder="选择机器人已同步的群组或频道"
+              class="tg-download__dialog-select"
+            >
+              <ElOption
+                v-for="chat in targetChats"
+                :key="chat.chat_id"
+                :label="chat.title || chat.username || chat.chat_id"
+                :value="chat.chat_id"
+              />
+            </ElSelect>
+          </div>
+        </template>
+        <div class="tg-download__dialog-target"
+          ><ElAvatar :size="36" :src="taskSelectedGroup?.avatar_data_url || undefined">{{
+            groupInitial(taskSelectedGroup)
+          }}</ElAvatar
+          ><strong>{{ taskSelectedGroup?.title || '未命名' }}</strong></div
+        >
+        <div v-if="!templateMissing && showHistoryCount" class="tg-download__dialog-field"
+          ><span class="tg-download__dialog-label">首次回溯数量</span
+          ><ElInputNumber
             :disabled="taskDialogInitializing || creatingTask"
-            v-model="selectedBotId"
-            :loading="loading"
-            placeholder="选择上传机器人"
-            class="tg-download__dialog-select"
-            @change="handleTaskBotChange"
-          >
-            <ElOption v-for="bot in botAccounts" :key="bot.id" :label="bot.name" :value="bot.id" />
-          </ElSelect>
-        </div>
-        <div v-if="templatePublishes" class="tg-download__dialog-field">
-          <span class="tg-download__dialog-label">发布目标</span>
-          <ElSelect
+            v-model="taskLimit"
+            :min="1"
+            :max="5000"
+            :precision="0"
+            controls-position="right"
+        /></div>
+        <div v-if="!templateMissing" class="tg-download__dialog-field tg-download__dialog-order"
+          ><span class="tg-download__dialog-label">{{
+            isForwardMode ? '转发顺序' : '下载顺序'
+          }}</span
+          ><ElSegmented
             :disabled="taskDialogInitializing || creatingTask"
-            v-model="selectedTargetChatId"
-            :loading="targetChatsLoading"
-            placeholder="选择机器人已同步的群组或频道"
-            class="tg-download__dialog-select"
-          >
-            <ElOption
-              v-for="chat in targetChats"
-              :key="chat.chat_id"
-              :label="chat.title || chat.username || chat.chat_id"
-              :value="chat.chat_id"
-            />
-          </ElSelect>
-        </div>
+            v-model="taskOrder"
+            :options="[
+              { label: '倒序（新 → 旧）', value: 'desc' },
+              { label: '正序（旧 → 新）', value: 'asc' }
+            ]"
+        /></div>
+        <ElAlert
+          v-if="forwardsToSource"
+          type="warning"
+          :closable="false"
+          class="mb-12px"
+          title="转发目标与来源相同，消息会转回原会话。"
+        />
+        <ElAlert
+          v-if="!templateMissing"
+          type="info"
+          :closable="false"
+          class="mb-12px"
+          :title="taskModeDescription"
+        />
       </template>
-      <div class="tg-download__dialog-target"
-        ><ElAvatar :size="36" :src="taskSelectedGroup?.avatar_data_url || undefined">{{
-          groupInitial(taskSelectedGroup)
-        }}</ElAvatar
-        ><strong>{{ taskSelectedGroup?.title || '未命名' }}</strong></div
-      >
-      <div class="tg-download__dialog-field"
-        ><span class="tg-download__dialog-label">首次回溯数量</span
-        ><ElInputNumber
-          :disabled="taskDialogInitializing || creatingTask"
-          v-model="taskLimit"
-          :min="1"
-          :max="5000"
-          :precision="0"
-          controls-position="right"
-      /></div>
-      <div class="tg-download__dialog-field tg-download__dialog-order"
-        ><span class="tg-download__dialog-label">下载顺序</span
-        ><ElSegmented
-          :disabled="taskDialogInitializing || creatingTask"
-          v-model="taskOrder"
-          :options="[
-            { label: '倒序（新 → 旧）', value: 'desc' },
-            { label: '正序（旧 → 新）', value: 'asc' }
-          ]"
-      /></div>
-      <ElAlert type="info" :closable="false" class="mb-12px" :title="taskModeDescription" />
-      <template #footer
-        ><BaseButton @click="taskDialogVisible = false">取消</BaseButton
-        ><BaseButton
+      <template #footer>
+        <BaseButton @click="taskDialogVisible = false">取消</BaseButton>
+        <BaseButton v-if="taskDialogInitializing" type="primary" loading>加载中</BaseButton>
+        <BaseButton v-else-if="taskSetupError" type="primary" @click="openTaskDialog()"
+          >重试</BaseButton
+        >
+        <BaseButton v-else-if="needsTgAccount" type="primary" @click="handleAccountSetup"
+          >前往账号设置</BaseButton
+        >
+        <BaseButton
+          v-else
           type="primary"
           :loading="creatingTask"
           :disabled="!canCreateTask"
           @click="createTask"
           >确认创建</BaseButton
-        ></template
-      >
+        >
+      </template>
     </ElDialog>
-    <ElDialog v-model="detailDialogVisible" title="详细下载记录" width="1100px" destroy-on-close>
-      <div class="tg-download__detail-summary"
-        ><span>目标 {{ detailTask?.target_count ?? detailTask?.limit ?? 0 }} 个</span
-        ><span>已下载 {{ detailTask?.downloaded_count ?? 0 }} 个</span
-        ><span>去重 {{ detailTask?.deduplicated_count ?? 0 }} 个</span
-        ><span>{{
+    <ElDialog
+      v-model="detailDialogVisible"
+      :title="detailIsForward ? '转发记录' : '详细下载记录'"
+      width="min(1100px, 96vw)"
+      destroy-on-close
+    >
+      <ElAlert v-if="detailError" type="error" :closable="false" :title="detailError" />
+      <div class="tg-download__detail-summary">
+        <template v-if="detailIsForward">
+          <span>匹配 {{ detailTask?.target_count ?? detailRecords.length }} 条</span>
+          <span v-if="!detailLoading && !detailError">已转发 {{ forwardedCount }} 条</span>
+        </template>
+        <template v-else>
+          <span>目标 {{ detailTask?.target_count ?? detailTask?.limit ?? 0 }} 个</span>
+          <span>已下载 {{ detailTask?.downloaded_count ?? 0 }} 个</span>
+          <span>去重 {{ detailTask?.deduplicated_count ?? 0 }} 个</span>
+        </template>
+        <span>{{
           detailTask?.monitor
             ? detailTask.status === 'monitoring'
               ? '监听中 · 每 15 秒增量扫描'
               : '持续监听模式'
-            : '历史下载模式，处理完成后结束'
-        }}</span
-        ><span
-          >相册组 {{ albumGroups.length }} 组 /
-          {{ albumGroups.reduce((sum, group) => sum + group.records.length, 0) }} 个文件</span
-        ></div
-      >
+            : '仅历史消息，处理完成后结束'
+        }}</span>
+        <span v-if="albumGroups.length"
+          >相册 {{ albumGroups.length }} 组 ·
+          {{ albumGroups.reduce((sum, group) => sum + group.records.length, 0) }} 项</span
+        >
+      </div>
       <TransferProgress
+        v-if="!detailIsForward"
         :progress="detailTask?.transfer_progress"
         :task-status="detailTask?.status"
         class="tg-download__detail-transfer"
@@ -1027,11 +1045,11 @@ onUnmounted(() => {
                 ? 'is-active'
                 : ''
             "
-            :title="`相册组 ${group.groupId}，${group.records.length} 个文件，合计 ${formatFileSize(group.totalSize)}`"
+            :title="`相册组 ${group.groupId}，${group.records.length} 项`"
             @click="filterByAlbum(group.groupId)"
           >
             <span>相册 · {{ group.records.length }} 项</span>
-            <small>{{ formatFileSize(group.totalSize) }}</small>
+            <small v-if="!detailIsForward">{{ formatFileSize(group.totalSize) }}</small>
           </button>
         </div>
       </div>
@@ -1066,6 +1084,7 @@ onUnmounted(() => {
       </div>
       <ElTable :data="visibleDetailRecords" border stripe v-loading="detailLoading" max-height="460"
         ><ElTableColumn prop="message_id" label="消息 ID" width="100" /><ElTableColumn
+          v-if="!detailIsForward"
           label="文件名"
           min-width="220"
           show-overflow-tooltip
@@ -1078,7 +1097,7 @@ onUnmounted(() => {
           }}</template></ElTableColumn
         ><ElTableColumn label="消息文字" min-width="240" show-overflow-tooltip
           ><template #default="{ row }">{{ row.caption?.trim() || '—' }}</template></ElTableColumn
-        ><ElTableColumn label="大小" width="100"
+        ><ElTableColumn v-if="!detailIsForward" label="大小" width="100"
           ><template #default="{ row }">{{ formatFileSize(row.size) }}</template></ElTableColumn
         ><ElTableColumn label="关联" min-width="170" show-overflow-tooltip
           ><template #default="{ row }">
@@ -1103,24 +1122,27 @@ onUnmounted(() => {
                 "
                 @click="filterByReply(row.reply_to_message_id)"
                 >回复 #{{ row.reply_to_message_id
-                }}{{ replyTargetExists(row.reply_to_message_id) ? '' : '（未下载）' }}</ElTag
+                }}{{ replyTargetExists(row.reply_to_message_id) ? '' : '（不在本任务中）' }}</ElTag
               >
               <span v-if="!row.grouped_id && row.reply_to_message_id == null">—</span>
             </div>
           </template></ElTableColumn
         ><ElTableColumn label="状态" width="100"
           ><template #default="{ row }"
-            ><ElTag :type="recordStatusType(row.status)">{{
-              recordStatusLabel(row.status)
+            ><ElTag :type="recordStatusType(recordStatus(row))">{{
+              recordStatusLabel(recordStatus(row))
             }}</ElTag></template
           ></ElTableColumn
         ><ElTableColumn
           v-if="detailTask?.rules?.publish_mode && detailTask.rules.publish_mode !== 'none'"
-          label="发布回执"
+          :label="detailIsForward ? '转发回执' : '发布回执'"
           min-width="155"
           show-overflow-tooltip
           ><template #default="{ row }">{{ publishReceiptLabel(row) }}</template></ElTableColumn
-        ><ElTableColumn v-if="detailTask?.rules?.preview_enabled" label="视频预览" min-width="200"
+        ><ElTableColumn
+          v-if="!detailIsForward && detailTask?.rules?.preview_enabled"
+          label="视频预览"
+          min-width="200"
           ><template #default="{ row }">
             <span v-if="row.media_type !== 'video'">—</span>
             <span v-else-if="row.preview_root_message_id">
@@ -1129,7 +1151,7 @@ onUnmounted(() => {
             </span>
             <span v-else>{{ row.publish_in_progress ? '待核对' : '未确认' }}</span>
           </template></ElTableColumn
-        ><ElTableColumn label="去重" width="80"
+        ><ElTableColumn v-if="!detailIsForward" label="去重" width="80"
           ><template #default="{ row }">{{
             row.deduplicated ? '是' : '否'
           }}</template></ElTableColumn

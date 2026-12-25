@@ -5,19 +5,8 @@ const projectRequire = require('node:module').createRequire(
   require('node:path').resolve(__dirname, '../package.json')
 )
 const vue = projectRequire('vue')
-const { parse, compileScript } = projectRequire('@vue/compiler-sfc')
-const { transformSync } = projectRequire('esbuild')
-const source = fs.readFileSync(
-  require('node:path').resolve(
-    __dirname,
-    '../src/views/Tg/DownloadTemplates/DownloadTemplates.vue'
-  ),
-  'utf8'
-)
-const code = transformSync(compileScript(parse(source).descriptor, { id: 'audit' }).content, {
-  loader: 'ts',
-  format: 'cjs'
-}).code
+const { parse, compileScript } = projectRequire('vue/compiler-sfc')
+const { compile, taskMode, rules } = require('./tg-template-modules.cjs')
 const callbacks = [],
   calls = { groups: [], saves: [], libraries: [] }
 const defer = () => {
@@ -46,11 +35,26 @@ const api = {
   }
 }
 const noop = () => {}
-const sandbox = {
-  module: { exports: {} },
-  require(name) {
+function setup(name, props = {}) {
+  const filename = require('node:path').resolve(
+    __dirname,
+    '../src/views/Tg/DownloadTemplates',
+    name
+  )
+  const { descriptor, errors } = parse(fs.readFileSync(filename, 'utf8'), { filename })
+  assert.deepEqual(errors, [])
+  const code = compile(compileScript(descriptor, { id: 'audit' }).content)
+  const module = { exports: {} }
+  const imports = (name) => {
     if (name === 'vue')
-      return { ...vue, onMounted: noop, onBeforeUnmount: (fn) => callbacks.push(fn) }
+      return {
+        ...vue,
+        onMounted: noop,
+        onBeforeUnmount: (fn) => callbacks.push(fn),
+        useModel: (props, key) => vue.toRef(props, key)
+      }
+    if (name === '../task-mode') return taskMode
+    if (name === './rules') return rules
     if (name === 'vue-router') return { useRouter: () => ({ push: noop }) }
     if (name === 'element-plus')
       return new Proxy(
@@ -58,12 +62,13 @@ const sandbox = {
         { get: (t, k) => t[k] || noop }
       )
     if (name.startsWith('@/api/')) return api
-    return {}
+    if (name.startsWith('@/components/') || name.endsWith('.vue')) return {}
+    throw new Error('Unexpected import ' + name)
   }
+  vm.runInNewContext(code, { module, exports: module.exports, require: imports }, { filename })
+  return module.exports.default.setup(props, { expose: noop })
 }
-sandbox.exports = sandbox.module.exports
-vm.runInNewContext(code, sandbox)
-const s = sandbox.module.exports.default.setup({}, { expose: noop })
+const s = setup('DownloadTemplates.vue')
 const flush = async () => {
   await vue.nextTick()
   await Promise.resolve()
@@ -78,7 +83,7 @@ const template = () => ({
   media_types: ['image'],
   caption_keywords: ['keep'],
   rules: {
-    ...s.defaultRules(),
+    ...rules.defaultRules(),
     group_mode: 'album',
     exclude_keywords: ['original'],
     caption_replacements: [{ from: 'one', to: 'two' }],
@@ -99,9 +104,15 @@ const passed = []
   assert.equal(original.rules.caption_replacements[0].to, 'two')
   assert.equal(s.rules.value.group_mode, 'album')
   passed.push('media support and isolated template edits')
+  assert.equal(calls.groups.length, 0)
+  const preview = setup('components/PreviewOptions.vue', {
+    get modelValue() {
+      return s.rules.value
+    }
+  })
   const a = calls.groups.at(-1)
   s.rules.value.preview_account_id = 'B'
-  s.handlePreviewAccountChange()
+  preview.handlePreviewAccountChange()
   await flush()
   const b = calls.groups.at(-1)
   assert.equal(b.args.id, 'B')
@@ -110,8 +121,8 @@ const passed = []
   await flush()
   a.resolve({ data: [{ peer_id: 'a', chat_type: 'channel', title: 'A' }] })
   await flush()
-  assert.equal(s.previewGroups.value[0].peer_id, 'b')
-  assert.equal(s.previewGroupsLoading.value, false)
+  assert.equal(preview.previewGroups.value[0].peer_id, 'b')
+  assert.equal(preview.previewGroupsLoading.value, false)
   passed.push('account B remains selected after account A response finishes last')
   s.dialogVisible.value = false
   s.openEdit(original)
@@ -182,25 +193,131 @@ const passed = []
   assert.equal(s.templates.value[0].name, 'current')
   api.GetTgDownloadTemplates = initialLoad
   passed.push('template lists ignore older responses')
-  s.rules.value.preview_enabled = true
-  s.rules.value.cleanup_local_files = true
+  saveDeferred = undefined
+  s.openEdit(original)
+  Object.assign(s.rules.value, {
+    download_mode: 'monitor',
+    backfill_mode: 'date',
+    backfill_date: '2025-01-02',
+    group_mode: 'message',
+    include_album_siblings: false,
+    checksum_mode: 'md5',
+    publish_mode: 'cover_reply',
+    upload_mode: 'bot',
+    preview_enabled: true,
+    cleanup_local_files: true
+  })
+  s.activeTab.value = 'caption'
   s.applyPreset('forward')
-  await flush()
+  assert.equal(s.mode.value, 'forward')
+  assert.equal(s.activeTab.value, 'scope')
   assert.equal(s.rules.value.preview_enabled, false)
   assert.equal(s.rules.value.cleanup_local_files, false)
   assert.equal(s.rules.value.upload_mode, 'account')
-  s.rules.value.preview_enabled = true
   s.applyPreset('download')
-  await flush()
   assert.equal(s.rules.value.preview_enabled, false)
-  passed.push('forward and local-only presets disable incompatible previews and cleanup')
+  assert.equal(s.rules.value.checksum_mode, 'md5')
+  s.applyPreset('publish')
+  assert.equal(s.rules.value.publish_mode, 'cover_reply')
+  assert.equal(s.rules.value.upload_mode, 'bot')
+  assert.equal(s.rules.value.preview_enabled, true)
+  assert.equal(s.rules.value.cleanup_local_files, true)
+  assert.equal(s.rules.value.download_mode, 'monitor')
+  assert.equal(s.rules.value.backfill_date, '2025-01-02')
+  assert.equal(s.rules.value.group_mode, 'message')
+  assert.equal(s.rules.value.include_album_siblings, false)
+  passed.push('switching modes keeps monitoring, filters and independent draft settings')
+  for (const publish_mode of ['none', 'forward', 'album']) {
+    const draft = { ...s.rules.value, publish_mode, preview_enabled: false }
+    const saved = rules.rulesForSave(draft)
+    assert.equal(saved.backfill_mode, 'count')
+    assert.equal(saved.backfill_date, null)
+    assert.equal(draft.backfill_date, '2025-01-02')
+    draft.download_mode = 'both'
+    assert.equal(rules.rulesForSave(draft).backfill_date, '2025-01-02')
+    draft.backfill_mode = 'all'
+    assert.equal(rules.rulesForSave(draft).backfill_date, null)
+  }
+  passed.push('only active date filters are saved, including when editing a publishing template')
+  Object.assign(s.rules.value, {
+    filename_mode: 'template',
+    filename_template: '',
+    caption_mode: 'template',
+    caption_template: '',
+    bot_api_url: 'invalid',
+    backfill_date: '',
+    send_interval_secs: 8,
+    keyword_library_id: 'lib'
+  })
+  s.applyPreset('forward')
+  s.form.initial_limit = undefined
+  await s.saveTemplate()
+  const forward = calls.saves.at(-1)
+  assert.equal(forward.rules.download_mode, 'monitor')
+  assert.equal(forward.rules.publish_mode, 'forward')
+  assert.equal(forward.rules.group_mode, 'message')
+  assert.equal(forward.rules.send_interval_secs, 8)
+  assert.equal(forward.rules.keyword_library_id, 'lib')
+  assert.equal(forward.rules.preview_enabled, false)
+  assert.equal(forward.rules.preview_target_chat_id, null)
+  assert.equal(forward.rules.cleanup_local_files, false)
+  assert.equal(forward.rules.checksum_mode, 'none')
+  assert.equal(forward.rules.filename_mode, 'original')
+  assert.equal(forward.rules.caption_mode, 'original')
+  assert.equal(forward.rules.bot_api_url, 'https://api.telegram.org')
+  assert.equal(forward.rules.backfill_mode, 'count')
+  assert.equal(forward.rules.backfill_date, null)
+  assert.equal(forward.initial_limit, 50)
+  assert.deepEqual(forward.caption_keywords, ['keep'])
+  assert.deepEqual(forward.media_types, ['image'])
+  assert.deepEqual(forward.rules.exclude_keywords, ['original'])
+  assert.equal(taskMode.rangeLabel(forward.rules, 50), '仅监听新消息')
+  passed.push(
+    'forward saves retain matching rules and omit hidden file, caption and preview drafts'
+  )
+  assert.equal(s.mediaLabel([], forward.rules), '文字和媒体')
+  assert.equal(s.mediaLabel([], { ...forward.rules, min_size_mb: 1 }), '仅媒体')
+  assert.equal(s.mediaLabel([], { ...forward.rules, max_size_mb: 10 }), '仅媒体')
+  assert.equal(s.mediaLabel(['image'], forward.rules), '图片')
+  assert.equal(s.mediaLabel([], null), '全部媒体')
+  passed.push('forward template summaries exclude text when media size is constrained')
+  const legacy = template()
+  legacy.rules.preview_enabled = true
+  s.openEdit(legacy)
+  assert.equal(s.mode.value, 'publish')
+  assert.equal(taskMode.modeLabel(s.rules.value), '仅发布视频预览')
+  await s.saveTemplate()
+  const savedPreview = calls.saves.at(-1).rules
+  assert.equal(savedPreview.publish_mode, 'none')
+  assert.equal(savedPreview.preview_enabled, true)
+  assert.equal(savedPreview.preview_target_chat_id, 'saved-chat')
+  passed.push('existing preview-only templates keep their saved target')
+  s.openCreate()
+  s.form.name = 'Local'
+  s.applyPreset('publish')
+  assert.equal(s.rules.value.publish_mode, 'album')
+  const publish = setup('components/PublishOptions.vue', { modelValue: s.rules.value })
+  publish.selectPublishMode('none')
+  assert.equal(s.mode.value, 'publish')
+  assert.equal(s.rules.value.preview_enabled, true)
+  s.applyPreset('download')
+  s.rules.value.checksum_mode = 'sha256'
+  await s.saveTemplate()
+  const local = calls.saves.at(-1).rules
+  assert.equal(local.publish_mode, 'none')
+  assert.equal(local.preview_enabled, false)
+  assert.equal(local.checksum, 'sha256')
+  assert.equal(local.cleanup_local_files, false)
+  passed.push(
+    'new drafts are isolated, preview-only selection works and local mode keeps file settings'
+  )
   s.rules.value.preview_account_id = 'Z'
   await flush()
   const z = calls.groups.at(-1)
   callbacks.forEach((fn) => fn())
   z.resolve({ data: [{ peer_id: 'stale', chat_type: 'channel' }] })
   await flush()
-  assert(!s.previewGroups.value.some((x) => x.peer_id === 'stale'))
+  assert(!preview.previewGroups.value.some((x) => x.peer_id === 'stale'))
   passed.push('unmount invalidates pending preview response')
   console.log(JSON.stringify({ passed: passed.length, cases: passed }, null, 2))
 })().catch((error) => {

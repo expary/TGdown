@@ -5,7 +5,7 @@ const assert = require('node:assert/strict')
 const { createRequire } = require('node:module')
 const appRequire = createRequire(path.resolve(__dirname, '../package.json'))
 const vue = appRequire('vue')
-const compiler = appRequire('@vue/compiler-sfc')
+const compiler = appRequire('vue/compiler-sfc')
 const ts = appRequire('typescript')
 
 const file = path.resolve(__dirname, '../src/views/Tg/Download/components/TransferProgress.vue')

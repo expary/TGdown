@@ -4,15 +4,25 @@ const assert = require('node:assert/strict')
 const { createRequire } = require('node:module')
 const appRequire = createRequire(require('node:path').resolve(__dirname, '../package.json'))
 const vue = appRequire('vue')
-const compiler = appRequire('@vue/compiler-sfc')
-const ts = appRequire('typescript')
+const compiler = appRequire('vue/compiler-sfc')
+const { compile, loadModule, taskMode } = require('./tg-template-modules.cjs')
 const file = require('node:path').resolve(__dirname, '../src/views/Tg/Download/Download.vue')
 const source = fs.readFileSync(file, 'utf8')
 const descriptor = compiler.parse(source, { filename: file }).descriptor
 const content = compiler.compileScript(descriptor, { id: 'download-regression' }).content
-const compiled = ts.transpileModule(content, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
-}).outputText
+const compiled = compile(content)
+// Compile the toolbar button itself so a disabled entry can't pass by calling the handler directly.
+const createButtonNode = descriptor.template.ast.children
+  .flatMap((root) => root.children || [])
+  .flatMap((node) => node.children || [])
+  .find((node) => node.tag === 'BaseButton' && node.children[0]?.content.trim() === '创建任务')
+assert.ok(createButtonNode, 'Missing 创建任务 button')
+const renderCreateButton = vue.compile(createButtonNode.loc.source, { isCustomElement: () => true })
+function clickCreateButton(state) {
+  const { props } = renderCreateButton(vue.proxyRefs(state), [])
+  assert.ok(!props.disabled && !props.loading, '创建任务 should be clickable')
+  return props.onClick()
+}
 const deferred = () => {
   let resolve, reject
   const promise = new Promise((yes, no) => {
@@ -74,8 +84,21 @@ function harness(overrides = {}, query = {}) {
         onDeactivated: (cb) => deactivated.push(cb),
         onUnmounted: (cb) => unmounted.push(cb)
       }
+    if (id === '../task-mode') return taskMode
+    if (id === './useTaskDetail') {
+      return loadModule('Download/useTaskDetail.ts', {
+        vue: imports('vue'),
+        '@/api/tgdownload': api,
+        '../task-mode': taskMode
+      })
+    }
     if (id === 'vue-router')
-      return { useRouter: () => ({ currentRoute: vue.ref({ query }), push() {} }) }
+      return {
+        useRouter: () => ({
+          currentRoute: vue.ref({ query }),
+          push: (to) => calls.push(['push', to])
+        })
+      }
     if (id === 'element-plus')
       return {
         ElMessage: new Proxy({}, { get: (_, key) => (message) => messages.push([key, message]) }),
@@ -480,6 +503,71 @@ function harness(overrides = {}, query = {}) {
     assert.equal(s.detailLoading.value, false)
     h.unmount()
   })
+  await test('creation stays accessible with only a Bot and refreshes after account setup', async () => {
+    let accounts = []
+    let botChatReads = 0
+    const h = harness({
+      GetTgAccountList: async ({ account_type, status }) => {
+        assert.equal(status, '0')
+        return list(account_type === 'bot' ? [{ id: 'bot' }] : accounts)
+      },
+      GetTgBotChatList: async () => {
+        botChatReads++
+        return list([])
+      }
+    })
+    const s = h.state
+    h.mounted.forEach((cb) => cb())
+    await tick()
+    assert.equal(s.needsTgAccount.value, true)
+    await clickCreateButton(s)
+    assert.equal(s.taskDialogVisible.value, true)
+    assert.equal(s.taskSetupError.value, '')
+    assert.equal(s.needsTgAccount.value, true)
+    assert.equal(s.canCreateTask.value, false)
+    await s.createTask()
+    assert.equal(h.calls.length, 0)
+    assert.equal(botChatReads, 0)
+    await s.handleAccountSetup()
+    assert.equal(s.taskDialogVisible.value, false)
+    assert.equal(h.calls[0][1].name, 'TgAccountSettings')
+    assert.equal(h.calls[0][1].query.tab, 'account')
+    h.deactivate()
+    accounts = [{ id: 'added' }]
+    h.activate()
+    await tick()
+    assert.equal(s.accounts.value[0].id, 'added')
+    assert.equal(s.needsTgAccount.value, false)
+    await clickCreateButton(s)
+    assert.equal(s.canCreateTask.value, true)
+    await s.createTask()
+    const [, payload] = h.calls.find(([name]) => name === 'create')
+    assert.equal(payload.account_id, 'added')
+    assert.equal(payload.peer_id, 'added-group')
+    assert.equal(payload.template_id, undefined)
+    h.unmount()
+  })
+  await test('failed account loads offer retry instead of missing-account guidance', async () => {
+    let fail = true
+    const h = harness({
+      GetTgAccountList: async ({ account_type }) => {
+        if (fail && account_type === 'tg') throw new Error('账号读取失败')
+        return list([{ id: account_type }])
+      }
+    })
+    const s = h.state
+    const opening = clickCreateButton(s)
+    assert.equal(s.needsTgAccount.value, false)
+    await opening
+    assert.equal(s.taskSetupError.value, '账号读取失败')
+    assert.equal(s.needsTgAccount.value, false)
+    assert.equal(s.canCreateTask.value, false)
+    fail = false
+    await s.openTaskDialog()
+    assert.equal(s.taskSetupError.value, '')
+    assert.equal(s.canCreateTask.value, true)
+    h.unmount()
+  })
   await test('creation selects refreshed accounts and route template', async () => {
     const h = harness(
       {
@@ -551,8 +639,8 @@ function harness(overrides = {}, query = {}) {
     })
     const s = h.state
     await s.openTaskDialog('preview')
-    assert.equal(s.templatePublishes.value, false)
-    assert.equal(s.templateNeedsUpload.value, true)
+    assert.equal(s.needsTarget.value, false)
+    assert.equal(s.needsSender.value, true)
     assert.equal(s.canCreateTask.value, true)
     await s.createTask()
     const [, payload] = h.calls.find(([name]) => name === 'create')
@@ -560,9 +648,7 @@ function harness(overrides = {}, query = {}) {
     assert.equal(payload.target_chat_id, undefined)
     assert.equal(payload.monitor, false)
     assert.ok(
-      h.messages.some(
-        ([type, message]) => type === 'success' && message === '历史媒体下载任务已创建'
-      )
+      h.messages.some(([type, message]) => type === 'success' && message === '发布任务已创建')
     )
     h.unmount()
   })
@@ -768,8 +854,123 @@ function harness(overrides = {}, query = {}) {
     assert.equal(h.messages.length, 0)
     assert.equal(h.state.taskActionId.value, null)
   })
-  assert.ok(source.includes('@click="openTaskDialog()"'))
-  assert.ok(source.includes('v-else-if="templateNeedsUpload"'))
+  await test('forward-only monitoring requires a chosen destination and sends no history limit or Bot', async () => {
+    const h = harness({
+      GetTgDownloadTemplates: async () =>
+        list([
+          template('forward', {
+            download_mode: 'monitor',
+            publish_mode: 'forward',
+            upload_mode: 'account'
+          })
+        ]),
+      GetTgGroups: async () => ({
+        data: [
+          { peer_id: 'from', chat_type: 'channel' },
+          { peer_id: 'dest', chat_type: 'supergroup' }
+        ]
+      }),
+      GetTgBotChatList: async () => {
+        throw new Error('unexpected bot request')
+      }
+    })
+    const s = h.state
+    await s.openTaskDialog('forward')
+    assert.equal(s.isForwardMode.value, true)
+    assert.equal(s.needsTarget.value, true)
+    assert.equal(s.canCreateTask.value, false)
+    assert.equal(s.showHistoryCount.value, false)
+    assert.match(s.taskModeDescription.value, /原样转发.*仅监听新消息/)
+    assert.doesNotMatch(s.taskModeDescription.value, /下载|上传|历史/)
+    s.taskLimit.value = undefined
+    s.targetGroupKey.value = 'dest:supergroup'
+    assert.equal(s.canCreateTask.value, true)
+    await s.createTask()
+    const [, payload] = h.calls.find(([name]) => name === 'create')
+    assert.equal(payload.monitor, true)
+    assert.equal(payload.limit, undefined)
+    assert.equal(payload.upload_account_id, 'account-current')
+    assert.equal(payload.peer_id, 'from')
+    assert.equal(payload.target_chat_id, 'dest')
+    assert.equal(payload.target_chat_type, 'supergroup')
+    assert.equal(payload.bot_id, undefined)
+    assert.deepEqual(h.messages, [['success', '转发任务已创建，已启用持续监听']])
+    h.unmount()
+  })
+  await test('history count only applies to templates using a quantity', async () => {
+    const h = harness({
+      GetTgDownloadTemplates: async () =>
+        list([
+          template('recent', { download_mode: 'history', backfill_mode: 'count' }),
+          template('all', { download_mode: 'history', backfill_mode: 'all' }),
+          template('date', {
+            download_mode: 'both',
+            backfill_mode: 'date',
+            backfill_date: '2024-10-20'
+          })
+        ])
+    })
+    const s = h.state
+    await s.openTaskDialog('recent')
+    s.taskLimit.value = 0
+    assert.equal(s.canCreateTask.value, false)
+    assert.equal(s.showHistoryCount.value, true)
+    s.applySelectedTemplate('all')
+    s.taskLimit.value = 0
+    assert.equal(s.canCreateTask.value, true)
+    assert.equal(s.showHistoryCount.value, false)
+    assert.match(s.taskModeDescription.value, /全部历史/)
+    s.applySelectedTemplate('date')
+    assert.equal(s.showHistoryCount.value, false)
+    assert.match(s.taskModeDescription.value, /2024-10-20/)
+    await s.createTask()
+    const [, payload] = h.calls.find(([name]) => name === 'create')
+    assert.equal(payload.limit, undefined)
+    assert.equal(payload.upload_account_id, undefined)
+    assert.equal(payload.target_chat_id, undefined)
+    h.unmount()
+  })
+  await test('forwarded counts use receipts instead of the internal downloaded flag', async () => {
+    const h = harness()
+    const s = h.state
+    s.detailTask.value = { rules: { publish_mode: 'forward' }, downloaded_count: 5 }
+    const row = { status: 'downloaded', media_type: 'message' }
+    s.detailRecords.value = [
+      row,
+      { ...row, publish_in_progress: true },
+      { ...row, published_message_ids: [123] },
+      { status: 'failed' },
+      { status: 'skipped' }
+    ]
+    assert.equal(s.forwardedCount.value, 1)
+    assert.equal(s.recordMediaTypeLabel('message'), '文字')
+    assert.deepEqual(
+      s.detailRecords.value.map((r) => s.recordStatusLabel(s.recordStatus(r))),
+      ['待转发', '待核对', '已转发', '失败', '已跳过']
+    )
+    assert.equal(s.publishReceiptLabel(row), '—')
+    assert.equal(s.publishReceiptLabel(s.detailRecords.value[2]), '123')
+    s.detailTask.value = { rules: { publish_mode: 'none' } }
+    assert.equal(s.recordStatusLabel(s.recordStatus(row)), '已下载')
+    h.unmount()
+  })
+  await test('resuming a forward warns about missing receipts and possible duplicates', async () => {
+    let text = ''
+    const h = harness({
+      confirm: async (message, title) => {
+        text = title + message
+      }
+    })
+    await h.state.toggleTaskPause({
+      ...task('forward'),
+      status: 'paused',
+      rules: { publish_mode: 'forward' }
+    })
+    assert.match(text, /转发.*回执.*重复/)
+    assert.doesNotMatch(text, /下载|上传|发布|预览/)
+    h.unmount()
+  })
+  assert.ok(source.includes('v-else-if="needsSender"'))
   console.log(JSON.stringify({ passed: tests.length, tests }, null, 2))
 })().catch((error) => {
   console.error(error)
