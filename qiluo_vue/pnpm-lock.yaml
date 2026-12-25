@@ -169,8 +169,8 @@ importers:
         specifier: ^5.2.4
         version: 5.2.4(vite@5.4.21)(vue@3.5.47)
       '@vitejs/plugin-vue-jsx':
-        specifier: ^4.2.0
-        version: 4.2.0(vite@5.4.21)(vue@3.5.47)
+        specifier: ^5.1.8
+        version: 5.1.8(vite@5.4.21)(vue@3.5.47)
       '@vue/compiler-sfc':
         specifier: 3.5.47
         version: 3.5.47
@@ -3295,17 +3295,18 @@ packages:
       - supports-color
     dev: true
 
-  /@vitejs/plugin-vue-jsx@4.2.0(vite@5.4.21)(vue@3.5.47):
-    resolution: {integrity: sha512-DSTrmrdLp+0LDNF77fqrKfx7X0ErRbOcUAgJL/HbSesqQwoUvUQ4uYQqaex+rovqgGcoPqVk+AwUh3v9CuiYIw==}
-    engines: {node: ^18.0.0 || >=20.0.0}
+  /@vitejs/plugin-vue-jsx@5.1.8(vite@5.4.21)(vue@3.5.47):
+    resolution: {integrity: sha512-thinM+LxD/qo44VU30UQutsWn5SHHna0HSCVT2ZR6dlVZb/eh/N3AvlbQnoLqC6VFdb2FGCmmA0XJmQZ8ZLgvw==}
+    engines: {node: ^20.19.0 || >=22.12.0}
     peerDependencies:
-      vite: ^5.0.0 || ^6.0.0
+      vite: ^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0
       vue: ^3.0.0
     dependencies:
       '@babel/core': 7.29.21
+      '@babel/plugin-syntax-typescript': 7.29.17(@babel/core@7.29.21)
       '@babel/plugin-transform-typescript': 7.29.20(@babel/core@7.29.21)
       '@rolldown/pluginutils': 1.1.2
-      '@vue/babel-plugin-jsx': 1.5.0(@babel/core@7.29.21)
+      '@vue/babel-plugin-jsx': 2.0.1(@babel/core@7.29.21)
       vite: 5.4.21(@types/node@20.19.43)(less@4.9.1)(terser@5.51.4)
       vue: 3.5.47(typescript@5.4.5)
     transitivePeerDependencies:
@@ -3341,12 +3342,12 @@ packages:
       vscode-uri: 3.2.0
     dev: true
 
-  /@vue/babel-helper-vue-transform-on@1.5.0:
-    resolution: {integrity: sha512-0dAYkerNhhHutHZ34JtTl2czVQHUNWv6xEbkdF5W+Yrv5pCWsqjeORdOgbtW2I9gWlt+wBmVn+ttqN9ZxR5tzA==}
+  /@vue/babel-helper-vue-transform-on@2.0.1:
+    resolution: {integrity: sha512-uZ66EaFbnnZSYqYEyplWvn46GhZ1KuYSThdT68p+am7MgBNbQ3hphTL9L+xSIsWkdktwhPYLwPgVWqo96jDdRA==}
     dev: true
 
-  /@vue/babel-plugin-jsx@1.5.0(@babel/core@7.29.21):
-    resolution: {integrity: sha512-mneBhw1oOqCd2247O0Yw/mRwC9jIGACAJUlawkmMBiNmL4dGA2eMzuNZVNqOUfYTa6vqmND4CtOPzmEEEqLKFw==}
+  /@vue/babel-plugin-jsx@2.0.1(@babel/core@7.29.21):
+    resolution: {integrity: sha512-a8CaLQjD/s4PVdhrLD/zT574ZNPnZBOY+IhdtKWRB4HRZ0I2tXBi5ne7d9eCfaYwp5gU5+4KIyFTV1W1YL9xZA==}
     peerDependencies:
       '@babel/core': ^7.0.0-0
     peerDependenciesMeta:
@@ -3360,15 +3361,15 @@ packages:
       '@babel/template': 7.29.17
       '@babel/traverse': 7.29.20
       '@babel/types': 7.29.20
-      '@vue/babel-helper-vue-transform-on': 1.5.0
-      '@vue/babel-plugin-resolve-type': 1.5.0(@babel/core@7.29.21)
+      '@vue/babel-helper-vue-transform-on': 2.0.1
+      '@vue/babel-plugin-resolve-type': 2.0.1(@babel/core@7.29.21)
       '@vue/shared': 3.5.48
     transitivePeerDependencies:
       - supports-color
     dev: true
 
-  /@vue/babel-plugin-resolve-type@1.5.0(@babel/core@7.29.21):
-    resolution: {integrity: sha512-Wm/60o+53JwJODm4Knz47dxJnLDJ9FnKnGZJbUUf8nQRAtt6P+undLUAVU3Ha33LxOJe6IPoifRQ6F/0RrU31w==}
+  /@vue/babel-plugin-resolve-type@2.0.1(@babel/core@7.29.21):
+    resolution: {integrity: sha512-ybwgIuRGRRBhOU37GImDoWQoz+TlSqap65qVI6iwg/J7FfLTLmMf97TS7xQH9I7Qtr/gp161kYVdhr1ZMraSYQ==}
     peerDependencies:
       '@babel/core': ^7.0.0-0
     dependencies:
@@ -7064,7 +7065,7 @@ packages:
       graceful-fs: 4.2.12
       make-dir: 5.1.0
       mime: 1.6.0
-      needle: 3.5.0
+      needle: 3.5.2
       probe-image-size: 7.5.0
       source-map: 0.6.1
     transitivePeerDependencies:
@@ -7567,8 +7568,8 @@ packages:
     dev: true
     optional: true
 
-  /needle@3.5.0:
-    resolution: {integrity: sha512-jaQyPKKk2YokHrEg+vFDYxXIHTCBgiZwSHOoVx/8V3GIBS8/VN6NdVRmg8q1ERtPkMvmOvebsgga4sAj5hls/w==}
+  /needle@3.5.2:
+    resolution: {integrity: sha512-J/5SQ98P+1zuGyoWYQQSm2SXI18RLYAcAogphaKURQsiz3RLjfFKbNP8u2QqQXbGmhSiXL3H6MpOcAHCXFWVew==}
     engines: {node: '>= 4.4.x'}
     hasBin: true
     requiresBuild: true
