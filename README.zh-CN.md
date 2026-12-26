@@ -1,6 +1,6 @@
 # TGdown
 
-[English](README.md) · [前端操作](qiluo_vue/README.zh-CN.md) · [单核 1 GiB 部署](docs/TG_LOWMEM.md)
+[English](README.md) · [前端操作](qiluo_vue/README.zh-CN.md) · [单核 1 GiB 部署](docs/TG_LOWMEM.md) · [开发文档与下载任务拆分方案](doc.md)
 
 TGdown 使用 Rust 和 Vue 3 管理 Telegram 账号、机器人、媒体下载与发布任务。控制台的分析页和工作台从当前服务读取账号、任务和模板，顶栏可切换明暗主题。管理员登录和 Telegram 登录相互独立。
 

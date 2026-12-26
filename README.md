@@ -1,6 +1,6 @@
 # TGdown
 
-[中文说明](README.zh-CN.md) · [Frontend guide](qiluo_vue/README.md) · [Single-core deployment](docs/TG_LOWMEM.md)
+[中文说明](README.zh-CN.md) · [Frontend guide](qiluo_vue/README.md) · [Single-core deployment](docs/TG_LOWMEM.md) · [Developer guide](doc.md)
 
 TGdown is a Rust and Vue 3 dashboard for Telegram accounts, bots, media downloads and publishing workflows. The dashboard and workplace read account, task and template data from the local API. The header includes a persistent light and dark theme switch.
 
