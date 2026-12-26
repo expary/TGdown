@@ -416,9 +416,18 @@ fn needs_batch(task: &TgDownloadTask, record: &TgDownloadRecord) -> bool {
                 && owned_paths(task, record).next().is_some()))
 }
 
+#[cfg(test)]
 fn publish_batches(
     task: &TgDownloadTask,
     records: &[TgDownloadRecord],
+) -> Vec<Vec<TgDownloadRecord>> {
+    selected_batches(task, records, |record| needs_batch(task, record))
+}
+
+fn selected_batches(
+    task: &TgDownloadTask,
+    records: &[TgDownloadRecord],
+    select: impl Fn(&TgDownloadRecord) -> bool,
 ) -> Vec<Vec<TgDownloadRecord>> {
     let rules = &task.rules;
     // Keep the entire album (and its original position) when only one member
@@ -428,7 +437,7 @@ fn publish_batches(
     } else {
         records
             .iter()
-            .filter(|r| r.grouped_id.is_some() && needs_batch(task, r))
+            .filter(|r| r.grouped_id.is_some() && select(r))
             .filter_map(|r| r.grouped_id)
             .collect()
     };
@@ -445,7 +454,7 @@ fn publish_batches(
             }
             *grouped.entry(group).or_insert(batches.len())
         } else {
-            if !needs_batch(task, record) {
+            if !select(record) {
                 continue;
             }
             batches.len()
@@ -618,18 +627,66 @@ async fn is_running(task_id: i64) -> bool {
         .is_some_and(|s| s.running && !s.pause_requested)
 }
 
+fn pending_copy(snapshot: &DownloadSnapshot, record: &TgDownloadRecord, through: i32) -> bool {
+    record.message_id > snapshot.last_scanned_message_id.unwrap_or(0)
+        && record.message_id <= through
+        && media_pipeline::requires_local_copy(record, &snapshot.task.rules)
+}
+
+fn check_copy(
+    task: &TgDownloadTask,
+    batch: &[TgDownloadRecord],
+    record: &TgDownloadRecord,
+    check_digest: bool,
+) -> Result<bool> {
+    let source = verified_source(task, record)?;
+    media_pipeline::valid_local_copy(task, record, batch, &source, check_digest).map_err(|e| {
+        Error::Message(format!(
+            "消息 {} 的处理副本校验失败，已保留进度: {e}",
+            record.message_id
+        ))
+    })
+}
+
+fn pending_batches(snapshot: &DownloadSnapshot) -> Result<Vec<Vec<TgDownloadRecord>>> {
+    let task = &snapshot.task;
+    let check = |record: &TgDownloadRecord| {
+        snapshot
+            .pending_scan_through
+            .is_some_and(|through| pending_copy(snapshot, record, through))
+    };
+    let mut batches = selected_batches(task, &snapshot.records, |record| {
+        needs_batch(task, record) || check(record)
+    });
+    // Invalidate only the working batch. The journal replaces the saved paths
+    // after a successful rebuild. No publish or preview receipts are reset.
+    for batch in &mut batches {
+        for index in 0..batch.len() {
+            let record = &batch[index];
+            if check(record)
+                && record.processed_path.is_some()
+                && !check_copy(task, batch, record, true)?
+            {
+                let record = &mut batch[index];
+                record.processed_path = None;
+                record.checksum = None;
+                record.checksum_algorithm = None;
+            }
+        }
+    }
+    batches.retain(|batch| batch.iter().any(|record| needs_batch(task, record)));
+    Ok(batches)
+}
+
 async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
     let id = task.task_id;
-    let batches = {
-        let tasks = DOWNLOAD_TASKS.lock().await;
-        let state = tasks
-            .get(&id)
-            .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-        if state.pause_requested {
-            return Ok(());
-        }
-        publish_batches(task, &state.records)
-    };
+    let snapshot = task_snapshot(id).await?;
+    if snapshot.pause_requested {
+        return Ok(());
+    }
+    let batches = tokio::task::spawn_blocking(move || pending_batches(&snapshot))
+        .await
+        .map_err(|_| Error::Message("本批媒体检查中断，已保留进度".into()))??;
     let journal = TaskJournal(id);
     for mut batch in batches {
         if !is_running(id).await {
@@ -2145,7 +2202,25 @@ fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> Result<()> {
         {
             continue;
         }
-        verified_source(task, record)?;
+        if !media_pipeline::requires_local_copy(record, &task.rules) {
+            verified_source(task, record)?;
+        }
+    }
+    if task.rules.publish_mode == "none" {
+        for batch in selected_batches(task, &snapshot.records, |record| {
+            pending_copy(snapshot, record, through)
+        }) {
+            for record in &batch {
+                if pending_copy(snapshot, record, through)
+                    && !check_copy(task, &batch, record, false)?
+                {
+                    return Err(Error::Message(format!(
+                        "消息 {} 的处理副本缺失或不完整，已保留进度，请继续任务以重建",
+                        record.message_id
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }

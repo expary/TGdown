@@ -3,7 +3,7 @@
 import argparse
 from contextlib import closing, contextmanager
 from hashlib import sha256
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import ssl
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -41,8 +42,10 @@ def initialize(work, web):
     return db
 
 
-def fetch(port, path):
-    with closing(HTTPConnection('127.0.0.1', port, timeout=5)) as conn:
+def fetch(port, path, tls=None):
+    connection = (HTTPSConnection('127.0.0.1', port, timeout=5, context=tls) if tls
+                  else HTTPConnection('127.0.0.1', port, timeout=5))
+    with closing(connection) as conn:
         conn.request('GET', path)
         response = conn.getresponse()
         if response.status != 200:
@@ -50,27 +53,55 @@ def fetch(port, path):
         return response.read()
 
 
-@contextmanager
-def server(binary, work, db):
+def server_env(work, db, port, https=False):
     config = (ROOT / 'config/lowmem.yaml').read_text(encoding='utf-8')
     if not all(field in config for field in (
         '  binding: 127.0.0.1\n', '  port: 5001\n', 'TGDOWN_DATABASE_URL', 'TGDOWN_JWT_SECRET',
     )):
         raise RuntimeError('Review the lowmem configuration before using this isolated test')
+    if https:
+        original = "ssl: { enable: false, key: '', cert: '' }"
+        assert original in config
+        config = config.replace(original, "ssl: { enable: true, key: 'key.pem', cert: 'cert.pem' }")
+    config = config.replace(':5001', f':{port}').replace('  port: 5001\n', f'  port: {port}\n')
+    (work / 'config/smoke.yaml').write_text(config, encoding='utf-8')
+    return dict(PATH=os.environ['PATH'], HOME=str(work), environment='smoke',
+               TGDOWN_DATABASE_URL=f'sqlite://{db}', TGDOWN_JWT_SECRET=secrets.token_hex(32),
+               TOKIO_WORKER_THREADS='1')
+
+
+def check_failed_startup(binary, work, db, conn):
+    def fails(port, https, message):
+        attempt = subprocess.run([binary], cwd=work, env=server_env(work, db, port, https),
+                                 capture_output=True, timeout=15, text=True)
+        output = attempt.stdout + attempt.stderr
+        assert attempt.returncode > 0 and message in output and f'127.0.0.1:{port}' in output, output
+        assert 'Starting HTTP' not in output
+        assert not conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'tg_%'").fetchall()
+        assert not conn.execute('SELECT id FROM sys_menu').fetchall()
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        sock.listen()
+        port = sock.getsockname()[1]
+        for https in (False, True):
+            fails(port, https, 'Failed to bind to address')
+    fails(port, True, 'Failed to load TLS config')
+    print('PASS  HTTP/HTTPS port conflicts and missing TLS files exit nonzero before database setup')
+
+
+@contextmanager
+def server(binary, work, db, tls=None):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-    config = config.replace(':5001', f':{port}').replace('  port: 5001\n', f'  port: {port}\n')
-    (work / 'config/smoke.yaml').write_text(config, encoding='utf-8')
-    env = dict(PATH=os.environ['PATH'], HOME=str(work), environment='smoke',
-               TGDOWN_DATABASE_URL=f'sqlite://{db}', TGDOWN_JWT_SECRET=secrets.token_hex(32),
-               TOKIO_WORKER_THREADS='1')
+    env = server_env(work, db, port, tls is not None)
     proc = subprocess.Popen([binary], cwd=work, env=env, stdout=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 20
         while proc.poll() is None:
             try:
-                page = fetch(port, '/')
+                page = fetch(port, '/', tls)
                 break
             except ConnectionRefusedError:
                 if time.monotonic() >= deadline:
@@ -79,7 +110,7 @@ def server(binary, work, db):
         else:
             raise RuntimeError(f'Server exited during startup with code {proc.returncode}')
         assert page == (work / 'data/web/index.html').read_bytes()
-        captcha = json.loads(fetch(port, '/api/sys/auth/get_captcha?client_id=tg-smoke'))['data']
+        captcha = json.loads(fetch(port, '/api/sys/auth/get_captcha?client_id=tg-smoke', tls))['data']
         assert captcha['captcha_on_off'] is True and captcha['img'] and captcha['uuid']
         yield port
         assert proc.poll() is None, 'Server exited during the test'
@@ -127,6 +158,78 @@ def snapshots(conn):
         'SELECT task_id,snapshot_json FROM tg_download_task_state')}
 
 
+def check_copy_recovery(binary, work, db, conn):
+    def cycle(seeds):
+        with conn:
+            conn.executemany('INSERT OR REPLACE INTO tg_download_task_state(task_id,snapshot_json) VALUES (?,?)',
+                             [(key, json.dumps(snapshot)) for key, snapshot in seeds.items()])
+        with server(binary, work, db):
+            deadline = time.monotonic() + 15
+            while True:
+                rows = snapshots(conn)
+                if all(rows[key]['task']['status'] in ('completed', 'error') for key in seeds):
+                    return rows
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Template recovery did not finish')
+                time.sleep(0.1)
+
+    seeds = {key: frozen_task(key) for key in range(11, 20)}
+    outputs = {}
+    for key, snapshot in seeds.items():
+        snapshot['task']['rules'].update(filename_mode='template', filename_template='copy-{original_filename}')
+        if key == 18:
+            snapshot['task']['rules']['checksum_mode'] = 'sha256'
+        source = work / snapshot['records'][0]['local_path']
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'test')
+        outputs[key] = source.parent / f'processed/{key}/21/copy-sample.bin'
+
+    # Simulate interruption after the journal write but before the cursor commit.
+    initial = cycle(seeds)
+    for key, snapshot in seeds.items():
+        assert initial[key]['task']['status'] == 'completed'
+        snapshot['records'] = initial[key]['records']
+        assert work / snapshot['records'][0]['processed_path'] == outputs[key]
+        assert outputs[key].read_bytes() == b'test'
+    untouched = outputs[11].stat().st_mtime_ns
+    outputs[12].unlink()
+    outputs[13].unlink()
+    seeds[13]['records'][0]['processed_path'] = None
+    (work / seeds[14]['records'][0]['local_path']).unlink()
+    outputs[15].write_bytes(b'')
+    outputs[16].write_bytes(b'te')
+    outputs[17].unlink()
+    outputs[17].mkdir()  # Block atomic replacement. Do not remove existing directories.
+    outputs[18].write_bytes(b'xxxx')
+    outputs[19].unlink()
+    seeds[19]['records'][0]['processed_path'] = seeds[19]['records'][0]['local_path']
+    recovered = cycle(seeds)
+    for key in seeds:
+        row = recovered[key]
+        if key in (14, 17):
+            assert row['task']['status'] == 'error' and '消息 21' in row['task']['error']
+            assert row['last_scanned_message_id'] == 15 and row['pending_scan_through'] == 25
+            continue
+        assert row['task']['status'] == 'completed', row['task'].get('error')
+        assert row['last_scanned_message_id'] == 25 and row.get('pending_scan_through') is None
+        assert work / row['records'][0]['processed_path'] == outputs[key]
+        assert outputs[key].read_bytes() == (work / row['records'][0]['local_path']).read_bytes() == b'test'
+    assert outputs[11].stat().st_mtime_ns == untouched
+    assert outputs[14].read_bytes() == b'test'
+    assert recovered[18]['records'][0]['checksum'] == sha256(b'test').hexdigest()
+    assert list(outputs[17].parent.iterdir()) == [outputs[17]]
+    outputs[17].rmdir()
+    retry = recovered[17]
+    retry['task']['status'] = 'running'
+    finished = cycle({17: retry})
+    assert finished[17]['task']['status'] == 'completed' and outputs[17].read_bytes() == b'test'
+    assert finished[17]['last_scanned_message_id'] == 25 and finished[17].get('pending_scan_through') is None
+    outputs[12].unlink()
+    with server(binary, work, db):
+        assert snapshots(conn) == finished and not outputs[12].exists()
+    print('PASS  Template outputs validated, failed rebuild retried, completed history left alone')
+
+
 def pending_long_name(work):
     # Reuse a complete local file without a Telegram login. Include the message
     # prefix in the length check and retain the full original name in the task.
@@ -148,10 +251,19 @@ def pending_long_name(work):
 def run(binary, web, work):
     db = initialize(work, web)
     with closing(sqlite3.connect(db)) as conn:
+        check_failed_startup(binary, work, db, conn)
         with server(binary, work, db):
             menus = check_schema(conn)
             assert snapshots(conn) == {}
         print('PASS 1  Empty SQLite startup, TG tables, menus, web index and captcha')
+        if shutil.which('openssl'):
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
+                            '-out', 'cert.pem', '-keyout', 'key.pem'],
+                           cwd=work, check=True, capture_output=True, timeout=15)
+            with server(binary, work, db, ssl.create_default_context(cafile=work / 'cert.pem')):
+                assert menus == check_schema(conn) and snapshots(conn) == {}
+            print('PASS  HTTPS startup, trusted local certificate and graceful shutdown')
         good, missing = frozen_task(1), frozen_task(2)
         long_name, long_source = pending_long_name(work)
         source = work / good['records'][0]['local_path']
@@ -202,6 +314,7 @@ def run(binary, web, work):
         print('PASS  Group snapshots (empty and populated) and avatar survived restarts')
         assert snapshots(conn) == rows and source.read_bytes() == b'test'
         assert long_source.read_bytes() == processed.read_bytes() == b'long'
+        check_copy_recovery(binary, work, db, conn)
         assert conn.execute('PRAGMA integrity_check').fetchone() == ('ok',)
         print('PASS 3  Stable snapshots, file bytes, deduplication counts, menus and SQLite integrity')
 
