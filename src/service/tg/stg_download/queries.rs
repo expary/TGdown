@@ -1,41 +1,14 @@
 //! Projections for the download page, analysis page and paged workplace.
 //! Keep transfer lookups and receipt counting out of the registry guard.
-use super::{transfer, DownloadTaskState, DOWNLOAD_TASKS};
+use super::registry::{DownloadTaskState, ReceiptCounts, DOWNLOAD_TASKS};
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::*;
+use crate::service::tg::transfer;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 const PAGE_SIZE: usize = 5;
-
-#[derive(Default, Clone, Copy)]
-pub(super) struct ReceiptCounts {
-    confirmed: usize,
-    excluded: usize,
-    videos: usize,
-    previews: usize,
-}
-
-impl ReceiptCounts {
-    pub(super) fn read(records: &[TgDownloadRecord]) -> Self {
-        let mut counts = Self::default();
-        for record in records {
-            let video = record.media_type == "video";
-            if video {
-                counts.videos += 1;
-                counts.previews += usize::from(record.preview_published);
-            }
-            if !video && record.cover_published && !record.cover_image_confirmed {
-                // A historical association with the album root is not a photo receipt.
-                counts.excluded += 1;
-            } else if record.published_message_ids.iter().any(|&id| id > 0) {
-                counts.confirmed += 1;
-            }
-        }
-        counts
-    }
-}
 
 struct Receipts {
     records: Arc<Vec<TgDownloadRecord>>,
@@ -377,7 +350,7 @@ mod tests {
             .published_message_ids
             .push(94);
         assert_eq!(row(&state).forwarded_count, Some(3));
-        let restored = super::super::restore_snapshot(state.snapshot());
+        let restored = super::super::recovery::restore_snapshot(state.snapshot());
         assert_eq!(row(&restored).forwarded_count, Some(3));
     }
     #[tokio::test]

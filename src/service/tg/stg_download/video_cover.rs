@@ -76,7 +76,7 @@ pub(super) async fn cache(
     let Some(size) = photo.size().filter(|s| (1..=LIMIT).contains(s)) else {
         return;
     };
-    let Ok(_permit) = super::transfer::acquire(account).await else {
+    let Ok(_permit) = crate::service::tg::transfer::acquire(account).await else {
         return;
     };
     // Put the timeout around network I/O only. Cancelling a write after

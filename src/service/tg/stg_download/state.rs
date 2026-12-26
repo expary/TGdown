@@ -1,0 +1,201 @@
+//! Task eligibility, pause requests, recovery guards and cursor transitions.
+
+use super::records::{needs_batch, transfer_pending};
+use super::registry::DownloadTaskState;
+use crate::common::error::{Error, Result};
+use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
+use crate::model::tg::download_persistence::{DownloadSnapshot, HistoryScan};
+
+pub(super) fn needs_monitor_seed(task: &TgDownloadTask, cursor: Option<i32>) -> bool {
+    task.monitor && task.rules.download_mode == "monitor" && cursor.is_none()
+}
+
+// Telegram IDs start at one. Zero is an initialized empty dialog.
+pub(super) fn seed_cursor(latest: Option<i32>) -> Option<i32> {
+    Some(latest.unwrap_or(0))
+}
+
+pub(super) const INCOMPLETE_DELIVERY: &str = "发布回执不完整，保留整组文件，请先核对目标群组";
+
+// Cover frames and preview frames can have only a count, without per-message
+// receipts. There is no safe way to filter those outputs on the next scan.
+pub(super) fn check_monitor_destinations(task: &TgDownloadTask) -> Result<()> {
+    if !task.monitor {
+        return Ok(());
+    }
+    // The signed Bot API dialog ID encodes the peer namespace; "supergroup" and
+    // "channel" both identify channel peers. Never compare bare message IDs.
+    let same =
+        |id: Option<&str>| id.and_then(|v| v.trim().parse::<i64>().ok()) == Some(task.peer_id);
+    if !matches!(task.rules.publish_mode.as_str(), "none" | "forward")
+        && same(task.target_chat_id.as_deref())
+    {
+        return Err(Error::bad_request(
+            "持续监听不能向来源会话发布媒体或封面，请更换发布目标或使用仅历史任务",
+        ));
+    }
+    if task.rules.preview_enabled && same(task.rules.preview_target_chat_id.as_deref()) {
+        return Err(Error::bad_request(
+            "持续监听不能向来源会话发送预览视频或预览帧，请更换预览目标或使用仅历史任务",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_history_scan(
+    history: Option<HistoryScan>,
+    cursor: Option<i32>,
+    pending: Option<i32>,
+    records: &[TgDownloadRecord],
+) -> Result<()> {
+    if let Some(page) = history {
+        if page.before <= 0
+            || page.newest < page.before
+            || page.selected > records.len()
+            || pending.is_some()
+            || cursor.is_some()
+            || records.iter().rev().take(page.selected).any(|r| {
+                r.status != "pending"
+                    || r.publish_in_progress
+                    || !r.published_message_ids.is_empty()
+            })
+        {
+            return Err(Error::bad_request(
+                "历史分页位置与任务记录不符，已停止扫描，请核对任务快照",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn should_schedule_task(status: &str, monitor: bool) -> bool {
+    status == "pending" || (monitor && status == "monitoring")
+}
+
+pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result<DownloadSnapshot> {
+    let status = state.task.status.as_str();
+    if pause
+        && !matches!(
+            status,
+            "pending" | "running" | "monitoring" | "pausing" | "paused"
+        )
+    {
+        return Err(Error::bad_request("任务当前不能暂停"));
+    }
+    if !pause && (state.running || !matches!(status, "paused" | "error")) {
+        return Err(Error::bad_request("任务当前不能继续"));
+    }
+    if !pause {
+        check_monitor_destinations(&state.task)?;
+        validate_history_scan(
+            state.history_scan,
+            state.last_scanned_message_id,
+            state.pending_scan_through,
+            &state.records,
+        )?;
+    }
+    let mut snapshot = state.snapshot();
+    snapshot.task.status = match (pause, state.running) {
+        (true, true) => "pausing",
+        (true, false) => "paused",
+        (false, _) => "pending",
+    }
+    .into();
+    snapshot.pause_requested = pause;
+    snapshot.task.error = None;
+    Ok(snapshot)
+}
+
+pub(super) fn finish_idle_monitor(state: &mut DownloadTaskState) -> bool {
+    if !state.running
+        || state.pause_requested
+        || state.pending_scan_through.is_some()
+        || state.task.status != "running"
+        || state
+            .records
+            .iter()
+            .any(|r| transfer_pending(r) || r.publish_in_progress || needs_batch(&state.task, r))
+    {
+        return false;
+    }
+    state.running = false;
+    state.task.status = "monitoring".into();
+    true
+}
+
+pub(super) fn can_start(state: &DownloadTaskState) -> bool {
+    !state.running
+        && !state.pause_requested
+        && should_schedule_task(&state.task.status, state.task.monitor)
+}
+
+pub(super) fn end_snapshot(
+    mut snapshot: DownloadSnapshot,
+    result: Result<Option<i32>>,
+    seeding: bool,
+) -> DownloadSnapshot {
+    let task = &mut snapshot.task;
+    task.current_file_name = None;
+    task.current_message_id = None;
+    match result {
+        Err(error) => {
+            task.status = "error".into();
+            task.error = Some(format!("{error}"));
+        }
+        Ok(_) if snapshot.history_scan.is_some() => {
+            task.status = if snapshot.pause_requested {
+                "paused"
+            } else {
+                "pending"
+            }
+            .into();
+        }
+        Ok(_) if !snapshot.pause_requested && snapshot.records.iter().any(transfer_pending) => {
+            task.status = "error".into();
+            task.error = Some("本批仍有未完成的下载，已保留进度，请检查后继续".into());
+        }
+        Ok(cursor) => {
+            if !snapshot.pause_requested || seeding {
+                snapshot.last_scanned_message_id = snapshot
+                    .pending_scan_through
+                    .take()
+                    .or(cursor)
+                    .or(snapshot.last_scanned_message_id)
+                    .or(task.monitor.then_some(0));
+            }
+            task.status = if snapshot.pause_requested {
+                "paused"
+            } else if task.monitor {
+                "monitoring"
+            } else {
+                "completed"
+            }
+            .into();
+        }
+    }
+    snapshot
+}
+
+pub(super) fn apply_completion(
+    state: &mut DownloadTaskState,
+    snapshot: DownloadSnapshot,
+    saved: Result<()>,
+) {
+    state.running = false;
+    match saved {
+        Ok(()) => {
+            state.task = snapshot.task;
+            state.last_scanned_message_id = snapshot.last_scanned_message_id;
+            state.pending_scan_through = snapshot.pending_scan_through;
+            state.history_scan = snapshot.history_scan;
+        }
+        Err(error) => {
+            state.task.status = "error".into();
+            state.task.current_file_name = None;
+            state.task.current_message_id = None;
+            state.task.error = Some(format!(
+                "保存任务进度失败，已停止自动执行。请核对发送结果后手动继续。{error}"
+            ));
+        }
+    }
+}

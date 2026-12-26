@@ -1,5 +1,5 @@
 //! HTTP adapters only. Keep application commands independent of Axum.
-use super::{commands, download_impl, queries, resources, scan_impl};
+use super::{commands, fetch::download_impl, queries, resources, scanning::scan_impl};
 use crate::model::tg::args::atg_download::{
     TaskView, TgDownloadTaskCreate, TgDownloadTaskId, TgMediaDownload, TgMediaScan, TgTaskListQuery,
 };

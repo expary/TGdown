@@ -1,7 +1,8 @@
 //! Resource counts are independent of the task's scan window and cursor.
-use super::{TgDownloadTask, DOWNLOAD_TASKS};
+use super::{registry::DOWNLOAD_TASKS, source::peer_ref};
 use crate::common::error::{Error, Result};
 use crate::common::ser::i64_to_string;
+use crate::model::tg::args::atg_download::TgDownloadTask;
 use crate::service::prelude::*;
 use crate::service::tg::{
     stg_login::cached_groups,
@@ -206,7 +207,7 @@ async fn read_side(
     (account, id, kind): (i64, i64, &str),
     other_source: Option<grammers_session::types::PeerId>,
 ) -> Side {
-    let Ok(peer) = super::peer_ref(id, kind) else {
+    let Ok(peer) = peer_ref(id, kind) else {
         return Side::unavailable("群组或频道信息无效");
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
@@ -257,7 +258,7 @@ async fn inspect(task: &TgDownloadTask) -> ResourceSnapshot {
         }
         Some(to) => {
             let other_source = if task.rules.publish_mode == "forward" && to.0 != task.account_id {
-                super::peer_ref(task.peer_id, &task.chat_type).ok()
+                peer_ref(task.peer_id, &task.chat_type).ok()
             } else {
                 None
             };
@@ -638,7 +639,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "run alone with lowmem and TGDOWN_DATABASE_URL=sqlite::memory:"]
     async fn overview_uses_the_correct_account_and_keeps_task_state() {
-        use super::super::{restore_snapshot, task_list, task_resources, DownloadSnapshot};
+        use super::super::{recovery::restore_snapshot, task_list, task_resources};
+        use crate::model::tg::download_persistence::DownloadSnapshot;
         use crate::service::tg::test_fixtures::download_record;
         use axum::body::to_bytes;
         use sea_orm::ConnectionTrait;

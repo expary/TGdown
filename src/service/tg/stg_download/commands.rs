@@ -1,7 +1,10 @@
 //! Resolve and freeze the task settings at creation. Resuming keeps those settings.
 use super::{
-    check_monitor_destinations, ensure_task_worker, lock_task, pause_transition, peer_ref,
-    schedule_task, task_order, DownloadTaskState, DOWNLOAD_TASKS,
+    registry::{lock_task, DownloadTaskState, DOWNLOAD_TASKS},
+    runner::{ensure_task_worker, schedule_task},
+    scanning::task_order,
+    source::peer_ref,
+    state::{check_monitor_destinations, pause_transition},
 };
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadTask, TgDownloadTaskCreate};
