@@ -1,7 +1,4 @@
-use argon2::{
-    password_hash::{rand_core::OsRng, SaltString},
-    Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version,
-};
+use argon2::{Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 
 use super::error::{Error, Result};
 
@@ -100,10 +97,9 @@ pub fn hash_password(pass: &str) -> Result<String> {
         argon2::Version::V0x13,
         Params::default(),
     );
-    let salt: SaltString = SaltString::generate(&mut OsRng);
-
+    // Argon2 0.6 generates the random salt through its default getrandom feature.
     Ok(arg2
-        .hash_password(pass.as_bytes(), &salt)
+        .hash_password(pass.as_bytes())
         .map_err(|err| Error::Message(err.to_string()))?
         .to_string())
 }
@@ -119,4 +115,21 @@ pub fn verify_password(pass: &str, hashed_password: &str) -> bool {
     };
 
     arg2.verify_password(pass.as_bytes(), &hash).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hash_password, verify_password};
+
+    #[test]
+    fn password_hashes_round_trip_with_independent_salts() {
+        let input = "tgdown-local-format-fixture";
+        let first = hash_password(input).unwrap();
+        let second = hash_password(input).unwrap();
+        assert!(first.starts_with("$argon2id$v=19$"));
+        assert_ne!(first, second);
+        assert!(verify_password(input, &first));
+        assert!(verify_password(input, &second));
+        assert!(!verify_password("different fixture", &first));
+    }
 }

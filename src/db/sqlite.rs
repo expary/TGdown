@@ -5,7 +5,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, 
 pub(super) async fn bootstrap(db: &DatabaseConnection) -> Result<(), DbErr> {
     let tx = db.begin().await?;
     let existing = tx
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1",
         ))
@@ -27,7 +27,7 @@ pub(crate) async fn ensure_auth_indexes(db: &DatabaseConnection) -> Result<(), D
         ("sys_white_jwt", "CREATE INDEX IF NOT EXISTS idx_session_token_user ON sys_white_jwt(token_id, uid, deleted_at)"),
         ("sys_role_api", "CREATE INDEX IF NOT EXISTS idx_role_endpoint ON sys_role_api(role_id, api, method)"),
     ] {
-        let exists = db.query_one(Statement::from_sql_and_values(DbBackend::Sqlite,
+        let exists = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", [table.into()])).await?;
         if exists.is_some() {
             db.execute_unprepared(ddl).await?;
@@ -55,7 +55,7 @@ mod tests {
         ensure_auth_indexes(&db).await.unwrap();
         ensure_auth_indexes(&db).await.unwrap();
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT name FROM sqlite_master WHERE type = 'index'",
             ))
@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(row.rules_json, "{}");
         assert!(row.created_at.is_some());
         assert!(db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT 1 FROM sqlite_master WHERE name = 'sys_user'"
             ))

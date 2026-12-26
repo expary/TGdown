@@ -50,7 +50,7 @@ impl TgKeywordLibraryModel {
         Self::ensure_table().await?;
         let db = DB_WRITE().await;
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT id, name, keywords, created_at, updated_at FROM tg_download_keyword_library ORDER BY updated_at DESC",
             ))
@@ -62,7 +62,7 @@ impl TgKeywordLibraryModel {
         Self::ensure_table().await?;
         let db = DB_WRITE().await;
         let row = db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 db.get_database_backend(),
                 match db.get_database_backend() {
                     DbBackend::Postgres => {
@@ -112,7 +112,7 @@ impl TgKeywordLibraryModel {
                 },
                 [name.clone().into(), keywords_json.clone().into(), now.clone().into(), id.into()],
             );
-            let result = db.execute(statement).await?;
+            let result = db.execute_raw(statement).await?;
             if result.rows_affected() == 0 {
                 return Err(Error::not_found("关键词词库不存在"));
             }
@@ -131,7 +131,7 @@ impl TgKeywordLibraryModel {
                     [new_id.into(), name.clone().into(), keywords_json.clone().into(), now.clone().into(), now.clone().into()],
                 ),
             };
-            db.execute(statement).await?;
+            db.execute_raw(statement).await?;
             new_id
         };
         Ok(TgKeywordLibrary {
@@ -154,7 +154,7 @@ impl TgKeywordLibraryModel {
             },
             [id.into()],
         );
-        let result = db.execute(statement).await?;
+        let result = db.execute_raw(statement).await?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("关键词词库不存在"));
         }

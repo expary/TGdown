@@ -9,7 +9,7 @@ pub async fn clear(db: &impl ConnectionTrait, id: i64) -> Result<()> {
         "DELETE FROM tg_group_avatar WHERE account_id = ?",
         "DELETE FROM tg_group_cache WHERE account_id = ?",
     ] {
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             sql,
             [id.into()],
@@ -21,7 +21,7 @@ pub async fn clear(db: &impl ConnectionTrait, id: i64) -> Result<()> {
 
 pub async fn read(db: &DatabaseConnection, id: i64) -> Result<Option<String>> {
     let row = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             "SELECT snapshot FROM tg_group_cache WHERE account_id = ?",
             [id.into()],
@@ -36,7 +36,7 @@ pub async fn avatar(
     peer: i64,
 ) -> Result<Option<(i64, Option<String>)>> {
     let row = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             "SELECT photo_id, data_url FROM tg_group_avatar WHERE account_id = ? AND peer_id = ?",
             [id.into(), peer.into()],
@@ -59,7 +59,7 @@ pub async fn save_avatar(
     photo: i64,
     url: &str,
 ) -> Result<bool> {
-    let updated = db.execute(Statement::from_sql_and_values(db.get_database_backend(),
+    let updated = db.execute_raw(Statement::from_sql_and_values(db.get_database_backend(),
         "UPDATE tg_group_avatar SET data_url = ? WHERE account_id = ? AND peer_id = ? AND photo_id = ?",
         [url.into(), id.into(), peer.into(), photo.into()])).await?;
     Ok(updated.rows_affected() > 0)
@@ -84,14 +84,14 @@ pub async fn replace(
     {
         return Err(Error::not_found("个人账号不存在或已停用"));
     }
-    tx.execute(Statement::from_sql_and_values(
+    tx.execute_raw(Statement::from_sql_and_values(
         backend,
         "REPLACE INTO tg_group_cache (account_id, snapshot) VALUES (?, ?)",
         [id.into(), snapshot.into()],
     ))
     .await?;
     let rows = tx
-        .query_all(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_sql_and_values(
             backend,
             "SELECT peer_id, photo_id FROM tg_group_avatar WHERE account_id = ?",
             [id.into()],
@@ -106,7 +106,7 @@ pub async fn replace(
                 changed.remove(&peer);
             }
             None => {
-                tx.execute(Statement::from_sql_and_values(
+                tx.execute_raw(Statement::from_sql_and_values(
                     backend,
                     "DELETE FROM tg_group_avatar WHERE account_id = ? AND peer_id = ?",
                     [id.into(), peer.into()],
@@ -117,7 +117,7 @@ pub async fn replace(
         }
     }
     for (peer, photo) in changed {
-        tx.execute(Statement::from_sql_and_values(
+        tx.execute_raw(Statement::from_sql_and_values(
             backend,
             "REPLACE INTO tg_group_avatar (account_id, peer_id, photo_id) VALUES (?, ?, ?)",
             [id.into(), peer.into(), photo.into()],
