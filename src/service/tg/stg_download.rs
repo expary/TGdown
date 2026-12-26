@@ -16,7 +16,7 @@ use grammers_client::media::Media;
 use grammers_mtsender::InvocationError;
 use grammers_session::types::{PeerId, PeerKind};
 use once_cell::sync::Lazy;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{
@@ -41,6 +41,8 @@ struct DownloadTaskState {
     task: TgDownloadTask,
     // Records are append-only. Rebuild this transient index on restore.
     record_positions: HashMap<i32, usize>,
+    // Only in-flight reads participate in choosing the current file, even with years of history.
+    active_downloads: BTreeSet<usize>,
     // Immutable snapshots can outlive the registry guard. Copy only on overlapping writes.
     records: Arc<Vec<TgDownloadRecord>>,
     next_record_id: u64,
@@ -216,6 +218,7 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
         write_lock: Arc::default(),
         download_cancel: Default::default(),
         task,
+        active_downloads: Default::default(),
         record_positions: records
             .iter()
             .enumerate()
@@ -409,7 +412,11 @@ fn cleanup_enabled(rules: &TgTemplateRules) -> bool {
 
 pub(super) fn file_complete(path: &std::path::Path, size: Option<u64>) -> bool {
     path.symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 0 && size.is_none_or(|size| m.len() == size))
+        .is_ok_and(|m| complete_metadata(&m, size))
+}
+
+fn complete_metadata(m: &std::fs::Metadata, size: Option<u64>) -> bool {
+    m.is_file() && m.len() > 0 && size.is_none_or(|size| m.len() == size)
 }
 
 fn source_file_name(message_id: i32, name: &str) -> String {
@@ -1856,6 +1863,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
             write_lock: Arc::default(),
             download_cancel: Default::default(),
             task: task.clone(),
+            active_downloads: Default::default(),
             record_positions: HashMap::new(),
             records: Arc::default(),
             next_record_id: 1,
@@ -2117,12 +2125,12 @@ fn stage_downloads(
     Ok(positions)
 }
 
-fn refresh_current_download(state: &mut DownloadTaskState) {
+fn finish_current_download(state: &mut DownloadTaskState, position: usize) {
+    state.active_downloads.remove(&position);
     let active = state
-        .records
-        .iter()
-        .rev()
-        .find(|record| record.status == "downloading");
+        .active_downloads
+        .last()
+        .and_then(|&pos| state.records.get(pos));
     state.task.current_message_id = active.map(|record| record.message_id);
     state.task.current_file_name = active.map(|record| record.original_file_name.clone());
 }
@@ -2209,6 +2217,7 @@ async fn download_task_item(
             return Ok(());
         }
         let record = &mut Arc::make_mut(&mut state.records)[position];
+        state.active_downloads.insert(position);
         record.status = "downloading".into();
         record.error = None;
         state.task.current_message_id = Some(record.message_id);
@@ -2216,18 +2225,26 @@ async fn download_task_item(
         (record.clone(), state.download_cancel.clone())
     };
     let output_path = record_path(base, &expected);
-    if !expected.forward_via_upload && file_complete(&output_path, expected.size) {
+    let cached = if expected.forward_via_upload {
+        None
+    } else {
+        tokio::fs::symlink_metadata(&output_path)
+            .await
+            .ok()
+            .filter(|meta| complete_metadata(meta, expected.size))
+    };
+    if let Some(cached) = cached {
         {
             let mut tasks = DOWNLOAD_TASKS.lock().await;
             if let Some(state) = tasks.get_mut(&task_id) {
                 if let Some(record) = Arc::make_mut(&mut state.records).get_mut(position) {
                     record.status = "skipped".into();
                     record.deduplicated = true;
-                    record.size = output_path.metadata().ok().map(|metadata| metadata.len());
+                    record.size = Some(cached.len());
                     record.local_path = Some(output_path.to_string_lossy().into_owned());
                 }
                 state.task.deduplicated_count += 1;
-                refresh_current_download(state);
+                finish_current_download(state, position);
             }
         }
         persist_task(task_id).await?;
@@ -2248,6 +2265,14 @@ async fn download_task_item(
         cancel,
     )
     .await;
+    let actual_size = match &download_result {
+        Ok(Some(result)) => tokio::fs::metadata(&result.file_name)
+            .await
+            .ok()
+            .map(|m| m.len())
+            .or(result.size),
+        _ => None,
+    };
     {
         let mut tasks = DOWNLOAD_TASKS.lock().await;
         if let Some(state) = tasks.get_mut(&task_id) {
@@ -2261,10 +2286,7 @@ async fn download_task_item(
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| result.file_name.clone());
-                        record.size = std::fs::metadata(&result.file_name)
-                            .ok()
-                            .map(|metadata| metadata.len())
-                            .or(result.size);
+                        record.size = actual_size;
                     }
                     Ok(None) => record.status = "pending".into(),
                     Err(error) => {
@@ -2273,7 +2295,7 @@ async fn download_task_item(
                     }
                 }
             }
-            refresh_current_download(state);
+            finish_current_download(state, position);
             if matches!(download_result, Ok(Some(_))) {
                 state.task.downloaded_count += 1;
             }
@@ -3229,12 +3251,44 @@ pub(super) mod tests {
             download_cancel: Default::default(),
             records: Default::default(),
             next_record_id: 1,
+            active_downloads: Default::default(),
             record_positions: Default::default(),
             running: true,
             pause_requested: false,
             last_scanned_message_id: Some(15),
             pending_scan_through: None,
         }
+    }
+
+    #[test]
+    fn active_downloads_finish_in_any_order_without_scanning_history() {
+        let mut state = running_state();
+        state.records = Arc::new(
+            (1..=5000)
+                .map(|id| download_record(id, None, "video", vec![]))
+                .collect(),
+        );
+        for pos in 0..state.records.len() {
+            state.active_downloads.insert(pos);
+            super::finish_current_download(&mut state, pos);
+            assert!(state.task.current_message_id.is_none());
+        }
+        for (position, result, next) in [
+            (10, "skipped", Some(4000)),
+            (3999, "failed", Some(3)),
+            (2, "pending", None),
+        ] {
+            if position == 10 {
+                state.active_downloads.extend([2, 10, 3999]);
+            }
+            Arc::make_mut(&mut state.records)[position].status = result.into();
+            super::finish_current_download(&mut state, position);
+            assert_eq!(state.task.current_message_id, next);
+        }
+        assert!(state.task.current_file_name.is_none());
+        assert!(super::restore_snapshot(state.snapshot())
+            .active_downloads
+            .is_empty());
     }
 
     #[test]
