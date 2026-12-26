@@ -1,3 +1,4 @@
+use super::delivery_error::DeliveryFailure;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::*;
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
@@ -204,11 +205,16 @@ fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[T
     if sending && (interrupted || pending) {
         // Keep the actionable diagnosis on restore. A missing upload part is
         // not a receipt, and the task must remain stopped until manual review.
-        let missing_part = task.status == "error"
-            && task
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("FILE_PART_MISSING"));
+        let part_detail = task
+            .error
+            .as_deref()
+            .into_iter()
+            .chain(records.iter().filter_map(|record| record.error.as_deref()))
+            .find(|detail| detail.contains("FILE_PART_MISSING"));
+        let missing_part = part_detail.is_some();
+        if task.error.is_none() && missing_part {
+            task.error = part_detail.map(str::to_owned);
+        }
         task.status = "error".into();
         let message = if missing_part {
             "Telegram 合并上传文件时缺少分块（FILE_PART_MISSING），请核对目标群后手动重试。详见消息明细"
@@ -217,7 +223,12 @@ fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[T
         } else {
             "发布或预览进度未完成，请先核对目标群组，再手动继续"
         };
-        task.error = Some(message.into());
+        let previous = task.error.take().filter(|old| !old.is_empty());
+        task.error = Some(match previous {
+            Some(old) if old.contains(message) => old,
+            Some(old) => format!("{message}。{old}"),
+            None => message.into(),
+        });
     } else if pause_requested || task.status == "pausing" {
         task.status = "paused".into();
     } else if task.status == "error"
@@ -762,10 +773,41 @@ async fn cleanup_batch(
 
 struct TaskJournal(i64);
 
+fn record_failure(
+    state: &mut DownloadTaskState,
+    batch: &[TgDownloadRecord],
+    failure: &DeliveryFailure,
+) {
+    if failure.source.is_none() && failure.clear_intent.is_empty() {
+        return;
+    }
+    let records = state.record_version.edit(&mut state.records);
+    for original in batch {
+        let id = original.message_id;
+        let Some(current) = state
+            .record_positions
+            .get(&id)
+            .and_then(|&index| records.get_mut(index))
+        else {
+            continue;
+        };
+        if current.record_id != original.record_id {
+            continue;
+        }
+        if failure.clear_intent.contains(&id) {
+            current.publish_in_progress = original.publish_in_progress;
+            current.error.clone_from(&original.error);
+        }
+        if failure.source == Some(id) {
+            current.error = Some(failure.to_string());
+        }
+    }
+}
+
 fn merge_batch(
     state: &mut DownloadTaskState,
     batch: &[TgDownloadRecord],
-    sending: bool,
+    sending: &[i32],
 ) -> Result<()> {
     // Check the complete mapping before touching a receipt or making an Arc
     // copy. A mismatch at the end must leave the first record untouched too.
@@ -790,18 +832,25 @@ fn merge_batch(
             )));
         }
     }
+    if sending.iter().any(|id| !seen.contains(id)) {
+        return Err(Error::Message(
+            "发送范围包含未选中的消息，已阻止发送".into(),
+        ));
+    }
     let records = state.record_version.edit(&mut state.records);
     for record in batch {
         let current = &mut records[state.record_positions[&record.message_id]];
         current.clone_from(record);
-        current.publish_in_progress = sending;
-        current.error = None;
+        if sending.contains(&record.message_id) {
+            current.publish_in_progress = true;
+            current.error = None;
+        }
     }
     Ok(())
 }
 
 impl Journal for TaskJournal {
-    async fn begin(&self, batch: &[TgDownloadRecord], interval: u16) -> Result<bool> {
+    async fn begin(&self, batch: &[TgDownloadRecord], ids: &[i32], interval: u16) -> Result<bool> {
         // A long configured interval must not block a pause for up to an hour.
         for _ in 0..interval {
             if !is_running(self.0).await {
@@ -818,12 +867,18 @@ impl Journal for TaskJournal {
             if state.pause_requested || !state.running {
                 return Ok(false);
             }
-            merge_batch(state, batch, true)?;
+            merge_batch(state, batch, ids)?;
             state.snapshot()
         };
-        TgDownloadPersistence::save_state(&snapshot)
-            .await
-            .map_err(|e| Error::Message(format!("无法保存发送前状态，已阻止发送: {e}")))?;
+        if let Err(error) = TgDownloadPersistence::save_state(&snapshot).await {
+            // The per-task write guard is still held, and no send was permitted.
+            if let Some(state) = DOWNLOAD_TASKS.lock().await.get_mut(&self.0) {
+                merge_batch(state, batch, &[])?;
+            }
+            return Err(Error::Message(format!(
+                "无法保存发送前状态，已阻止发送: {error}"
+            )));
+        }
         Ok(true)
     }
 
@@ -834,7 +889,7 @@ impl Journal for TaskJournal {
             let state = tasks
                 .get_mut(&self.0)
                 .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-            merge_batch(state, batch, false)?;
+            merge_batch(state, batch, &[])?;
             state.snapshot()
         };
         TgDownloadPersistence::save_state(&snapshot)
@@ -970,13 +1025,9 @@ async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
             Ok(true) => cleanup_batch(task, &mut batch, &journal).await?,
             Err(error) => {
                 if let Some(state) = DOWNLOAD_TASKS.lock().await.get_mut(&id) {
-                    for record in state.record_version.edit(&mut state.records) {
-                        if batch.iter().any(|r| r.record_id == record.record_id) {
-                            record.error = Some(format!("{error}"));
-                        }
-                    }
+                    record_failure(state, &batch, &error);
                 }
-                return Err(error);
+                return Err(error.error);
             }
         }
     }
@@ -3342,6 +3393,81 @@ pub(super) mod tests {
         assert!(!should_schedule_task(&task.status, task.monitor));
     }
 
+    #[tokio::test]
+    async fn failed_preparation_belongs_only_to_the_unreadable_member() {
+        let mut state = running_state();
+        state.task.task_id = 904236;
+        state.task.rules.publish_mode = "individual".into();
+        state.task.rules.group_mode = "album".into();
+        let first = download_record(16, Some(8), "video", vec![501]);
+        let mut missing = download_record(17, Some(8), "video", vec![]);
+        missing.local_path = None;
+        let last = download_record(18, Some(8), "video", vec![]);
+        state.records = Arc::new(vec![first.clone(), missing, last.clone()]);
+        state.record_positions.extend([(16, 0), (17, 1), (18, 2)]);
+        let task = state.task.clone();
+        super::DOWNLOAD_TASKS
+            .lock()
+            .await
+            .insert(task.task_id, state);
+        let err = super::publish_pending(&task).await.unwrap_err();
+        let state = super::DOWNLOAD_TASKS
+            .lock()
+            .await
+            .remove(&task.task_id)
+            .unwrap();
+        assert!(err.to_string().contains("17"));
+        assert_eq!(state.records[0], first);
+        assert!(state.records[1].error.as_deref().unwrap().contains("17"));
+        assert!(!state.records[1].publish_in_progress);
+        assert_eq!(state.records[2], last);
+    }
+
+    #[test]
+    fn scoped_intents_distinguish_unsent_album_parts_from_unknown_final_results() {
+        use crate::service::tg::delivery_error::SendFailure;
+        let mut state = running_state();
+        state.task.rules.publish_mode = "album".into();
+        let rows = vec![
+            download_record(16, Some(1), "video", vec![501]),
+            download_record(17, Some(1), "video", vec![]),
+            download_record(18, Some(1), "video", vec![]),
+        ];
+        state.records = Arc::new(rows.clone());
+        state.record_positions.extend([(16, 0), (17, 1), (18, 2)]);
+        assert!(super::merge_batch(&mut state, &rows, &[19]).is_err());
+        super::merge_batch(&mut state, &rows, &[17, 18]).unwrap();
+        assert!(!state.records[0].publish_in_progress);
+        assert!(state.records[1].publish_in_progress && state.records[2].publish_in_progress);
+        let missing = SendFailure::preparing(
+            1,
+            Error::Message("相册第 2/2 个文件 FILE_PART_MISSING 962".into()),
+        )
+        .for_sources("媒体发布", &[17, 18]);
+        super::record_failure(&mut state, &rows, &missing);
+        assert_eq!(state.records[0], rows[0]);
+        assert_eq!(state.records[1], rows[1]);
+        assert!(!state.records[2].publish_in_progress);
+        assert!(state.records[2].error.as_deref().unwrap().contains("962"));
+        let restored = super::restore_snapshot(state.snapshot());
+        assert!(restored.task.error.unwrap().contains("962"));
+        super::merge_batch(&mut state, &rows, &[17]).unwrap();
+        let unknown = SendFailure::submitted(Error::Message("timeout".into()))
+            .for_sources("预览帧发送", &[17, 17]);
+        super::record_failure(&mut state, &rows, &unknown);
+        assert_eq!(state.records[0], rows[0]);
+        assert!(state.records[1].publish_in_progress);
+        assert!(state.records[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("预览帧"));
+        assert_eq!(state.records[2], rows[2]);
+        assert!(!super::can_start(&super::restore_snapshot(
+            state.snapshot()
+        )));
+    }
+
     #[test]
     fn missing_part_diagnosis_survives_restart_without_scheduling_a_resend() {
         let mut snapshot = running_state().snapshot();
@@ -3358,7 +3484,10 @@ pub(super) mod tests {
             let state = super::restore_snapshot(snapshot);
             assert!(!super::can_start(&state));
             assert_eq!(state.task.status, "error");
-            assert!(state.task.error.as_deref().unwrap().contains("缺少分块"));
+            let diagnosis = state.task.error.as_deref().unwrap();
+            assert_eq!(diagnosis.matches("缺少分块").count(), 1);
+            assert_eq!(diagnosis.matches("962").count(), 1);
+            assert!(diagnosis.contains("核对"));
             assert_eq!(state.records[0], record);
             snapshot = state.snapshot();
         }
@@ -3429,11 +3558,11 @@ pub(super) mod tests {
         let version = state.task_view().record_version.unwrap();
         assert_eq!(state.task_view().record_version.as_ref(), Some(&version));
         item.published_message_ids.push(19);
-        super::merge_batch(&mut state, &[item.clone()], false).unwrap();
+        super::merge_batch(&mut state, &[item.clone()], &[]).unwrap();
         let receipt = state.task_view().record_version.unwrap();
         assert_ne!(receipt, version);
         item.preview_frames_sent = 2;
-        super::merge_batch(&mut state, &[item], false).unwrap();
+        super::merge_batch(&mut state, &[item], &[]).unwrap();
         let preview = state.task_view().record_version.unwrap();
         assert_ne!(preview, receipt);
         state.record_version.edit(&mut state.records)[0].error = Some("retry".into());
@@ -3490,14 +3619,14 @@ pub(super) mod tests {
         let mut invalid = second.clone();
         invalid.source_media = Some(Photo(22));
         for bad in [invalid, first.clone()] {
-            assert!(super::merge_batch(&mut state, &[first.clone(), bad], true).is_err());
+            assert!(super::merge_batch(&mut state, &[first.clone(), bad], &[]).is_err());
             assert!(Arc::ptr_eq(&state.records, &before.records));
             assert_eq!(state.records[0].published_message_ids, [501]);
             assert_eq!(state.records[0].publish_root_message_id, None);
             assert!(!state.records[0].publish_in_progress);
             assert!(state.records[1].published_message_ids.is_empty());
         }
-        super::merge_batch(&mut state, &[first, second], false).unwrap();
+        super::merge_batch(&mut state, &[first, second], &[]).unwrap();
         assert_eq!(state.records[0].publish_root_message_id, Some(501));
         assert_eq!(state.records[1].published_message_ids, [502]);
     }
@@ -3574,7 +3703,7 @@ pub(super) mod tests {
         let before = state.snapshot();
         assert!(super::Arc::ptr_eq(&before.records, &state.records));
         let mut update = download_record(8, None, "video", vec![501]);
-        super::merge_batch(&mut state, &[update.clone()], false).unwrap();
+        super::merge_batch(&mut state, &[update.clone()], &[]).unwrap();
         assert!(before.records[1].published_message_ids.is_empty());
         let json = super::TgDownloadPersistence::encode_state(&state.snapshot())
             .await
@@ -3587,7 +3716,7 @@ pub(super) mod tests {
         assert!(state.records[0].published_message_ids.is_empty());
         assert_eq!(state.records[1].published_message_ids, [501]);
         update.record_id = 92;
-        assert!(super::merge_batch(&mut state, &[update], true).is_err());
+        assert!(super::merge_batch(&mut state, &[update], &[]).is_err());
     }
 
     #[tokio::test]
@@ -4404,7 +4533,7 @@ pub(super) mod tests {
         assert_eq!(restored.last_scanned_message_id, Some(15));
         let mut changed = restored.records[0].clone();
         changed.forward_via_upload = false;
-        assert!(super::merge_batch(&mut restored, &[changed], false).is_err());
+        assert!(super::merge_batch(&mut restored, &[changed], &[]).is_err());
         let upload = &mut Arc::make_mut(&mut restored.records)[0];
         upload.status = "downloaded".into();
         assert!(super::verify_batch_files(&restored.snapshot(), 17).is_err());
@@ -4555,7 +4684,12 @@ pub(super) mod tests {
     async fn cleanup_preserves_unselected_and_legacy_cover_files_without_requeue() {
         struct Save;
         impl super::Journal for Save {
-            async fn begin(&self, _: &[TgDownloadRecord], _: u16) -> super::Result<bool> {
+            async fn begin(
+                &self,
+                _: &[TgDownloadRecord],
+                _: &[i32],
+                _: u16,
+            ) -> super::Result<bool> {
                 unreachable!()
             }
             async fn confirm(&self, _: &[TgDownloadRecord]) -> super::Result<()> {
@@ -4631,7 +4765,12 @@ pub(super) mod tests {
         #[derive(Default)]
         struct Save(std::sync::Mutex<Vec<Vec<TgDownloadRecord>>>);
         impl super::Journal for Save {
-            async fn begin(&self, _: &[TgDownloadRecord], _: u16) -> super::Result<bool> {
+            async fn begin(
+                &self,
+                _: &[TgDownloadRecord],
+                _: &[i32],
+                _: u16,
+            ) -> super::Result<bool> {
                 unreachable!()
             }
             async fn confirm(&self, records: &[TgDownloadRecord]) -> super::Result<()> {
@@ -4701,7 +4840,12 @@ pub(super) mod tests {
     async fn cleanup_requires_durable_receipts_and_ignores_unowned_files() {
         struct Save(bool);
         impl super::Journal for Save {
-            async fn begin(&self, _: &[TgDownloadRecord], _: u16) -> super::Result<bool> {
+            async fn begin(
+                &self,
+                _: &[TgDownloadRecord],
+                _: &[i32],
+                _: u16,
+            ) -> super::Result<bool> {
                 unreachable!()
             }
             async fn confirm(&self, _: &[TgDownloadRecord]) -> super::Result<()> {

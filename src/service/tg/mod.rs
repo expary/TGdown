@@ -1,6 +1,7 @@
 pub mod account_publish;
 pub mod bot_api;
 pub mod bot_check;
+mod delivery_error;
 mod download_scheduler;
 pub mod login_pool;
 pub mod media_pipeline;

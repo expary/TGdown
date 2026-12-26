@@ -747,9 +747,11 @@ async fn rootless_video_retry_after_restart_only_sends_missing_member() {
             mock_publisher(vec![reply(501), reply(0), reply(502)]).await;
         let media = prepare_media(&task, &batch).await.unwrap();
         let journal = Checkpoints::default();
-        publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+        let failure = publish_prepared(&task, &publisher, &mut batch, &media, &journal)
             .await
             .unwrap_err();
+        assert_eq!(failure.source, Some(17));
+        assert!(failure.clear_intent.is_empty());
         assert_eq!(batch[0].published_message_ids, [501]);
         assert!(batch[1].published_message_ids.is_empty());
         if restart {
