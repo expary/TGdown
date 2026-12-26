@@ -4113,7 +4113,7 @@ dependencies = [
  "mime_guess",
  "once_cell",
  "openssl",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "reqwest",
  "sea-orm",
