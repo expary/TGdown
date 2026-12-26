@@ -1,31 +1,26 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { ElPagination, ElTag } from 'element-plus'
-import type { DashboardTask } from '@/api/dashboard/tg'
+import { tasksPerPage, type DashboardTask } from '@/api/dashboard/tg'
 import { useI18n } from '@/hooks/web/useI18n'
 import { formatSpeed } from '../serverMetrics'
-import { historyPage, taskProgress, tasksPerPage } from '../taskHistory'
+import { dashboardDate, receiptLabels, taskProgress } from '../taskHistory'
 
 const props = defineProps<{
   tasks: DashboardTask[]
+  total: number
+  page: number
   accountName: (id: string) => string
   statusLabel: (status: string) => string
   unavailable: boolean
 }>()
 const { t } = useI18n()
-const page = ref(1)
+const emit = defineEmits<{ changePage: [page: number] }>()
 const list = ref<HTMLOListElement>()
-const visible = computed(() => historyPage(props.tasks, page.value))
-// Polling can remove the last page while the user is reading it.
-watch(
-  () => visible.value.page,
-  (value) => {
-    page.value = value
-  }
-)
+const offset = computed(() => (props.page - 1) * tasksPerPage)
 function changePage(next: number) {
-  if (next === visible.value.page) return
-  page.value = next
+  if (next === props.page) return
+  emit('changePage', next)
   // Only scroll after explicit navigation when the list starts above the viewport.
   const card = list.value?.closest('.el-card')
   const top = card?.closest('.el-scrollbar__wrap')?.getBoundingClientRect().top ?? 0
@@ -39,14 +34,13 @@ const statusType = (status: string) => {
   return 'info'
 }
 const rows = computed(() =>
-  visible.value.items.map((task) => {
+  props.tasks.map((task) => {
     const progress = taskProgress(task, props.unavailable)
     const { done, skipped, total } = progress
     const path = [task.peer_id, task.destination].filter(Boolean).join(' → ')
     const source = [props.accountName(task.account_id), path].filter(Boolean).join(' · ')
     const title = task.template_name || t('analysis.task') + ' ' + task.task_id
-    const date = new Date(task.created_at)
-    const created = Number.isNaN(date.getTime()) ? task.created_at : date.toLocaleString()
+    const created = dashboardDate(task.created_at, t('workplace.unknownZone'))
     const description = [
       t(task.forward ? 'analysis.forwarded' : 'workplace.downloaded') +
         ' ' +
@@ -55,6 +49,7 @@ const rows = computed(() =>
     if (skipped) description.push(t('analysis.skipped') + ' ' + skipped.toLocaleString())
     if (total) description.push(t('workplace.matched', { count: total.toLocaleString() }))
     else description.push(t(total === 0 ? 'workplace.noMatches' : 'workplace.awaitingTotal'))
+    description.push(...receiptLabels(task, t('analysis.published'), t('analysis.previewed')))
     const downloadStage = !task.forward && task.sendsMessages
     return {
       task,
@@ -70,12 +65,7 @@ const rows = computed(() =>
 </script>
 
 <template>
-  <ol
-    ref="list"
-    class="recent-tasks"
-    :start="visible.offset + 1"
-    :aria-label="t('workplace.recentTasks')"
-  >
+  <ol ref="list" class="recent-tasks" :start="offset + 1" :aria-label="t('workplace.recentTasks')">
     <li
       v-for="{
         task,
@@ -112,7 +102,7 @@ const rows = computed(() =>
         class="task-track"
         role="progressbar"
         :aria-label="
-          title + ' · ' + t(downloadStage ? 'workplace.downloadStage' : 'analysis.totalProgress')
+          title + ' · ' + t(task.forward ? 'analysis.forwardStage' : 'workplace.downloadStage')
         "
         :aria-valuenow="percent ?? undefined"
         :aria-valuetext="percent == null ? description : description + ' · ' + percent + '%'"
@@ -135,20 +125,20 @@ const rows = computed(() =>
       <div v-else-if="queued" class="task-transfer">{{ t('analysis.queued') }}</div>
     </li>
   </ol>
-  <div v-if="tasks.length > tasksPerPage" class="task-pages">
+  <div v-if="total > tasksPerPage" class="task-pages">
     <span>{{
       t('workplace.taskRange', {
-        start: visible.offset + 1,
-        end: visible.offset + rows.length,
-        total: tasks.length
+        start: offset + 1,
+        end: offset + rows.length,
+        total: total
       })
     }}</span>
     <ElPagination
-      :current-page="visible.page"
+      :current-page="page"
       @update:current-page="changePage"
       size="small"
       :page-size="tasksPerPage"
-      :total="tasks.length"
+      :total="total"
       :pager-count="5"
       layout="prev, pager, next"
     />

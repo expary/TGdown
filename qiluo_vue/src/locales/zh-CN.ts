@@ -47,6 +47,9 @@ export default {
     deliveryWarning:
       '请先核对目标会话。已确认的消息会跳过，未收到回执的消息可能已发出，继续可能导致重复。',
     downloading: '下载中',
+    published: '已发布',
+    previewed: '已发预览',
+    forwardStage: '转发进度',
     forwarded: '已转发',
     noActiveTasks: '当前没有进行中的任务',
     pause: '暂停',
@@ -257,6 +260,7 @@ export default {
     activeFiles: '{count} 个文件',
     downloadStage: '下载进度',
     autoUpdate: '自动更新 · {time}',
+    unknownZone: '时区未知',
     lastUpdate: '上次更新 · {time}',
     matched: '匹配 {count}',
     noMatches: '暂无匹配',

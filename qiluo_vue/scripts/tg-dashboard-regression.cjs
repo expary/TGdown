@@ -27,10 +27,10 @@ function loadModule(name, imports, globals = {}) {
 const flush = () => new Promise((resolve) => setImmediate(resolve))
 const response = (list, total = list.length) => ({ data: { list, total } })
 
-function mount(live = false) {
+function mount(live = false, view = 'analysis') {
   const api = {
     GetTgAccountList: async () => response([]),
-    GetTgDownloadTasks: async () => response([]),
+    GetTgTaskSummary: async () => response([]),
     GetTgDownloadTemplates: async () => response([])
   }
   const tg = loadModule('api/dashboard/tg', { '@/api/tgaccount': api, '@/api/tgdownload': api })
@@ -74,7 +74,7 @@ function mount(live = false) {
     document.hidden = value
     document.dispatchEvent(new Event('visibilitychange'))
   }
-  return { api, hooks, state: useTgDashboard(live), isActiveTask, timers, delays, tick, hide }
+  return { api, hooks, state: useTgDashboard(live, view), isActiveTask, timers, delays, tick, hide }
 }
 
 test('reads filtered server totals, retains only display fields and limits template previews', async () => {
@@ -114,14 +114,14 @@ test('reads filtered server totals, retains only display fields and limits templ
 
 test('distinguishes unavailable data from zero, keeps prior values and recovers independently', async () => {
   const { api, hooks, state } = mount()
-  api.GetTgDownloadTasks = async () => ({ data: { list: null } })
+  api.GetTgTaskSummary = async () => ({ data: { list: null } })
   hooks.mounted()
   await flush()
   assert.equal(state.tasks.value, undefined)
   assert.equal(state.error.value, 'analysis.downloadTasks')
   api.GetTgAccountList = async ({ account_type }) =>
     account_type === 'bot' ? response([], -1) : response([], 7)
-  api.GetTgDownloadTasks = async () => response([{ status: 'completed', downloaded_count: 12 }])
+  api.GetTgTaskSummary = async () => response([{ status: 'completed', downloaded_count: 12 }])
   await state.refresh()
   assert.equal(state.error.value, 'analysis.botAccounts')
   assert.equal(state.personal.value.total, 7)
@@ -137,17 +137,17 @@ test('distinguishes unavailable data from zero, keeps prior values and recovers 
 test('analysis adapts polling and keeps optional forward progress separate', async () => {
   const { api, hooks, state, timers, delays, tick, hide } = mount(true)
   const forward = { rules: { publish_mode: 'forward' }, downloaded_count: 3, status: 'running' }
-  api.GetTgDownloadTasks = async () => response([forward])
+  api.GetTgTaskSummary = async () => response([forward])
   hooks.mounted()
   await flush()
   assert.equal(delays.at(-1), 2000)
   assert.equal(state.tasks.value[0].forwarded_count, undefined)
-  api.GetTgDownloadTasks = async () =>
+  api.GetTgTaskSummary = async () =>
     response([{ ...forward, forwarded_count: 2, status: 'monitoring' }])
   await tick()
   assert.equal(delays.at(-1), 5000)
   assert.equal(state.tasks.value[0].forwarded_count, 2)
-  api.GetTgDownloadTasks = async () => response([])
+  api.GetTgTaskSummary = async () => response([])
   await tick()
   assert.equal(delays.at(-1), 15000)
   hide(true)
@@ -160,7 +160,7 @@ test('polls only active or queued tasks, pauses in the background and stops on f
   let taskCalls = 0,
     templateCalls = 0
   let status = 'pending'
-  api.GetTgDownloadTasks = async () => {
+  api.GetTgTaskSummary = async () => {
     taskCalls++
     return response([{ status }])
   }
@@ -186,7 +186,7 @@ test('polls only active or queued tasks, pauses in the background and stops on f
   assert.equal(timers.size, 0)
   status = 'running'
   await state.refresh()
-  api.GetTgDownloadTasks = async () => {
+  api.GetTgTaskSummary = async () => {
     throw new Error('unavailable')
   }
   await tick()
@@ -201,13 +201,13 @@ test('polls only active or queued tasks, pauses in the background and stops on f
 test('discards late responses after deactivation and cleans up timers on unmount', async () => {
   const { api, hooks, state, timers } = mount()
   let finish
-  api.GetTgDownloadTasks = () =>
+  api.GetTgTaskSummary = () =>
     new Promise((resolve) => {
       finish = resolve
     })
   hooks.mounted()
   hooks.deactivated()
-  api.GetTgDownloadTasks = async () => response([{ task_id: 'new', status: 'running' }])
+  api.GetTgTaskSummary = async () => response([{ task_id: 'new', status: 'running' }])
   hooks.activated()
   await flush()
   finish(response([{ task_id: 'old', status: 'error' }]))
@@ -271,4 +271,58 @@ test('registers only granted dashboard and TG menus, keeping a usable landing pa
   store.generateRoutes([admin])
   assert.deepEqual(store.routers, [])
   assert.equal(redirect('LegacyAdminRedirect'), '/404')
+})
+
+
+test('server totals are independent of previews and stale task samples recover', async () => {
+  const { api, state, hooks, tick, delays } = mount(true)
+  hooks.mounted()
+  await flush()
+  const totals = () => [state.personal.value.total, state.bots.value.total, state.taskTotal.value, state.templates.value.total]
+  assert.deepEqual(totals(), [0, 0, 0, 0])
+  api.GetTgAccountList = async ({account_type}) => response([{}, {}, {}], account_type === 'tg' ? 5 : 4)
+  api.GetTgDownloadTemplates = async () => response(Array(8).fill({}))
+  api.GetTgTaskSummary = async (params) => {
+    assert.deepEqual(params, { view: 'analysis', page: 1 })
+    return {data: {total: 8, counts: {running: 1, completed: 7}, page: 1, list: [{status: 'running', downloaded_count: 2, transfer_progress: {phase: 'downloading', bytes_per_second: 2048}}]}}
+  }
+  await state.refresh()
+  assert.deepEqual(totals(), [5, 4, 8, 8])
+  const time = state.updatedAt.value
+  assert.ok(time)
+  api.GetTgTaskSummary = async () => {throw new Error('offline')}
+  await tick()
+  assert.equal(state.tasksUnavailable.value, true)
+  assert.equal(state.updatedAt.value, time)
+  assert.equal(state.tasks.value[0].downloaded_count, 2)
+  assert.equal(delays.at(-1), 15000)
+  api.GetTgTaskSummary = async () => ({data: {total: 8, counts: {completed: 8}, page: 1, list: []}})
+  await tick()
+  assert.equal(state.tasksUnavailable.value, false)
+  assert.deepEqual(state.tasks.value, [])
+  hooks.unmount()
+})
+
+test('workplace pages on the server and polls for activity outside the visible page', async () => {
+  const { api, state, hooks, tick, delays } = mount(true, 'workplace')
+  let total = 8
+  api.GetTgTaskSummary = async ({view, page}) => {
+    assert.equal(view, 'workplace')
+    const current = Math.min(page, Math.ceil(total / 5))
+    const list = Array.from({length: Math.min(total - (current - 1) * 5, 5)}, (_, i) => ({status: 'completed', task_id: String(i + (current - 1) * 5)}))
+    return {data: {total, counts: {running: 1, completed: total - 1}, list, page: current}}
+  }
+  hooks.mounted()
+  await flush()
+  assert.equal(state.taskTotal.value, 8)
+  assert.equal(state.activeCount.value, 1)
+  assert.equal(delays.at(-1), 2000)
+  await state.changePage(2)
+  assert.equal(state.tasks.value.length, 3)
+  assert.equal(state.tasks.value[0].task_id, '5')
+  total = 5
+  await tick()
+  assert.equal(state.taskPage.value, 1)
+  assert.equal(state.tasks.value.length, 5)
+  hooks.unmount()
 })

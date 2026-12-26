@@ -20,9 +20,9 @@ pub struct TgAccountResp {
     pub session_path: String,
     pub status: String,
     pub remark: Option<String>,
-    pub last_login_at: Option<DateTime>,
-    pub created_at: Option<DateTime>,
-    pub updated_at: Option<DateTime>,
+    pub last_login_at: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]

@@ -28,17 +28,27 @@ use tokio_util::sync::CancellationToken;
 use validator::Validate;
 
 mod forward;
+mod queries;
+#[cfg(test)]
+pub(super) use queries::list_tasks;
+pub use queries::task_list;
 mod resources;
 mod video_cover;
 pub use resources::task_resources;
 pub(super) use video_cover::video_cover_path;
 
 // Record versions are local to this process. A restart invalidates open browser snapshots.
-struct RecordVersion(u64);
+struct RecordVersion {
+    token: u64,
+    counts: Arc<std::sync::OnceLock<queries::ReceiptCounts>>,
+}
 
 impl Default for RecordVersion {
     fn default() -> Self {
-        Self(rand::random())
+        Self {
+            token: rand::random(),
+            counts: Arc::default(),
+        }
     }
 }
 
@@ -47,13 +57,19 @@ impl RecordVersion {
         &mut self,
         records: &'a mut Arc<Vec<TgDownloadRecord>>,
     ) -> &'a mut Vec<TgDownloadRecord> {
-        self.0 = self.0.wrapping_add(1);
+        self.token = self.token.wrapping_add(1);
+        if let Some(cache) = Arc::get_mut(&mut self.counts) {
+            cache.take();
+        } else {
+            self.counts = Arc::default();
+        }
         Arc::make_mut(records)
     }
 }
 
 struct DownloadTaskState {
     record_version: RecordVersion,
+    created_instant: Option<chrono::DateTime<chrono::FixedOffset>>,
     resources: Arc<resources::ResourceCache>,
     write_lock: Arc<Mutex<()>>,
     // Only a persisted, explicit pause cancels reads. Network failures still resume.
@@ -75,7 +91,7 @@ struct DownloadTaskState {
 impl DownloadTaskState {
     fn task_view(&self) -> TgDownloadTask {
         TgDownloadTask {
-            record_version: Some(self.record_version.0.to_string()),
+            record_version: Some(self.record_version.token.to_string()),
             ..self.task.clone()
         }
     }
@@ -244,6 +260,7 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
         resources: Arc::default(),
         write_lock: Arc::default(),
         download_cancel: Default::default(),
+        created_instant: chrono::DateTime::parse_from_rfc3339(&task.created_at).ok(),
         task,
         record_version: Default::default(),
         active_downloads: Default::default(),
@@ -1658,39 +1675,6 @@ async fn download_impl(
     }))
 }
 
-fn listed_task(task: TgDownloadTask, records: &[TgDownloadRecord]) -> ListedDownloadTask {
-    // Forward-only matches can be marked downloaded before Telegram confirms delivery.
-    let forwarded_count = (task.rules.publish_mode == "forward").then(|| {
-        records
-            .iter()
-            .filter(|record| record.published_message_ids.iter().any(|id| *id > 0))
-            .count()
-    });
-    ListedDownloadTask {
-        task,
-        forwarded_count,
-    }
-}
-
-pub async fn list_tasks() -> impl IntoResponse {
-    let snapshots = DOWNLOAD_TASKS
-        .lock()
-        .await
-        .values()
-        .map(|state| (state.task_view(), state.records.clone()))
-        .collect::<Vec<_>>();
-    // Read immutable record snapshots without holding up the download workers.
-    let mut list = snapshots
-        .into_iter()
-        .map(|(mut task, records)| {
-            task.transfer_progress = transfer::progress(task.task_id);
-            listed_task(task, &records)
-        })
-        .collect::<Vec<_>>();
-    list.sort_by(|left, right| right.task.created_at.cmp(&left.task.created_at));
-    ApiResponse::ok(TgDownloadTaskList { list })
-}
-
 pub async fn create_task(VJson(arg): VJson<TgDownloadTaskCreate>) -> impl IntoResponse {
     ApiResponse::from_result(create_task_impl(arg).await)
 }
@@ -1892,6 +1876,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
             write_lock: Arc::default(),
             download_cancel: Default::default(),
             task: task.clone(),
+            created_instant: chrono::DateTime::parse_from_rfc3339(&task.created_at).ok(),
             record_version: Default::default(),
             active_downloads: Default::default(),
             record_positions: HashMap::new(),
@@ -2986,11 +2971,17 @@ pub(super) mod tests {
             download_record(2, None, "photo", vec![0, -1]),
             download_record(3, None, "photo", vec![]),
         ];
-        let local = serde_json::to_value(super::listed_task(task.clone(), &records)).unwrap();
+        let local = serde_json::to_value(super::queries::listed_task(task.clone(), || {
+            super::queries::ReceiptCounts::read(&records)
+        }))
+        .unwrap();
         assert_eq!(local["downloaded_count"], 3);
         assert!(local.get("forwarded_count").is_none());
         task.rules.publish_mode = "forward".into();
-        let forward = serde_json::to_value(super::listed_task(task, &records)).unwrap();
+        let forward = serde_json::to_value(super::queries::listed_task(task, || {
+            super::queries::ReceiptCounts::read(&records)
+        }))
+        .unwrap();
         assert_eq!(forward["forwarded_count"], 1);
         assert_eq!(forward["task_id"], "1");
         assert!(forward.get("records").is_none());
@@ -3281,10 +3272,11 @@ pub(super) mod tests {
         }
     }
 
-    fn running_state() -> super::DownloadTaskState {
+    pub(super) fn running_state() -> super::DownloadTaskState {
         let mut task = filter_task();
         task.status = "running".into();
         super::DownloadTaskState {
+            created_instant: None,
             task,
             resources: Arc::default(),
             write_lock: Default::default(),

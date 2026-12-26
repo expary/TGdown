@@ -3,7 +3,35 @@ use crate::model::prelude::*;
 pub use crate::model::tg::args::atg_account::*;
 pub use crate::model::tg::entity::tg_account::{self, ActiveModel, Model as TgAccountModel};
 use crate::model::tg::{entity::tg_account_profile as profile, group_cache};
-use chrono::Local;
+use chrono::{Local, TimeZone};
+
+// The existing schema stores wall time written by Local::now(). Use the offset
+// at that date, not today's offset. Keep ambiguous DST values explicitly naive.
+fn account_time(value: DateTime) -> String {
+    Local
+        .from_local_datetime(&value)
+        .single()
+        .map(|date| date.to_rfc3339())
+        .unwrap_or_else(|| value.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
+}
+
+#[test]
+fn account_times_include_the_origin_offset() {
+    let wall = chrono::NaiveDate::from_ymd_opt(2026, 1, 10)
+        .unwrap()
+        .and_hms_opt(1, 2, 3)
+        .unwrap();
+    let zoned = chrono::DateTime::parse_from_rfc3339(&account_time(wall)).unwrap();
+    assert_eq!(zoned.naive_local(), wall);
+    assert_eq!(
+        zoned.timestamp(),
+        Local
+            .from_local_datetime(&wall)
+            .single()
+            .unwrap()
+            .timestamp()
+    );
+}
 
 #[derive(Clone)]
 pub struct TelegramIdentity {
@@ -113,9 +141,9 @@ impl TgAccountModel {
                 session_path: m.session_path,
                 status: m.status,
                 remark: m.remark,
-                last_login_at: m.last_login_at,
-                created_at: m.created_at,
-                updated_at: m.updated_at,
+                last_login_at: m.last_login_at.map(account_time),
+                created_at: m.created_at.map(account_time),
+                updated_at: m.updated_at.map(account_time),
             })
             .collect();
 

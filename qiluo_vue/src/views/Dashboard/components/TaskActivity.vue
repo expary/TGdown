@@ -15,11 +15,13 @@ import type { DashboardTask } from '@/api/dashboard/tg'
 import { PauseTgDownloadTask, ResumeTgDownloadTask } from '@/api/tgdownload'
 import { useI18n } from '@/hooks/web/useI18n'
 import { formatSpeed } from '../serverMetrics'
+import { receiptLabels, taskProgress } from '../taskHistory'
 
 const props = defineProps<{
   tasks?: DashboardTask[]
   loading: boolean
   unavailable: boolean
+  updatedAt: string
   statusLabel: (status: string) => string
   refresh: () => Promise<void>
 }>()
@@ -34,41 +36,38 @@ const rows = computed(() =>
     .filter((task) => priority.includes(task.status))
     .sort((a, b) => priority.indexOf(a.status) - priority.indexOf(b.status))
     .map((task) => {
-      const progress = task.status === 'running' ? task.transfer_progress : undefined
-      const moving = progress?.phase === 'downloading' || progress?.phase === 'uploading'
-      const done = task.forward ? task.forwarded_count : task.downloaded_count
-      const skipped = task.forward ? 0 : task.deduplicated_count || 0
-      const count = task.target_count || 0
-      const knownBytes = moving && progress.total_bytes != null && progress.total_bytes > 0
-      const ratio = knownBytes
-        ? progress.transferred_bytes / progress.total_bytes!
-        : count && done != null
-          ? (done + skipped) / count
-          : null
-      const percent = ratio == null ? null : Math.max(0, Math.min(100, Math.floor(100 * ratio)))
-      const speed =
-        moving && Number.isFinite(progress.bytes_per_second)
-          ? formatSpeed(progress.bytes_per_second)
-          : '—'
-      const state = moving
-        ? t('analysis.' + progress.phase)
-        : progress?.phase === 'queued'
+      const { done, skipped, total, percent, transfer, queued } = taskProgress(
+        task,
+        props.unavailable
+      )
+      const knownBytes = transfer?.percent != null
+      const speed = transfer?.speed != null ? formatSpeed(transfer.speed) : '—'
+      const state = transfer
+        ? t('analysis.' + transfer.phase)
+        : queued
           ? t('analysis.queued')
           : props.statusLabel(task.status)
       const title = task.template_name || t('analysis.task') + ' ' + task.task_id
-      const description = task.current_file_name || task.peer_id
+      const description = (!props.unavailable && task.current_file_name) || task.peer_id
+      const value = transfer?.percent ?? percent
       return {
         task,
         title,
         description,
         state,
         done,
-        count,
+        count: total,
         skipped,
-        percent,
+        percent: value == null ? null : Math.floor(value),
         speed,
         knownBytes,
-        moving
+        moving: !!transfer,
+        receipts: receiptLabels(task, t('analysis.published'), t('analysis.previewed')),
+        progressLabel: knownBytes
+          ? 'analysis.transfer'
+          : task.forward
+            ? 'analysis.forwardStage'
+            : 'workplace.downloadStage'
       }
     })
 )
@@ -147,6 +146,9 @@ async function toggle(task: DashboardTask) {
         }}</ElButton>
       </div>
     </template>
+    <div v-if="unavailable && updatedAt" class="task-stale" role="status">{{
+      t('workplace.lastUpdate', { time: updatedAt })
+    }}</div>
     <ElSkeleton :loading="loading && !tasks" animated>
       <div
         v-if="rows.length"
@@ -180,6 +182,7 @@ async function toggle(task: DashboardTask) {
                 {{ row.done ?? '—' }} / {{ row.count || '—' }}</span
               >
               <span v-if="row.skipped">{{ t('analysis.skipped') }} {{ row.skipped }}</span>
+              <span v-for="receipt in row.receipts" :key="receipt">{{ receipt }}</span>
               <span v-if="row.moving" class="task-speed">{{ row.speed }}</span>
             </div>
             <div v-if="row.percent != null" class="task-progress">
@@ -193,10 +196,7 @@ async function toggle(task: DashboardTask) {
                     : 'var(--el-color-primary)'
                 "
               />
-              <span
-                >{{ t(row.knownBytes ? 'analysis.transfer' : 'analysis.totalProgress') }}
-                {{ row.percent }}%</span
-              >
+              <span>{{ t(row.progressLabel) }} {{ row.percent }}%</span>
             </div>
           </div>
           <ElButton
@@ -207,7 +207,7 @@ async function toggle(task: DashboardTask) {
             :disabled="unavailable || row.task.status === 'pausing'"
             :loading="busy.has(row.task.task_id)"
             :title="
-              row.task.transfer_progress?.phase === 'downloading'
+              !unavailable && row.task.transfer_progress?.phase === 'downloading'
                 ? t('analysis.pauseHint')
                 : undefined
             "
@@ -249,6 +249,10 @@ async function toggle(task: DashboardTask) {
   margin-left: 8px;
   font-size: 13px;
   color: var(--el-text-color-secondary);
+}
+.task-stale {
+  font-size: 12px;
+  color: var(--el-color-warning);
 }
 .task-scroll {
   height: 280px;

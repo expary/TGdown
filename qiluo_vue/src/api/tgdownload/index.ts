@@ -245,6 +245,47 @@ export const ScanTgMedia = (data: TgMediaQuery) =>
 export const DownloadTgMedia = (data: TgMediaQuery & { message_id: number; file_name?: string }) =>
   request.post<IResponse<TgMediaItem>>({ url: TgDownloadApi.Download, data, timeout: 120000 })
 
+export type DashboardView = 'analysis' | 'workplace'
+type SummaryTask = Pick<
+  TgDownloadTask,
+  | 'task_id'
+  | 'account_id'
+  | 'peer_id'
+  | 'template_name'
+  | 'created_at'
+  | 'status'
+  | 'target_count'
+  | 'downloaded_count'
+  | 'deduplicated_count'
+  | 'forwarded_count'
+  | 'current_file_name'
+  | 'transfer_progress'
+  | 'rules'
+  | 'target_chat_id'
+> & {
+  publish_mode?: string
+  preview_enabled?: boolean
+  destination?: string | null
+  published_count?: number
+  publish_total?: number
+  preview_count?: number
+  preview_total?: number
+}
+
+export const GetTgTaskSummary = (params: { view: DashboardView; page: number }) =>
+  request.get<
+    IResponse<{
+      list: SummaryTask[]
+      total?: number
+      counts?: Record<string, number>
+      page?: number
+    }>
+  >({
+    url: TgDownloadApi.Tasks,
+    params,
+    timeout: 15000
+  })
+
 export const GetTgDownloadTasks = () =>
   request.get<IResponse<{ list: TgDownloadTask[] }>>({ url: TgDownloadApi.Tasks, timeout: 15000 })
 

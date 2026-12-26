@@ -124,6 +124,23 @@ pub struct TgTransferProgress {
     pub eta_seconds: Option<u64>,
 }
 
+#[derive(Default, Debug, Deserialize, Validate)]
+pub struct TgTaskListQuery {
+    #[serde(default)]
+    pub view: TaskView,
+    #[validate(range(min = 1))]
+    pub page: Option<usize>,
+}
+
+#[derive(Default, Debug, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskView {
+    #[default]
+    Full,
+    Analysis,
+    Workplace,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TgDownloadTaskList {
     pub list: Vec<ListedDownloadTask>,

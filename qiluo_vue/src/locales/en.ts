@@ -47,6 +47,9 @@ export default {
     deliveryWarning:
       'Check the destination first. Confirmed messages will be skipped. Unconfirmed messages may have been delivered and could be sent twice.',
     downloading: 'Downloading',
+    published: 'Published',
+    previewed: 'Previews sent',
+    forwardStage: 'Forwarding',
     forwarded: 'Forwarded',
     noActiveTasks: 'No tasks in progress',
     pause: 'Pause',
@@ -257,6 +260,7 @@ export default {
     activeFiles: '{count} files',
     downloadStage: 'Download',
     autoUpdate: 'Auto-refresh · {time}',
+    unknownZone: 'Unknown timezone',
     lastUpdate: 'Last updated · {time}',
     matched: '{count} matched',
     noMatches: 'No matches yet',
