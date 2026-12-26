@@ -856,6 +856,28 @@ function harness(overrides = {}, query = {}) {
     assert.equal(h.messages.length, 0)
     assert.equal(h.state.taskActionId.value, null)
   })
+  await test('monitoring cannot publish albums, covers or preview frames to the source', async () => {
+    for (const mode of ['none', 'individual', 'album', 'cover_reply']) {
+      const h = harness({
+        GetTgDownloadTemplates: async () => list([template('loop', {
+          download_mode: 'monitor', publish_mode: mode, upload_mode: 'account',
+          preview_enabled: mode === 'none', preview_target_chat_id: 'from'
+        })]),
+        GetTgGroups: async () => ({data: [{peer_id: 'from', chat_type: 'channel'}, {peer_id: 'dest', chat_type: 'supergroup'}]})
+      })
+      const s = h.state
+      await s.openTaskDialog('loop')
+      s.targetGroupKey.value = 'from:channel'
+      assert.equal(s.canCreateTask.value, false)
+      await s.createTask()
+      assert.ok(!h.calls.some(([key]) => key === 'create'))
+      if (mode !== 'none') {
+        s.targetGroupKey.value = 'dest:supergroup'
+        assert.equal(s.canCreateTask.value, true)
+      }
+      h.unmount()
+    }
+  })
   await test('forward-only monitoring requires a chosen destination and sends no history limit or Bot', async () => {
     const h = harness({
       GetTgDownloadTemplates: async () =>

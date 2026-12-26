@@ -166,6 +166,31 @@ fn confirmed_forward_retry(records: &[TgDownloadRecord]) -> bool {
     !receipts.is_empty()
 }
 
+// Cover frames and preview frames can have only a count, without per-message
+// receipts. There is no safe way to filter those outputs on the next scan.
+fn check_monitor_destinations(task: &TgDownloadTask) -> Result<()> {
+    if !task.monitor {
+        return Ok(());
+    }
+    // The signed Bot API dialog ID encodes the peer namespace; "supergroup" and
+    // "channel" both identify channel peers. Never compare bare message IDs.
+    let same =
+        |id: Option<&str>| id.and_then(|v| v.trim().parse::<i64>().ok()) == Some(task.peer_id);
+    if !matches!(task.rules.publish_mode.as_str(), "none" | "forward")
+        && same(task.target_chat_id.as_deref())
+    {
+        return Err(Error::bad_request(
+            "持续监听不能向来源会话发布媒体或封面，请更换发布目标或使用仅历史任务",
+        ));
+    }
+    if task.rules.preview_enabled && same(task.rules.preview_target_chat_id.as_deref()) {
+        return Err(Error::bad_request(
+            "持续监听不能向来源会话发送预览视频或预览帧，请更换预览目标或使用仅历史任务",
+        ));
+    }
+    Ok(())
+}
+
 fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[TgDownloadRecord]) {
     task.current_message_id = None;
     task.current_file_name = None;
@@ -241,6 +266,22 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
         }
     }
     restore_status(&mut task, snapshot.pause_requested, &records);
+    if task.status != "completed" {
+        if let Err(error) = check_monitor_destinations(&task) {
+            task.status = "error".into();
+            let reason = error.to_string();
+            if !task
+                .error
+                .as_deref()
+                .is_some_and(|old| old.contains(&reason))
+            {
+                task.error = Some(match task.error.take() {
+                    Some(old) => format!("{reason}。{old}"),
+                    None => reason,
+                });
+            }
+        }
+    }
     let mut last_scanned_message_id = snapshot.last_scanned_message_id;
     if task.monitor
         && task.status == "monitoring"
@@ -1860,6 +1901,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
         record_version: None,
         created_at: chrono::Local::now().to_rfc3339(),
     };
+    check_monitor_destinations(&task)?;
     let task_id = task.task_id;
     TgDownloadPersistence::save_state(&DownloadSnapshot {
         task: task.clone(),
@@ -1929,6 +1971,9 @@ fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result<DownloadSn
     }
     if !pause && (state.running || !matches!(status, "paused" | "error")) {
         return Err(Error::bad_request("任务当前不能继续"));
+    }
+    if !pause {
+        check_monitor_destinations(&state.task)?;
     }
     let mut snapshot = state.snapshot();
     snapshot.task.status = match (pause, state.running) {
@@ -2062,6 +2107,7 @@ fn stage_downloads(
     if state.pending_scan_through.is_some() && !items.is_empty() {
         return Err(Error::Message("上一批下载尚未完成，已保留原进度".into()));
     }
+    check_monitor_destinations(&state.task)?;
     skip_own_forwards(state, &mut items);
     if !items.is_empty() {
         let through =
@@ -4031,6 +4077,44 @@ pub(super) mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn unsafe_monitor_destinations_are_blocked_before_staging_and_after_restart() {
+        for mode in ["individual", "album", "cover_reply", "none"] {
+            let mut state = running_state();
+            state.task.status = "monitoring".into();
+            state.task.rules.publish_mode = mode.into();
+            let source = state.task.peer_id.to_string();
+            if mode == "none" {
+                state.task.rules.preview_enabled = true;
+                state.task.rules.preview_target_chat_id = Some(source.clone());
+            } else {
+                state.task.target_chat_id = Some(source.clone());
+            }
+            assert!(super::check_monitor_destinations(&state.task).is_err());
+            assert!(super::stage_downloads(
+                &mut state,
+                vec![media_item(16, "copy")],
+                Some(16),
+                false
+            )
+            .is_err());
+            assert!(state.records.is_empty());
+            let restored = super::restore_snapshot(state.snapshot());
+            assert!(!super::can_start(&restored));
+            assert_eq!(restored.task.status, "error");
+            assert!(restored.task.error.as_ref().unwrap().contains("来源会话"));
+            assert!(super::pause_transition(&restored, false).is_err());
+            state.task.monitor = false;
+            super::check_monitor_destinations(&state.task).unwrap();
+            state.task.monitor = true;
+            state.task.target_chat_id = Some((state.task.peer_id - 1).to_string());
+            state.task.rules.preview_target_chat_id = state.task.target_chat_id.clone();
+            super::stage_downloads(&mut state, vec![media_item(16, "new")], Some(16), false)
+                .unwrap();
+            assert_eq!(state.records[0].message_id, 16);
+        }
     }
 
     #[test]

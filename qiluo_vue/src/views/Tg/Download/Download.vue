@@ -171,11 +171,29 @@ const selectedTargetChat = computed(() =>
     (chat) => chat.chat_id === selectedTargetChatId.value && isPublishChatType(chat.chat_type)
   )
 )
+const monitorConflict = computed(() => {
+  const source = taskSelectedGroup.value?.peer_id
+  if (!taskMonitors.value || !source) return ''
+  const target = usesAccountSender.value
+    ? targetSelectedGroup.value?.peer_id
+    : selectedTargetChat.value?.chat_id
+  if (needsTarget.value && !isForwardMode.value && source === target) {
+    return '持续监听不能向来源会话发布媒体或封面，请更换发布目标或使用仅历史模板。'
+  }
+  if (
+    templateRules.value?.preview_enabled &&
+    source === templateRules.value.preview_target_chat_id?.trim()
+  ) {
+    return '持续监听不能向来源会话发送预览视频或预览帧，请在模板中更换预览目标。'
+  }
+  return ''
+})
 const canCreateTask = computed(
   () =>
     taskDialogVisible.value &&
     !taskDialogInitializing.value &&
     !templateMissing.value &&
+    !monitorConflict.value &&
     !creatingTask.value &&
     !taskGroupsLoading.value &&
     Boolean(taskSelectedGroup.value) &&
@@ -1023,6 +1041,13 @@ onUnmounted(() => {
           :closable="false"
           class="mb-12px"
           title="优先直接转发。来源、消息或目标限制转发，或发布账号无法引用来源时，可读取的媒体会下载后重新上传，不保留转发标记。"
+        />
+        <ElAlert
+          v-if="monitorConflict"
+          :title="monitorConflict"
+          type="error"
+          :closable="false"
+          class="mb-12px"
         />
         <ElAlert
           v-if="forwardsToSource"
