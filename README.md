@@ -4,6 +4,7 @@
 
 This checkout is TGdown: a Telegram account, bot, media download, and publishing rules application built on a shared QiLuo Vue administration shell. It includes the Rust backend and the [TGdown frontend](qiluo_vue/README.md). The QiLuo overview below supplies upstream framework background; use these guides for this checkout's current setup and behavior:
 
+- [TGdown developer guide and download architecture proposal (Chinese)](doc.md)
 - [Single-core, 1 GiB deployment guide (Chinese)](docs/TG_LOWMEM.md)
 - [Runtime performance and code review (Chinese)](docs/TG_RUNTIME_AUDIT.md)
 - [Telegram workflow review, recovery and regression tests (Chinese)](docs/TG_FULL_AUDIT.md)

@@ -4,6 +4,7 @@
 
 本仓库包含 TGdown：使用祺洛 Vue 管理界面骨架构建的 Telegram 账号、机器人、媒体下载和发布规则应用，也包含配套的 Rust 后端。根目录保留了上游祺洛平台背景介绍。了解当前 TGdown 前端请参考：
 
+- [开发文档与下载任务拆分方案](doc.md)
 - [1 核 1 GiB 部署与配置](docs/TG_LOWMEM.md)
 - [运行性能和代码审查报告](docs/TG_RUNTIME_AUDIT.md)
 - [Telegram 链路审计、故障恢复和回归测试](docs/TG_FULL_AUDIT.md)
