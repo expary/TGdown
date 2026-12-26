@@ -295,6 +295,7 @@ pub(super) fn valid_local_copy(
     check_digest: bool,
 ) -> Result<bool> {
     let name = rendered_file_name(task, record, batch);
+    let mut converts_image = false;
     let extension = match record.media_type.as_str() {
         "video" if task.rules.video_mode == "transcode" => Some("mp4"),
         "video" if task.rules.video_mode == "remux" && Path::new(&name).extension().is_none() => {
@@ -314,7 +315,9 @@ pub(super) fn valid_local_copy(
             }
         }
         "image" if task.rules.image_format != "original" => {
-            Some(photo::animation_type(source)?.unwrap_or(&task.rules.image_format))
+            let animation = photo::animation_type(source)?;
+            converts_image = animation.is_none();
+            Some(animation.unwrap_or(&task.rules.image_format))
         }
         _ => None,
     };
@@ -325,8 +328,8 @@ pub(super) fn valid_local_copy(
     }
     let rules = &task.rules;
     let algorithm = checksum_algorithm(rules);
-    let transformed = (record.media_type == "video" && rules.video_mode != "original")
-        || (record.media_type == "image" && rules.image_format != "original");
+    let transformed =
+        (record.media_type == "video" && rules.video_mode != "original") || converts_image;
     let size = if transformed {
         None
     } else {

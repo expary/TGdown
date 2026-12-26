@@ -420,6 +420,35 @@ fn jpeg_orientation_is_applied_before_resizing_and_alpha_is_composited_only_for_
 }
 
 #[tokio::test]
+async fn recovery_keeps_animated_suffix_and_checks_unmodified_bytes() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "none".into();
+    task.rules.image_format = "jpg".into();
+    task.rules.filename_mode = "template".into();
+    task.rules.filename_template = "clip.{index}".into();
+    let mut batch = [
+        file_record(&dir, 81, "image"),
+        file_record(&dir, 82, "image"),
+    ];
+    let source = PathBuf::from(batch[1].local_path.as_deref().unwrap());
+    image::RgbImage::from_pixel(12, 12, image::Rgb([4, 8, 12]))
+        .save_with_format(&source, ImageFormat::Gif)
+        .unwrap();
+    let media = prepare_media(&task, &batch).await.unwrap();
+    record_prepared(&mut batch, &media, &task.rules).unwrap();
+    assert_eq!(media[0].file_name, "clip.1.jpg");
+    assert_eq!(media[1].file_name, "clip.2.gif");
+    for record in &batch {
+        let original = Path::new(record.local_path.as_deref().unwrap());
+        assert!(valid_local_copy(&task, record, &batch, original, true).unwrap());
+    }
+    std::fs::write(&media[1].processed_path, b"cut").unwrap();
+    assert!(!valid_local_copy(&task, &batch[1], &batch, &source, false).unwrap());
+    assert_ne!(std::fs::read(source).unwrap(), b"cut");
+}
+
+#[tokio::test]
 async fn image_limits_and_document_groups_preserve_bytes_order_and_receipts() {
     assert!(photo::fits(5000, 5000, 10 * 1024 * 1024));
     assert!(!photo::fits(5001, 5000, 1));
