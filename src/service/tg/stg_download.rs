@@ -2,7 +2,9 @@ use super::delivery_error::DeliveryFailure;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::*;
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
-use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
+use crate::model::tg::download_persistence::{
+    DownloadSnapshot, HistoryScan, TgDownloadPersistence,
+};
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_download_template::TgDownloadTemplateModel;
 use crate::model::tg::model::mtg_keyword_library::TgKeywordLibraryModel;
@@ -87,6 +89,7 @@ struct DownloadTaskState {
     pause_requested: bool,
     last_scanned_message_id: Option<i32>,
     pending_scan_through: Option<i32>,
+    history_scan: Option<HistoryScan>,
 }
 
 impl DownloadTaskState {
@@ -103,6 +106,7 @@ impl DownloadTaskState {
             records: self.records.clone(),
             last_scanned_message_id: self.last_scanned_message_id,
             pending_scan_through: self.pending_scan_through,
+            history_scan: self.history_scan,
             pause_requested: self.pause_requested,
         }
     }
@@ -243,6 +247,32 @@ fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[T
     }
 }
 
+fn validate_history_scan(
+    history: Option<HistoryScan>,
+    cursor: Option<i32>,
+    pending: Option<i32>,
+    records: &[TgDownloadRecord],
+) -> Result<()> {
+    if let Some(page) = history {
+        if page.before <= 0
+            || page.newest < page.before
+            || page.selected > records.len()
+            || pending.is_some()
+            || cursor.is_some()
+            || records.iter().rev().take(page.selected).any(|r| {
+                r.status != "pending"
+                    || r.publish_in_progress
+                    || !r.published_message_ids.is_empty()
+            })
+        {
+            return Err(Error::bad_request(
+                "历史分页位置与任务记录不符，已停止扫描，请核对任务快照",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
     let mut task = snapshot.task;
     // Older versions rejected noforwards before scanning any files. Keep the
@@ -277,6 +307,15 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
         }
     }
     restore_status(&mut task, snapshot.pause_requested, &records);
+    if let Err(err) = validate_history_scan(
+        snapshot.history_scan,
+        snapshot.last_scanned_message_id,
+        snapshot.pending_scan_through,
+        &records,
+    ) {
+        task.status = "error".into();
+        task.error = Some(err.to_string());
+    }
     if task.status != "completed" {
         if let Err(error) = check_monitor_destinations(&task) {
             task.status = "error".into();
@@ -327,6 +366,7 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
         pause_requested: snapshot.pause_requested,
         last_scanned_message_id,
         pending_scan_through: snapshot.pending_scan_through,
+        history_scan: snapshot.history_scan,
     }
 }
 
@@ -1194,7 +1234,9 @@ pub async fn scan(VJson(arg): VJson<TgMediaScan>) -> impl IntoResponse {
 }
 
 async fn scan_impl(arg: TgMediaScan) -> Result<Vec<TgMediaItem>> {
-    scan_batch(arg, None, None).await.map(|(items, _)| items)
+    scan_batch(arg, None, None, None)
+        .await
+        .map(|page| page.items)
 }
 
 fn backfill_timestamp(rules: &TgTemplateRules) -> Result<Option<i64>> {
@@ -1249,11 +1291,183 @@ fn within_scan_window(
     Ok(true)
 }
 
+struct ScanPage {
+    items: Vec<TgMediaItem>,
+    through: Option<i32>,
+    before: Option<i32>,
+}
+
+impl ScanPage {
+    fn empty(through: Option<i32>) -> Self {
+        Self {
+            items: Vec::new(),
+            through,
+            before: None,
+        }
+    }
+}
+
+/// One source window. A boundary lookahead is never consumed as a new page's
+/// first item; the next request uses the last consumed ID as an exclusive offset.
+struct ScanWindow<'a> {
+    task: Option<&'a TgDownloadTask>,
+    after: Option<i32>,
+    previous: Option<HistoryScan>,
+    requested: usize,
+    backfill_limit: Option<std::num::NonZeroU16>,
+    date: Option<i64>,
+    unlimited: bool,
+    scanned: usize,
+    last: Option<i32>,
+    highest: Option<i32>,
+    selected: Vec<TgMediaItem>,
+    group: Vec<TgMediaItem>,
+    group_id: Option<i64>,
+}
+
+impl<'a> ScanWindow<'a> {
+    fn new(
+        task: Option<&'a TgDownloadTask>,
+        after: Option<i32>,
+        previous: Option<HistoryScan>,
+        limit: u16,
+        backfill_limit: Option<std::num::NonZeroU16>,
+    ) -> Result<Self> {
+        let unlimited = task
+            .is_some_and(|t| matches!(t.rules.backfill_mode.as_str(), "all" | "date"))
+            && after.is_none();
+        let date = task
+            .map(|t| backfill_timestamp(&t.rules))
+            .transpose()?
+            .flatten();
+        Ok(Self {
+            task,
+            after,
+            previous,
+            date,
+            unlimited,
+            backfill_limit,
+            requested: if unlimited {
+                usize::MAX
+            } else {
+                usize::from(limit)
+            },
+            scanned: 0,
+            last: None,
+            highest: previous.map(|page| page.newest),
+            selected: Vec::new(),
+            group: Vec::new(),
+            group_id: None,
+        })
+    }
+
+    fn matched(&self) -> usize {
+        self.previous.map_or(0, |page| page.selected) + self.selected.len()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if let Some(task) = self.task.filter(|_| !self.group.is_empty()) {
+            append_scan_group(
+                task,
+                &mut self.selected,
+                std::mem::take(&mut self.group),
+                self.backfill_limit,
+            )?;
+            self.group_id = None;
+            if let Some(limit) = self.backfill_limit {
+                if self.matched() > usize::from(limit.get()) {
+                    return Err(Error::bad_request(format!("首次回溯匹配超过 {limit} 条，本轮未下载。请缩小回溯范围或调整首次回溯上限。")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn wants_more(&self) -> bool {
+        self.matched() < self.requested
+            && (self.unlimited || self.scanned < MAX_SCAN_MESSAGES || self.group_id.is_some())
+    }
+
+    fn push(
+        &mut self,
+        id: i32,
+        date: i64,
+        group: Option<i64>,
+        item: Option<TgMediaItem>,
+    ) -> Result<bool> {
+        if !self.unlimited && !within_scan_window(self.scanned, self.group_id, group)? {
+            return Ok(false);
+        }
+        if self.previous.is_some_and(|previous| id >= previous.before) {
+            return Err(Error::Message(
+                "历史分页返回了重复消息，已保留上次位置".into(),
+            ));
+        }
+        if self.date.is_some_and(|start| date < start) {
+            if self.after.is_none() {
+                self.highest.get_or_insert(id);
+                return Ok(false);
+            }
+            self.scanned += 1;
+            self.last = Some(id);
+            return Ok(true);
+        }
+        if !self.group.is_empty() && self.group_id != group {
+            self.flush()?;
+            if self.matched() >= self.requested {
+                return Ok(false);
+            }
+        }
+        self.scanned += 1;
+        self.last = Some(id);
+        self.highest = Some(self.highest.map_or(id, |current| current.max(id)));
+        let Some(item) = item else {
+            return Ok(true);
+        };
+        if let Some(task) = self.task {
+            self.group.push(item);
+            if matches!(task.rules.group_mode.as_str(), "album" | "auto") && group.is_some() {
+                self.group_id = group;
+            } else {
+                self.flush()?;
+            }
+        } else {
+            self.selected.push(item);
+        }
+        Ok(true)
+    }
+
+    fn finish(mut self, ascending: bool, exhausted: bool) -> Result<ScanPage> {
+        self.flush()?;
+        let incremental = self.after.is_some();
+        let before = if !exhausted
+            && self.task.is_some()
+            && !incremental
+            && !self.unlimited
+            && self.scanned >= MAX_SCAN_MESSAGES
+            && self.matched() < self.requested
+        {
+            self.last.filter(|&id| id > 1)
+        } else {
+            None
+        };
+        if self.previous.is_none() && before.is_none() && incremental != ascending {
+            self.selected.reverse();
+        }
+        Ok(ScanPage {
+            items: self.selected,
+            through: if incremental { self.last } else { self.highest },
+            before,
+        })
+    }
+}
+
 async fn scan_batch(
     arg: TgMediaScan,
     after_message_id: Option<i32>,
     task: Option<&TgDownloadTask>,
-) -> Result<(Vec<TgMediaItem>, Option<i32>)> {
+    previous: Option<HistoryScan>,
+) -> Result<ScanPage> {
     arg.validate()
         .map_err(|e| Error::bad_request(format!("参数校验失败: {e}")))?;
     let ascending = scan_ascending(&arg)?;
@@ -1298,162 +1512,87 @@ async fn scan_batch(
         if let Some(message) = &newest {
             ensure_message_peer(peer_id, message.peer_id())?;
         }
-        return Ok((Vec::new(), seed_cursor(newest.map(|message| message.id()))));
+        return Ok(ScanPage::empty(seed_cursor(
+            newest.map(|message| message.id()),
+        )));
     }
-    let unlimited_history = task
-        .map(|task| matches!(task.rules.backfill_mode.as_str(), "all" | "date"))
-        .unwrap_or(false)
-        && after_message_id.is_none();
     let backfill_limit = if task.is_some() && after_message_id.is_none() {
         crate::config::APPCOFIG.workers.tg_max_backfill_items
     } else {
         None
     };
-    let requested_media = if unlimited_history {
-        usize::MAX
-    } else {
-        arg.limit.unwrap_or(50) as usize
-    };
-    let backfill_date = task
-        .map(|task| backfill_timestamp(&task.rules))
-        .transpose()?
-        .flatten();
+    let mut window = ScanWindow::new(
+        task,
+        after_message_id,
+        previous,
+        arg.limit.unwrap_or(50),
+        backfill_limit,
+    )?;
     let mut iter = client.iter_messages(peer_ref);
     if let Some(after_message_id) = after_message_id {
         iter = iter.offset_id(after_message_id).reverse(true);
+    } else if let Some(previous) = previous {
+        iter = iter.offset_id(previous.before);
     }
-    let mut iter = if unlimited_history {
+    let mut iter = if window.unlimited {
         iter
     } else {
         iter.limit(MAX_SCAN_MESSAGES + SCAN_ALBUM_LOOKAHEAD)
     };
-    let mut items = Vec::new();
-    let requested_peer = peer_id;
-    let mut last_scanned_message_id = None;
-    let mut highest_scanned_message_id = None;
-    let mut selected_items = Vec::new();
-    let mut pending_group = Vec::new();
-    let mut pending_group_id = None;
-    let mut scanned_messages = 0usize;
-    loop {
+    let mut exhausted = false;
+    while window.wants_more() {
         if let Some(task) = task {
-            if scanned_messages % 32 == 0 && !is_running(task.task_id).await {
-                // Discard partial albums and retain the previous cursor on pause.
-                return Ok((Vec::new(), None));
+            if window.scanned % 32 == 0 && !is_running(task.task_id).await {
+                // A paused scan keeps the last completed page, never a partial album.
+                return Ok(ScanPage::empty(None));
             }
-        }
-        if !unlimited_history && scanned_messages >= MAX_SCAN_MESSAGES && pending_group_id.is_none()
-        {
-            break;
         }
         let Some(message) = iter
             .next()
             .await
             .map_err(|e| Error::Message(format!("读取消息失败: {e}")))?
         else {
+            exhausted = true;
             break;
         };
-        ensure_message_peer(requested_peer, message.peer_id())?;
+        ensure_message_peer(peer_id, message.peer_id())?;
         let message_group_id = message.grouped_id();
-        if !unlimited_history
-            && !within_scan_window(scanned_messages, pending_group_id, message_group_id)?
-        {
+        let item = (|| {
+            let (file_name, media_type, size, source_media) =
+                match message.media().as_ref().and_then(media_info) {
+                    Some((name, kind, size, identity)) => (name, kind, size, Some(identity)),
+                    None if task.is_some_and(|task| task.rules.publish_mode == "forward")
+                        && !message.text().is_empty() =>
+                    {
+                        ("message.txt".into(), "message".into(), None, None)
+                    }
+                    None => return None,
+                };
+            Some(TgMediaItem {
+                direct_forward_restricted: source_restricted
+                    || (forwarding && task_chat::message_protected(&message.raw)),
+                message_id: message.id(),
+                source_media,
+                file_name,
+                media_type,
+                size,
+                grouped_id: message_group_id,
+                reply_to_message_id: message.reply_to_message_id(),
+                caption: message.text().to_string(),
+                date: message.date().to_string(),
+                downloaded: false,
+            })
+        })();
+        if !window.push(
+            message.id(),
+            message.date().as_second(),
+            message_group_id,
+            item,
+        )? {
             break;
         }
-        scanned_messages += 1;
-        if backfill_date.is_some_and(|start| message.date().as_second() < start) {
-            if after_message_id.is_none() {
-                highest_scanned_message_id.get_or_insert(message.id());
-                break;
-            }
-            last_scanned_message_id = Some(message.id());
-            continue;
-        }
-        if let Some(task) = task {
-            let grouping = matches!(task.rules.group_mode.as_str(), "album" | "auto");
-            let continues_group = grouping
-                && !pending_group.is_empty()
-                && message_group_id.is_some()
-                && message_group_id == pending_group_id;
-            if !pending_group.is_empty() && !continues_group {
-                append_scan_group(
-                    task,
-                    &mut selected_items,
-                    std::mem::take(&mut pending_group),
-                    backfill_limit,
-                )?;
-                pending_group_id = None;
-                if selected_items.len() >= requested_media {
-                    break;
-                }
-            }
-        }
-        last_scanned_message_id = Some(message.id());
-        highest_scanned_message_id = Some(
-            highest_scanned_message_id
-                .map_or(message.id(), |current: i32| current.max(message.id())),
-        );
-        let (file_name, media_type, size, source_media) =
-            match message.media().as_ref().and_then(media_info) {
-                Some((name, kind, size, identity)) => (name, kind, size, Some(identity)),
-                None if task.is_some_and(|task| task.rules.publish_mode == "forward")
-                    && !message.text().is_empty() =>
-                {
-                    ("message.txt".into(), "message".into(), None, None)
-                }
-                None => continue,
-            };
-        let item = TgMediaItem {
-            direct_forward_restricted: source_restricted
-                || (forwarding && task_chat::message_protected(&message.raw)),
-            message_id: message.id(),
-            source_media,
-            file_name,
-            media_type,
-            size,
-            grouped_id: message_group_id,
-            reply_to_message_id: message.reply_to_message_id(),
-            caption: message.text().to_string(),
-            date: message.date().to_string(),
-            downloaded: false,
-        };
-        if let Some(task) = task {
-            if matches!(task.rules.group_mode.as_str(), "album" | "auto")
-                && item.grouped_id.is_some()
-            {
-                pending_group_id = item.grouped_id;
-                pending_group.push(item);
-            } else {
-                append_scan_group(task, &mut selected_items, vec![item], backfill_limit)?;
-                if selected_items.len() >= requested_media {
-                    break;
-                }
-            }
-        } else {
-            items.push(item);
-            if items.len() >= requested_media {
-                break;
-            }
-        }
     }
-    if let Some(task) = task {
-        if !pending_group.is_empty() {
-            append_scan_group(task, &mut selected_items, pending_group, backfill_limit)?;
-        }
-        items = selected_items;
-    }
-    // Initial scans arrive newest-first; incremental scans after a message ID
-    // arrive oldest-first so the monitor can advance its cursor without gaps.
-    let iterator_ascending = after_message_id.is_some();
-    if iterator_ascending != ascending {
-        items.reverse();
-    }
-    let cursor = if after_message_id.is_some() {
-        last_scanned_message_id
-    } else {
-        highest_scanned_message_id
-    };
-    Ok((items, cursor))
+    window.finish(ascending, exhausted)
 }
 
 pub async fn download(VJson(arg): VJson<TgMediaDownload>) -> impl IntoResponse {
@@ -1979,6 +2118,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
         records: Arc::default(),
         last_scanned_message_id: None,
         pending_scan_through: None,
+        history_scan: None,
         pause_requested: false,
     })
     .await?;
@@ -1999,6 +2139,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
             pause_requested: false,
             last_scanned_message_id: None,
             pending_scan_through: None,
+            history_scan: None,
         },
     );
     ensure_task_worker();
@@ -2045,6 +2186,12 @@ fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result<DownloadSn
     }
     if !pause {
         check_monitor_destinations(&state.task)?;
+        validate_history_scan(
+            state.history_scan,
+            state.last_scanned_message_id,
+            state.pending_scan_through,
+            &state.records,
+        )?;
     }
     let mut snapshot = state.snapshot();
     snapshot.task.status = match (pause, state.running) {
@@ -2171,10 +2318,34 @@ fn skip_own_forwards(state: &DownloadTaskState, items: &mut Vec<TgMediaItem>) {
 // query on resume could displace an unfinished item or split its album.
 fn stage_downloads(
     state: &mut DownloadTaskState,
-    mut items: Vec<TgMediaItem>,
+    items: Vec<TgMediaItem>,
     scanned_through: Option<i32>,
     via_upload: bool,
 ) -> Result<Vec<usize>> {
+    stage_page(state, items, scanned_through, via_upload, None)
+}
+
+fn stage_page(
+    state: &mut DownloadTaskState,
+    mut items: Vec<TgMediaItem>,
+    scanned_through: Option<i32>,
+    via_upload: bool,
+    before: Option<i32>,
+) -> Result<Vec<usize>> {
+    let old = state.history_scan;
+    let start = state
+        .records
+        .len()
+        .checked_sub(old.map_or(0, |h| h.selected))
+        .ok_or_else(|| Error::Message("历史分页记录不完整，已停止扫描".into()))?;
+    if let Some(offset) = before {
+        if offset <= 0
+            || scanned_through.is_none_or(|id| id < offset)
+            || old.is_some_and(|h| offset >= h.before)
+        {
+            return Err(Error::Message("历史分页未取得进展，已保留原游标".into()));
+        }
+    }
     if state.pending_scan_through.is_some() && !items.is_empty() {
         return Err(Error::Message("上一批下载尚未完成，已保留原进度".into()));
     }
@@ -2230,6 +2401,29 @@ fn stage_downloads(
                 deduplicated: false,
                 created_at: created_at.clone(),
             });
+        }
+    }
+    if let Some(before) = before {
+        state.history_scan = Some(HistoryScan {
+            before,
+            newest: scanned_through.expect("validated scan page"),
+            selected: state.records.len() - start,
+        });
+        state.pending_scan_through = None;
+        return Ok(Vec::new());
+    }
+    if let Some(page) = state.history_scan.take() {
+        // Keep pages newest-first until the last page. Reverse once, across
+        // the entire initial selection, before handing it to the downloader.
+        if state.task.order == "asc" {
+            let records = state.record_version.edit(&mut state.records);
+            records[start..].reverse();
+            for (position, record) in records.iter().enumerate().skip(start) {
+                state.record_positions.insert(record.message_id, position);
+            }
+        }
+        if state.records.len() > start {
+            state.pending_scan_through = Some(page.newest);
         }
     }
     // Legacy snapshots may contain failed transfers outside the latest scan.
@@ -2448,7 +2642,14 @@ async fn download_task_item(
 }
 
 async fn run_task_once(task_id: i64, reservation: Reservation) {
-    let (task, pending_scan_through, after_message_id, seed_monitor_cursor, was_monitoring) = {
+    let (
+        task,
+        pending_scan_through,
+        history_scan,
+        after_message_id,
+        seed_monitor_cursor,
+        was_monitoring,
+    ) = {
         let Ok(_guard) = lock_task(task_id).await else {
             return;
         };
@@ -2477,6 +2678,7 @@ async fn run_task_once(task_id: i64, reservation: Reservation) {
         (
             state.task.clone(),
             state.pending_scan_through,
+            state.history_scan,
             after_message_id,
             seed_monitor_cursor,
             was_monitoring,
@@ -2485,8 +2687,12 @@ async fn run_task_once(task_id: i64, reservation: Reservation) {
 
     let mut idle = false;
     let result = async {
-        let (items, scanned_through_message_id) = if let Some(through) = pending_scan_through {
-            (Vec::new(), Some(through))
+        let ScanPage {
+            items,
+            through: scanned_through_message_id,
+            before,
+        } = if let Some(through) = pending_scan_through {
+            ScanPage::empty(Some(through))
         } else {
             let scan = TgMediaScan {
                 account_id: task.account_id,
@@ -2500,7 +2706,7 @@ async fn run_task_once(task_id: i64, reservation: Reservation) {
                 order: Some(task.order.clone()),
                 reverse: None,
             };
-            scan_batch(scan, after_message_id, Some(&task)).await?
+            scan_batch(scan, after_message_id, Some(&task), history_scan).await?
         };
         if seed_monitor_cursor {
             return Ok(scanned_through_message_id);
@@ -2527,7 +2733,16 @@ async fn run_task_once(task_id: i64, reservation: Reservation) {
                 let state = tasks
                     .get_mut(&task_id)
                     .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-                let new_selection = !items.is_empty();
+                if state.pause_requested {
+                    return Ok(None);
+                }
+                let new_selection = !items.is_empty() || state.history_scan.is_some();
+                if before.is_some() {
+                    stage_page(state, items, scanned_through_message_id, via_upload, before)?;
+                    // finish_cycle durably checkpoints this selection as pending and
+                    // releases the scheduler slot until the next worker tick.
+                    return Ok(None);
+                }
                 let positions =
                     stage_downloads(state, items, scanned_through_message_id, via_upload)?;
                 let checkpoint = (new_selection || !positions.is_empty()).then(|| state.snapshot());
@@ -2586,6 +2801,14 @@ fn end_snapshot(
             task.status = "error".into();
             task.error = Some(format!("{error}"));
         }
+        Ok(_) if snapshot.history_scan.is_some() => {
+            task.status = if snapshot.pause_requested {
+                "paused"
+            } else {
+                "pending"
+            }
+            .into();
+        }
         Ok(_) if !snapshot.pause_requested && snapshot.records.iter().any(transfer_pending) => {
             task.status = "error".into();
             task.error = Some("本批仍有未完成的下载，已保留进度，请检查后继续".into());
@@ -2619,6 +2842,7 @@ fn apply_completion(state: &mut DownloadTaskState, snapshot: DownloadSnapshot, s
             state.task = snapshot.task;
             state.last_scanned_message_id = snapshot.last_scanned_message_id;
             state.pending_scan_through = snapshot.pending_scan_through;
+            state.history_scan = snapshot.history_scan;
         }
         Err(error) => {
             state.task.status = "error".into();
@@ -3182,6 +3406,161 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn count_history_pages_past_sparse_messages_and_real_exhaustion() {
+        for count in [5000, 5001] {
+            let mut task = filter_task();
+            task.rules.download_mode = "both".into();
+            task.caption_keywords = vec!["match".into()];
+            let mut page = super::ScanWindow::new(Some(&task), None, None, 1, None).unwrap();
+            for id in (1..=count).rev() {
+                if !page.wants_more() {
+                    break;
+                }
+                let item = match id {
+                    1 => Some(media_item(id, "match")),
+                    42 => Some(media_item(id, "filtered")),
+                    _ => None,
+                };
+                assert!(page.push(id, 0, None, item).unwrap());
+            }
+            let mut result = page.finish(false, false).unwrap();
+            assert_eq!(result.through, Some(count));
+            if count == 5001 {
+                assert_eq!(result.before, Some(2));
+                let mut state = running_state();
+                state.last_scanned_message_id = None;
+                super::stage_page(
+                    &mut state,
+                    result.items,
+                    result.through,
+                    false,
+                    result.before,
+                )
+                .unwrap();
+                let checkpoint = super::end_snapshot(state.snapshot(), Ok(None), false);
+                assert_eq!(checkpoint.task.status, "pending");
+                assert!(checkpoint.last_scanned_message_id.is_none());
+                let mut next =
+                    super::ScanWindow::new(Some(&task), None, checkpoint.history_scan, 1, None)
+                        .unwrap();
+                assert!(next.push(1, 0, None, Some(media_item(1, "match"))).unwrap());
+                result = next.finish(false, true).unwrap();
+            }
+            assert_eq!(result.items.len(), 1);
+            assert_eq!(result.items[0].message_id, 1);
+            assert_eq!(result.through, Some(count));
+            assert!(result.before.is_none());
+        }
+        let task = filter_task();
+        let mut short = super::ScanWindow::new(Some(&task), None, None, 1, None).unwrap();
+        short.push(5001, 0, None, None).unwrap();
+        let result = short.finish(false, true).unwrap();
+        assert_eq!(
+            (result.before, result.through, result.items.len()),
+            (None, Some(5001), 0)
+        );
+    }
+
+    #[test]
+    fn history_across_album_boundary_is_frozen_before_pause_and_reordered_only_once() {
+        use std::num::NonZeroU16;
+        let mut state = running_state();
+        state.task.order = "asc".into();
+        state.task.rules.group_mode = "album".into();
+        state.task.rules.publish_mode = "forward".into();
+        state.last_scanned_message_id = None;
+        let mut window =
+            super::ScanWindow::new(Some(&state.task), None, None, 3, NonZeroU16::new(3)).unwrap();
+        for id in (4..=5003).rev() {
+            let item = (id == 4).then(|| TgMediaItem {
+                grouped_id: Some(9),
+                ..media_item(id, "new")
+            });
+            window
+                .push(id, 0, item.as_ref().and_then(|i| i.grouped_id), item)
+                .unwrap();
+        }
+        assert!(window.wants_more());
+        assert!(window
+            .push(
+                3,
+                0,
+                Some(9),
+                Some(TgMediaItem {
+                    grouped_id: Some(9),
+                    ..media_item(3, "album")
+                })
+            )
+            .unwrap());
+        assert!(!window
+            .push(2, 0, None, Some(media_item(2, "lookahead")))
+            .unwrap());
+        let result = window.finish(true, false).unwrap();
+        assert_eq!(result.before, Some(3));
+        assert!(super::stage_page(
+            &mut state,
+            result.items,
+            result.through,
+            false,
+            result.before
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(state.task.downloaded_count, 0);
+        let mut paused = state.snapshot();
+        paused.pause_requested = true;
+        let checkpoint = super::end_snapshot(paused, Ok(None), false);
+        let mut state = super::restore_snapshot(
+            serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap(),
+        );
+        assert_eq!(state.task.status, "paused");
+        assert!(state
+            .records
+            .iter()
+            .all(|r| r.status == "pending" && r.published_message_ids.is_empty()));
+        assert!(super::pause_transition(&state, false).is_ok());
+        let mut capped = super::ScanWindow::new(
+            Some(&state.task),
+            None,
+            state.history_scan,
+            3,
+            NonZeroU16::new(2),
+        )
+        .unwrap();
+        assert!(capped
+            .push(2, 0, None, Some(media_item(2, "next")))
+            .is_err());
+        let mut next = super::ScanWindow::new(
+            Some(&state.task),
+            None,
+            state.history_scan,
+            3,
+            NonZeroU16::new(3),
+        )
+        .unwrap();
+        next.push(2, 0, None, Some(media_item(2, "next"))).unwrap();
+        let result = next.finish(true, false).unwrap();
+        assert_eq!(result.through, Some(5003));
+        state.pause_requested = false;
+        super::stage_downloads(&mut state, result.items, result.through, false).unwrap();
+        assert_eq!(state.pending_scan_through, Some(5003));
+        assert_eq!(state.last_scanned_message_id, None);
+        assert_eq!(state.task.downloaded_count, 3);
+        assert_eq!(
+            state
+                .records
+                .iter()
+                .map(|r| r.message_id)
+                .collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert_eq!(state.record_positions[&2], 0);
+        super::stage_downloads(&mut state, Vec::new(), Some(5003), false).unwrap();
+        assert_eq!(state.records[0].message_id, 2);
+        assert_eq!(state.task.downloaded_count, 3);
+    }
+
+    #[test]
     fn scan_window_finishes_boundary_album_without_consuming_next_group() {
         use super::{within_scan_window, MAX_SCAN_MESSAGES};
         let limit = MAX_SCAN_MESSAGES as i32;
@@ -3546,6 +3925,7 @@ pub(super) mod tests {
             pause_requested: false,
             last_scanned_message_id: Some(15),
             pending_scan_through: None,
+            history_scan: None,
         }
     }
 

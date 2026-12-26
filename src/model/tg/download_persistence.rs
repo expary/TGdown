@@ -5,6 +5,15 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, Transac
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// An initial, newest-first scan in progress. Selected records are frozen but
+/// must not be transferred until every page has been collected and ordered.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryScan {
+    pub before: i32,
+    pub newest: i32,
+    pub selected: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadSnapshot {
     pub task: TgDownloadTask,
@@ -14,6 +23,8 @@ pub struct DownloadSnapshot {
     /// all downloads and any configured sends have succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_scan_through: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_scan: Option<HistoryScan>,
     pub pause_requested: bool,
 }
 
@@ -124,6 +135,7 @@ fn encode_inline(snapshot: &DownloadSnapshot, cache: Option<&mut EncodeCache>) -
         records: _,
         last_scanned_message_id,
         pending_scan_through,
+        history_scan,
         pause_requested,
     } = snapshot;
     let mut json = Vec::from(br#"{"task":"#.as_slice());
@@ -135,6 +147,10 @@ fn encode_inline(snapshot: &DownloadSnapshot, cache: Option<&mut EncodeCache>) -
     if let Some(cursor) = pending_scan_through {
         json.extend_from_slice(br#","pending_scan_through":"#);
         serde_json::to_writer(&mut json, cursor)?;
+    }
+    if let Some(scan) = history_scan {
+        json.extend_from_slice(br#","history_scan":"#);
+        serde_json::to_writer(&mut json, scan)?;
     }
     json.extend_from_slice(br#","pause_requested":"#);
     serde_json::to_writer(&mut json, pause_requested)?;
@@ -172,6 +188,7 @@ impl MysqlSnapshot {
             records: _,
             last_scanned_message_id,
             pending_scan_through,
+            history_scan,
             pause_requested,
         } = snapshot;
         let mut metadata = serde_json::json!({
@@ -181,6 +198,9 @@ impl MysqlSnapshot {
         });
         if let Some(cursor) = pending_scan_through {
             metadata["pending_scan_through"] = (*cursor).into();
+        }
+        if let Some(scan) = history_scan {
+            metadata["history_scan"] = serde_json::to_value(scan)?;
         }
         let mut prefix = serde_json::to_vec(&metadata)?;
         prefix.pop(); // Replace the outer object's closing brace.

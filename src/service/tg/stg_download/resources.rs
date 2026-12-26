@@ -674,6 +674,7 @@ mod tests {
             ]),
             last_scanned_message_id: Some(21),
             pending_scan_through: None,
+            history_scan: None,
             pause_requested: true,
         };
         let state = restore_snapshot(snapshot);
