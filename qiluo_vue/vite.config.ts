@@ -4,10 +4,7 @@ import type { UserConfig, ConfigEnv } from 'vite'
 import Vue from '@vitejs/plugin-vue'
 import VueJsx from '@vitejs/plugin-vue-jsx'
 import { ViteEjsPlugin } from 'vite-plugin-ejs'
-import { viteMockServe } from 'vite-plugin-mock'
-import ServerUrlCopy from 'vite-plugin-url-copy'
 import VueI18nPlugin from '@intlify/unplugin-vue-i18n/vite'
-import { createSvgIconsPlugin } from 'vite-plugin-svg-icons'
 import { createStyleImportPlugin, ElementPlusResolve } from 'vite-plugin-style-import'
 import UnoCSS from 'unocss/vite'
 import { visualizer } from 'rollup-plugin-visualizer'
@@ -19,16 +16,14 @@ function pathResolve(dir: string) {
   return resolve(root, '.', dir)
 }
 
-export default ({ command, mode }: ConfigEnv): UserConfig => {
+export default ({ mode }: ConfigEnv): UserConfig => {
   const env = loadEnv(mode, root)
-  const isBuild = command === 'build'
 
   return {
     base: env.VITE_BASE_PATH,
     plugins: [
       Vue({ script: { defineModel: true } }),
       VueJsx(),
-      !isBuild ? ServerUrlCopy() : undefined,
       env.VITE_USE_ALL_ELEMENT_PLUS_STYLE === 'false'
         ? createStyleImportPlugin({
             resolves: [ElementPlusResolve()],
@@ -49,23 +44,6 @@ export default ({ command, mode }: ConfigEnv): UserConfig => {
         compositionOnly: true,
         include: [resolve(__dirname, 'src/locales/**')]
       }),
-      createSvgIconsPlugin({
-        iconDirs: [pathResolve('src/assets/svgs')],
-        symbolId: 'icon-[dir]-[name]',
-        svgoOptions: true
-      }),
-      env.VITE_USE_MOCK === 'true'
-        ? viteMockServe({
-            ignore: /^\_/,
-            mockPath: 'mock',
-            localEnabled: !isBuild,
-            prodEnabled: isBuild,
-            injectCode: `
-              import { setupProdMockServer } from '../mock/_createProductionServer'
-              setupProdMockServer()
-            `
-          })
-        : undefined,
       ViteEjsPlugin({ title: env.VITE_APP_TITLE || 'TGdown' }),
       UnoCSS({ ...createUnoConfig(env.VITE_USE_ONLINE_ICON === 'true'), configFile: false })
     ],
@@ -129,20 +107,9 @@ export default ({ command, mode }: ConfigEnv): UserConfig => {
             if (id.includes('node_modules/element-plus')) {
               return 'element-plus'
             }
-            if (
-              id.includes('node_modules/@wangeditor/editor') ||
-              id.includes('node_modules/@wangeditor/editor-for-vue')
-            ) {
-              return 'wang-editor'
-            }
-            if (
-              id.includes('node_modules/echarts') ||
-              id.includes('node_modules/echarts-wordcloud') ||
-              id.includes('node_modules/zrender')
-            ) {
+            if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
               return 'echarts'
             }
-            // 按实际依赖拆分其余模块，避免把按需加载的编辑器打进首屏公共包。
           },
           chunkFileNames: 'assets/[name]-[hash].js',
           entryFileNames: 'assets/[name]-[hash].js',
@@ -178,16 +145,10 @@ export default ({ command, mode }: ConfigEnv): UserConfig => {
         'vue-types',
         'element-plus/es/locale/lang/zh-cn',
         'element-plus/es/locale/lang/en',
-        '@iconify/iconify',
         '@vueuse/core',
         'axios',
         'qs',
         'echarts',
-        'echarts-wordcloud',
-        'qrcode',
-        '@wangeditor/editor',
-        '@wangeditor/editor-for-vue',
-        'vue-json-pretty',
         '@zxcvbn-ts/core',
         'dayjs',
         'cropperjs'

@@ -17,7 +17,7 @@ COPY . .
 # 安装 MUSL 目标并构建
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=-crt-static"
 RUN rustup target add x86_64-unknown-linux-musl && \
-    cargo build --release --target x86_64-unknown-linux-musl
+    cargo build --release --locked --target x86_64-unknown-linux-musl
 
 # 剥离调试符号
 RUN strip target/x86_64-unknown-linux-musl/release/qiluo
@@ -38,7 +38,7 @@ WORKDIR /app
 
 # 复制二进制文件并立即设置权限（避免额外层）
 COPY --from=builder --chown=qiluo:qiluo /app/target/x86_64-unknown-linux-musl/release/qiluo .
-COPY --from=builder /app/config/development.yaml /app/config/regexes.yaml ./config/
+COPY --from=builder /app/config/development.yaml /app/config/lowmem.yaml ./config/
 
 USER qiluo
 

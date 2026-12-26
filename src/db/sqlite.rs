@@ -17,6 +17,25 @@ pub(super) async fn bootstrap(db: &DatabaseConnection) -> Result<(), DbErr> {
     tx.commit().await
 }
 
+/// Older installations may have historical session rows and no lookup indexes.
+/// Only index tables that exist. Never seed a partial or externally managed database.
+pub(crate) async fn ensure_auth_indexes(db: &DatabaseConnection) -> Result<(), DbErr> {
+    if db.get_database_backend() != DbBackend::Sqlite {
+        return Ok(());
+    }
+    for (table, ddl) in [
+        ("sys_white_jwt", "CREATE INDEX IF NOT EXISTS idx_session_token_user ON sys_white_jwt(token_id, uid, deleted_at)"),
+        ("sys_role_api", "CREATE INDEX IF NOT EXISTS idx_role_endpoint ON sys_role_api(role_id, api, method)"),
+    ] {
+        let exists = db.query_one(Statement::from_sql_and_values(DbBackend::Sqlite,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", [table.into()])).await?;
+        if exists.is_some() {
+            db.execute_unprepared(ddl).await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24,6 +43,30 @@ mod tests {
         entity::tg_download_template, model::mtg_download_template::TgDownloadTemplateModel,
     };
     use sea_orm::{Database, EntityTrait};
+
+    #[tokio::test]
+    async fn auth_indexes_are_repeatable_and_skip_missing_tables() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE sys_white_jwt (token_id INTEGER, uid INTEGER, deleted_at TEXT)",
+        )
+        .await
+        .unwrap();
+        ensure_auth_indexes(&db).await.unwrap();
+        ensure_auth_indexes(&db).await.unwrap();
+        let rows = db
+            .query_all(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT name FROM sqlite_master WHERE type = 'index'",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].try_get::<String>("", "name").unwrap(),
+            "idx_session_token_user"
+        );
+    }
 
     #[tokio::test]
     async fn first_start_seeds_once_and_keeps_edits() {

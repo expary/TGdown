@@ -21,7 +21,6 @@ import {
 } from './helper'
 import { useRenderSelect } from './components/useRenderSelect'
 import { useRenderRadio } from './components/useRenderRadio'
-import { useRenderCheckbox } from './components/useRenderCheckbox'
 import { useDesign } from '@/hooks/web/useDesign'
 import { findIndex } from '@/utils'
 import { get, set } from 'lodash-es'
@@ -31,13 +30,11 @@ import {
   FormSetProps,
   ComponentNameEnum,
   SelectComponentProps,
-  RadioGroupComponentProps,
-  CheckboxGroupComponentProps
+  RadioGroupComponentProps
 } from './types'
 
 const { renderSelectOptions } = useRenderSelect()
 const { renderRadioOptions } = useRenderRadio()
-const { renderCheckboxOptions } = useRenderCheckbox()
 
 const { getPrefixCls } = useDesign()
 
@@ -160,11 +157,7 @@ export default defineComponent({
       setSchema([
         {
           field: item.field,
-          path:
-            item.component === ComponentNameEnum.TREE_SELECT ||
-            item.component === ComponentNameEnum.TRANSFER
-              ? 'componentProps.data'
-              : 'componentProps.options',
+          path: 'componentProps.options',
           value: options
         }
       ])
@@ -284,34 +277,9 @@ export default defineComponent({
                   }
             }
 
-            // 虚拟列表
-            if (item.component === ComponentNameEnum.SELECT_V2 && componentSlots.default) {
-              slotsMap.default = ({ item }) => {
-                return componentSlots.default(item)
-              }
-            }
-
-            // 单选框组和按钮样式
-            if (
-              item.component === ComponentNameEnum.RADIO_GROUP ||
-              item.component === ComponentNameEnum.RADIO_BUTTON
-            ) {
+            if (item.component === ComponentNameEnum.RADIO_GROUP) {
               slotsMap.default = !componentSlots.default
                 ? () => renderRadioOptions(item)
-                : () => {
-                    return componentSlots.default(
-                      unref((item?.componentProps as CheckboxGroupComponentProps)?.options)
-                    )
-                  }
-            }
-
-            // 多选框组和按钮样式
-            if (
-              item.component === ComponentNameEnum.CHECKBOX_GROUP ||
-              item.component === ComponentNameEnum.CHECKBOX_BUTTON
-            ) {
-              slotsMap.default = !componentSlots.default
-                ? () => renderCheckboxOptions(item)
                 : () => {
                     return componentSlots.default(
                       unref((item?.componentProps as RadioGroupComponentProps)?.options)
@@ -322,30 +290,13 @@ export default defineComponent({
             const Comp = () => {
               // 如果field是多层路径，需要转换成对象
               const itemVal = computed({
-                get: () => {
-                  const val = get(formModel.value, item.field)
-                  return item.component === ComponentNameEnum.UPLOAD ? (val ?? []) : val
-                },
+                get: () => get(formModel.value, item.field),
                 set: (val) => {
                   set(formModel.value, item.field, val)
                 }
               })
 
-              return item.component === ComponentNameEnum.UPLOAD ? (
-                <Com
-                  vModel:file-list={itemVal.value}
-                  ref={(el: any) => setComponentRefMap(el, item.field)}
-                  {...(autoSetPlaceholder && setTextPlaceholder(item))}
-                  {...setComponentProps(item)}
-                  style={
-                    item.componentProps?.style || {
-                      width: '100%'
-                    }
-                  }
-                >
-                  {{ ...slotsMap }}
-                </Com>
-              ) : (
+              return (
                 <Com
                   vModel={itemVal.value}
                   ref={(el: any) => setComponentRefMap(el, item.field)}

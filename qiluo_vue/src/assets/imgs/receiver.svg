@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 432" fill="none">
+  <defs>
+    <radialGradient id="aura">
+      <stop stop-color="#009aff" stop-opacity=".94"/>
+      <stop offset=".48" stop-color="#117cff" stop-opacity=".54"/>
+      <stop offset="1" stop-color="#065fff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="core">
+      <stop stop-color="#faffff"/>
+      <stop offset=".16" stop-color="#80faff"/>
+      <stop offset=".44" stop-color="#0addff" stop-opacity=".86"/>
+      <stop offset="1" stop-color="#037fff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="plate">
+      <stop stop-color="#2292ef"/>
+      <stop offset=".58" stop-color="#0c4bae"/>
+      <stop offset=".88" stop-color="#052461"/>
+      <stop offset="1" stop-color="#115ed8"/>
+    </radialGradient>
+    <linearGradient id="steel">
+      <stop stop-color="#0840ac"/>
+      <stop offset=".07" stop-color="#1667dc"/>
+      <stop offset=".15" stop-color="#042665"/>
+      <stop offset=".4" stop-color="#0d499a"/>
+      <stop offset=".52" stop-color="#116dcc"/>
+      <stop offset=".66" stop-color="#0c4cab"/>
+      <stop offset=".9" stop-color="#05246e"/>
+      <stop offset="1" stop-color="#124de4"/>
+    </linearGradient>
+    <linearGradient id="rim">
+      <stop stop-color="#257cff"/>
+      <stop offset=".14" stop-color="#2bd8ff"/>
+      <stop offset=".3" stop-color="#0774ff"/>
+      <stop offset=".52" stop-color="#c3ffff"/>
+      <stop offset=".72" stop-color="#088dff"/>
+      <stop offset=".93" stop-color="#2edfff"/>
+      <stop offset="1" stop-color="#3567ff"/>
+    </linearGradient>
+    <linearGradient id="beam" x2="0" y2="1">
+      <stop stop-color="#00a2ff" stop-opacity="0"/>
+      <stop offset=".72" stop-color="#00baff" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#45efff" stop-opacity=".68"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#00abff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#43eeff"/>
+    </linearGradient>
+    <path id="slab" d="M191 338a129 34 0 0 0 258 0v10a129 34 0 0 1-258 0Z"/>
+    <path id="lip" d="M191 338a129 34 0 0 0 258 0"/>
+  </defs>
+  <ellipse cx="320" cy="331" rx="282" ry="100" fill="url(#aura)" opacity=".55"/>
+  <ellipse cx="320" cy="316" rx="149" ry="112" fill="url(#aura)"/>
+  <g stroke="#228bff">
+    <ellipse cx="320" cy="357" rx="208" ry="62" opacity=".2"/>
+    <ellipse cx="320" cy="357" rx="198" ry="59" stroke-dasharray="1 7" opacity=".62"/>
+    <ellipse cx="320" cy="357" rx="171" ry="48" opacity=".46"/>
+  </g>
+  <!-- Lower tier, recessed light strip and beveled edge. -->
+  <ellipse cx="320" cy="366" rx="128" ry="36" fill="#061948" stroke="#105cff"/>
+  <use href="#slab" y="18" fill="url(#steel)"/>
+  <use href="#lip" y="25" stroke="url(#rim)"/>
+  <use href="#lip" y="21" stroke="#1478ff" stroke-width="4" stroke-dasharray="1 4"/>
+  <ellipse cx="320" cy="356" rx="129" ry="34" fill="url(#plate)" stroke="#00bfff"/>
+  <use href="#slab" x="0" y="9" fill="#052559"/>
+  <use href="#lip" y="15" stroke="#008fff" stroke-width="6"/>
+  <use href="#lip" y="15" stroke="#77fbff" stroke-width="2"/>
+  <use href="#lip" y="15" stroke="#023689" stroke-width="5" stroke-dasharray="8 33 3 8 4 14 24 26"/>
+  <use href="#slab" fill="url(#steel)"/>
+  <use href="#lip" y="9" stroke="url(#rim)"/>
+  <use href="#lip" y="5" stroke="#41c7ff" stroke-width="3" stroke-dasharray="2 4 2 4 2 4 2 60"/>
+  <!-- Hologram projector. -->
+  <ellipse cx="320" cy="338" rx="129" ry="34" fill="url(#plate)" stroke="url(#rim)" stroke-width="2"/>
+  <ellipse cx="320" cy="338" rx="117" ry="31" stroke="#188dff" stroke-width="3" stroke-dasharray="1 5"/>
+  <ellipse cx="320" cy="338" rx="106" ry="28" stroke="#53d9ff"/>
+  <ellipse cx="320" cy="338" rx="99" ry="25.5" stroke="#0062e1" stroke-width="4"/>
+  <ellipse cx="320" cy="338" rx="87" ry="22" fill="#097aff" stroke="#46e2ff"/>
+  <ellipse cx="320" cy="338" rx="75" ry="20" fill="#0a58da" stroke="#092f94" stroke-width="2"/>
+  <ellipse cx="320" cy="338" rx="64" ry="15" fill="#009bff" stroke="#75ffff"/>
+  <ellipse cx="320" cy="338" rx="52" ry="12" fill="#2cdfff"/>
+  <ellipse cx="320" cy="340" rx="144" ry="44" fill="url(#core)" opacity=".86"/>
+  <path d="M244 163V338Q320 363 396 338V163" fill="url(#beam)" opacity=".52"/>
+  <path d="M262 134V338Q320 357 378 338V134" fill="url(#beam)"/>
+  <path d="M276 194V338Q320 352 364 338V194" fill="url(#beam)" opacity=".54"/>
+  <path d="M244 187V338M262 146V338M272 203V340M290 244V342M350 244V342M368 203V340M378 146V338M396 187V338" stroke="url(#edge)" opacity=".66"/>
+  <ellipse cx="320" cy="338" rx="83" ry="14" fill="url(#core)"/>
+  <ellipse cx="320" cy="338" rx="180" ry="2" fill="url(#core)"/>
+</svg>

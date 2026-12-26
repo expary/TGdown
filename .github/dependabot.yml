@@ -1,9 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directories:
-      - /
-      - /migration
+    directory: /
     schedule:
       interval: weekly
       day: monday

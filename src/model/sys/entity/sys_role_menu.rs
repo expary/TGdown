@@ -13,35 +13,6 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {
-    #[sea_orm(
-        belongs_to = "super::sys_menu::Entity",
-        from = "Column::MenuId",
-        to = "super::sys_menu::Column::Id",
-        on_update = "Restrict",
-        on_delete = "Restrict"
-    )]
-    SysMenu,
-    #[sea_orm(
-        belongs_to = "super::sys_role::Entity",
-        from = "Column::RoleId",
-        to = "super::sys_role::Column::RoleId",
-        on_update = "Restrict",
-        on_delete = "Restrict"
-    )]
-    SysRole,
-}
-
-impl Related<super::sys_menu::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::SysMenu.def()
-    }
-}
-
-impl Related<super::sys_role::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::SysRole.def()
-    }
-}
+pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}

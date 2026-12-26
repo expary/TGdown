@@ -1,0 +1,27 @@
+// Keep icons supplied by the database and navigation code available offline.
+export const shellIcons = new Set([
+  'vi-ant-design:dashboard-filled',
+  'vi-ant-design:codepen-outlined',
+  'vi-ant-design:menu-fold-outlined',
+  'vi-ant-design:menu-unfold-outlined',
+  'vi-ant-design:close-outlined',
+  'vi-ant-design:reload-outlined',
+  'vi-ant-design:setting-outlined',
+  'vi-ant-design:sync-outlined',
+  'vi-ant-design:vertical-left-outlined',
+  'vi-ant-design:vertical-right-outlined',
+  'vi-ant-design:tag-outlined',
+  'vi-ant-design:line-outlined',
+  'vi-ep:d-arrow-left',
+  'vi-ep:d-arrow-right',
+  'vi-ep:download',
+  'vi-ep:user',
+  'vi-ep:setting',
+  'vi-ep:connection',
+  'vi-ep:chat-dot-round',
+  'vi-tdesign:user',
+  'vi-tdesign:robot',
+  'vi-tdesign:download',
+  'vi-tdesign:template',
+  'vi-tdesign:setting'
+])

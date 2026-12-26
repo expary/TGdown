@@ -7,7 +7,7 @@ This Vue 3 + TypeScript + Vite client uses the Rust API in this repository. Sign
 Use Node.js 18+ and pnpm 8.1+ as declared in [package.json](package.json). From this directory:
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 cp -n .env.example .env.base.local
 pnpm dev
 ```
@@ -28,6 +28,6 @@ pnpm build:pro --outDir data/local-check
 pnpm check:icons data/local-check
 ```
 
-`check:icons` defaults to `dist`. It checks that the login icons load at startup and the full offline catalog is available in deferred styles.
+`check:icons` defaults to `dist`. It checks that the login icons load at startup and that the icons used by pages and database menus are available offline.
 
 See the [Chinese quick start](README.zh-CN.md), [maintenance guide](../docs/TG_FRONTEND_GUIDE.md), [performance measurements](../docs/TG_FRONTEND_EXPERIENCE.md), [validation steps](../docs/TG_FRONTEND_UI_VALIDATION.md) and [earlier audit](../docs/TG_FRONTEND_AUDIT.md).

@@ -9,6 +9,8 @@ import { useValidator } from '@/hooks/web/useValidator'
 import { FormSchema } from '@/components/Form'
 import { useDesign } from '@/hooks/web/useDesign'
 import { useLockStore } from '@/store/modules/lock'
+import { useUserStore } from '@/store/modules/user'
+import defaultAvatar from '@/assets/imgs/avatar.jpg'
 
 const { getPrefixCls } = useDesign()
 const prefixCls = getPrefixCls('lock-dialog')
@@ -18,6 +20,7 @@ const { required } = useValidator()
 const { t } = useI18n()
 
 const lockStore = useLockStore()
+const userStore = useUserStore()
 
 const props = defineProps({
   modelValue: {
@@ -81,8 +84,14 @@ const handleLock = async () => {
     :title="dialogTitle"
   >
     <div class="flex flex-col items-center">
-      <img src="@/assets/imgs/avatar.jpg" alt="" class="w-70px h-70px rounded-[50%]" />
-      <span class="text-14px my-10px text-[var(--top-header-text-color)]">Archer</span>
+      <img
+        :src="userStore.getUserAvatar || defaultAvatar"
+        alt=""
+        class="w-70px h-70px rounded-[50%]"
+      />
+      <span class="text-14px my-10px text-[var(--top-header-text-color)]">{{
+        userStore.getUserInfo?.username
+      }}</span>
     </div>
     <Form :is-col="false" :schema="schema" :rules="rules" @register="formRegister" />
     <template #footer>

@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   backend:
-    name: Rust and migrations
+    name: Rust and SQLite
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -29,9 +29,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config ffmpeg
-      - run: cargo check --locked --manifest-path migration/Cargo.toml --all-targets
-      - run: cargo test --locked --lib
+      - run: cargo test --locked
       - run: cargo build --locked --bin qiluo
+      - name: Verify SQLite recovery on loopback
+        run: |
+          mkdir -p "$RUNNER_TEMP/web"
+          echo TGdown > "$RUNNER_TEMP/web/index.html"
+          python3 tests/tg_sqlite_restart.py target/debug/qiluo "$RUNNER_TEMP/web"
 
   frontend:
     name: Vue
@@ -55,9 +59,11 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run check:tg
       - run: pnpm run check:table
+      - run: pnpm run check:tg:compile
       - run: pnpm run ts:check
       - run: pnpm run lint:check
       - name: Build production frontend
         run: |
           cp .env.example .env.pro.local
           pnpm run build:pro
+          pnpm run check:icons dist

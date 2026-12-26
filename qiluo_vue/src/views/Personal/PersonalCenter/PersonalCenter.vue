@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ContentWrap } from '@/components/ContentWrap'
-import { ref, unref } from 'vue'
+import { computed, ref, unref } from 'vue'
 import { ElDivider, ElImage, ElTag, ElTabPane, ElTabs, ElButton, ElMessage } from 'element-plus'
 import defaultAvatar from '@/assets/imgs/avatar.jpg'
 import UploadAvatar from './components/UploadAvatar.vue'
@@ -13,11 +13,8 @@ import { useI18n } from '@/hooks/web/useI18n'
 const { t } = useI18n()
 
 const userStore = useUserStore()
-const userInfo = ref()
-const fetchDetailUserApi = async () => {
-  userInfo.value = userStore.getUserInfo
-}
-fetchDetailUserApi()
+const userInfo = computed(() => userStore.getUserInfo)
+const avatar = computed(() => userStore.getUserAvatar || defaultAvatar)
 
 const activeName = ref('first')
 
@@ -29,10 +26,9 @@ const saveAvatar = async () => {
   try {
     avatarLoading.value = true
     const base64 = unref(uploadAvatarRef)?.getBase64()
-    // 这里可以调用修改头像接口
+    if (!base64) return
     const res = await PutUpdateAvatar({ avatar: base64 })
     userStore.setUserAvatar(res.data)
-    fetchDetailUserApi()
     ElMessage.success(t('personal.modifiedsucess'))
     dialogVisible.value = false
   } catch (error) {
@@ -51,11 +47,7 @@ const saveAvatar = async () => {
           class="avatar w-[150px] h-[150px] relative cursor-pointer"
           @click="dialogVisible = true"
         >
-          <ElImage
-            class="w-[150px] h-[150px] rounded-full"
-            :src="userInfo?.avatar || defaultAvatar"
-            fit="fill"
-          />
+          <ElImage class="w-[150px] h-[150px] rounded-full" :src="avatar" fit="fill" />
         </div>
       </div>
       <ElDivider />
@@ -105,7 +97,7 @@ const saveAvatar = async () => {
   </div>
 
   <Dialog v-model="dialogVisible" :title="t('personal.modifiedavatar')" width="800px">
-    <UploadAvatar ref="uploadAvatarRef" :url="userInfo?.avatar || defaultAvatar" />
+    <UploadAvatar ref="uploadAvatarRef" :url="avatar" />
 
     <template #footer>
       <ElButton type="primary" :loading="avatarLoading" @click="saveAvatar">

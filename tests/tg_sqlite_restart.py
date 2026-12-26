@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import socket
 import sqlite3
 import subprocess
@@ -29,13 +28,12 @@ def initialize(work, web):
     (work / 'config').mkdir()
     for name in ('static', 'upload', 'log'):
         (work / 'data' / name).mkdir(parents=True)
-    shutil.copyfile(ROOT / 'config/regexes.yaml', work / 'config/regexes.yaml')
     (work / 'data/web').symlink_to(web, target_is_directory=True)
     schema = (ROOT / 'qiluo_sqlite.sql').read_text(encoding='utf-8')
-    # Load empty system tables only. Never import users or scheduled jobs.
+    # Load empty system tables only. Never import users.
     db = work / 'data/smoke.db'
     with closing(sqlite3.connect(db)) as conn:
-        for table in ('sys_menu', 'sys_role_menu', 'sys_job'):
+        for table in ('sys_menu', 'sys_role_menu'):
             ddl = re.search(rf'(?ms)^CREATE TABLE \x60{table}\x60 .*?^\);', schema)
             if not ddl:
                 raise RuntimeError(f'Missing DDL for {table}')

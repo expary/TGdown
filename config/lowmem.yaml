@@ -15,7 +15,6 @@ server:
     compression: { enable: false }
 
 workers:
-  num_workers: 1
   tg_max_concurrent_tasks: 1
   tg_monitor_batch_size: 20
   tg_max_backfill_items: 500
@@ -41,7 +40,7 @@ db_routing:
 cache:
   cache_type: memory
   namespace: qiluo
-  # 内存后端只检查该字段存在，不会限制缓存字节数。
+  # 连接池大小仅适用于 Redis。内存验证码最多保留 256 条。
   pool_size: 1
 
 logger:
@@ -49,13 +48,10 @@ logger:
   pretty_backtrace: false
   level: warn
   format: compact
-  log_file_cache: true
+  # 由进程管理器收集标准输出，避免再写一份小时日志。
+  log_file_cache: false
   log_dir: data/log
   file_name: app_log
-
-# 此示例不发送邮件。需要邮件功能时，沿用已有 SMTP 配置。
-mailer:
-  stub: true
 
 auth:
   jwt:

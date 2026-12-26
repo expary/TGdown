@@ -36,24 +36,6 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {
-    #[sea_orm(has_many = "super::sys_role_menu::Entity")]
-    SysRoleMenu,
-}
-
-impl Related<super::sys_role_menu::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::SysRoleMenu.def()
-    }
-}
-
-impl Related<super::sys_role::Entity> for Entity {
-    fn to() -> RelationDef {
-        super::sys_role_menu::Relation::SysRole.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(super::sys_role_menu::Relation::SysMenu.def().rev())
-    }
-}
+pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}

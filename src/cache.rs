@@ -1,322 +1,128 @@
-use crate::common::error::{Error, Result};
+//! A bounded, one-use store for five-minute login challenges. Expiration is lazy so
+//! an idle server needs neither a timer nor a background queue consumer.
+use crate::common::error::Result;
 use crate::config::APPCOFIG;
-use crate::model::prelude::ListData;
-use crate::model::sys::args::acache::CacheItem;
-pub mod memory;
-pub mod redis;
-pub mod traits;
-
-use memory::MemoryCache;
+use crate::model::sys::args::acaptch::CaptchaCacheInfo;
+use bb8_redis::{bb8::Pool, redis::AsyncCommands, RedisConnectionManager};
 use once_cell::sync::OnceCell;
-use redis::RedisCache;
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
-#[derive(Debug, Clone)]
-pub enum Cache {
-    Redis(RedisCache),
-    Memory(MemoryCache),
+const CAPACITY: usize = 256;
+const TTL: Duration = Duration::from_secs(300);
+
+type Challenges = VecDeque<(i64, Instant, CaptchaCacheInfo)>;
+
+enum Store {
+    Memory(Mutex<Challenges>),
+    Redis {
+        pool: Pool<RedisConnectionManager>,
+        prefix: String,
+    },
 }
 
-impl Cache {
-    pub async fn new() -> Result<Self> {
-        let config = APPCOFIG.clone().cache;
-        let namespace = config.namespace.unwrap_or_else(|| "qiluo".to_string());
-        match config.cache_type.as_str() {
-            "redis" => {
-                if config.url.is_none() {
-                    return Err(Error::Message("Redis URL cannot be empty".to_string()));
-                }
-                let url = config.url.unwrap();
-
-                let redis_cache = RedisCache::new(&url, namespace).await?;
-                Ok(Cache::Redis(redis_cache))
-            }
-            "memory" => {
-                if config.pool_size.is_none() {
-                    return Err(Error::Message(
-                        "Memory cache max size must be specified".to_string(),
-                    ));
-                }
-                let memory_cache = MemoryCache::new(namespace);
-                Ok(Cache::Memory(memory_cache))
-            }
-            _ => Err(Error::Message(format!(
-                "Unsupported cache type: {}. Supported types are 'redis' and 'memory'",
-                config.cache_type
-            ))),
-        }
-    }
-
-    pub async fn recycling(&self) {
-        match self {
-            Cache::Redis(cache) => cache.recycling().await,
-            Cache::Memory(cache) => cache.recycling().await,
-        }
-    }
-
-    pub async fn set_string(&self, k: &str, v: &str) -> Result<String> {
-        match self {
-            Cache::Redis(cache) => cache.set_string(k, v).await,
-            Cache::Memory(cache) => cache.set_string(k, v).await,
-        }
-    }
-
-    pub async fn get_string(&self, k: &str) -> Result<String> {
-        match self {
-            Cache::Redis(cache) => cache.get_string(k).await,
-            Cache::Memory(cache) => cache.get_string(k).await,
-        }
-    }
-
-    pub async fn set_string_ex(&self, k: &str, v: &str, t: i32) -> Result<bool> {
-        match self {
-            Cache::Redis(cache) => cache.set_string_ex(k, v, t).await,
-            Cache::Memory(cache) => cache.set_string_ex(k, v, t).await,
-        }
-    }
-
-    pub async fn remove(&self, k: &str) -> Result<usize> {
-        match self {
-            Cache::Redis(cache) => cache.remove(k).await,
-            Cache::Memory(cache) => cache.remove(k).await,
-        }
-    }
-
-    pub async fn contains_key(&self, k: &str) -> bool {
-        match self {
-            Cache::Redis(cache) => cache.contains_key(k).await,
-            Cache::Memory(cache) => cache.contains_key(k).await,
-        }
-    }
-
-    pub async fn ttl(&self, k: &str) -> Result<i64> {
-        match self {
-            Cache::Redis(cache) => cache.ttl(k).await,
-            Cache::Memory(cache) => cache.ttl(k).await,
-        }
-    }
-
-    pub async fn get_one_use(&self, k: &str) -> Result<String> {
-        match self {
-            Cache::Redis(cache) => cache.get_one_use(k).await,
-            Cache::Memory(cache) => cache.get_one_use(k).await,
-        }
-    }
-
-    pub async fn get_oneuse_value<T>(&self, k: &str) -> Result<T>
-    where
-        T: Serialize + for<'de> Deserialize<'de> + Clone,
-    {
-        match self {
-            Cache::Redis(cache) => cache.get_oneuse_value(k).await,
-            Cache::Memory(cache) => cache.get_oneuse_value(k).await,
-        }
-    }
-
-    pub async fn get_all(&self) -> Result<Vec<(String, String)>> {
-        match self {
-            Cache::Redis(cache) => cache.get_all().await,
-            Cache::Memory(cache) => cache.get_all().await,
-        }
-    }
-
-    pub async fn get_all_paginated(
-        &self,
-        page_num: u64,
-        page_size: u64,
-        search_key: Option<String>,
-    ) -> Result<ListData<CacheItem>> {
-        match self {
-            Cache::Redis(cache) => {
-                cache
-                    .get_all_paginated(page_num, page_size, search_key)
-                    .await
-            }
-            Cache::Memory(cache) => {
-                cache
-                    .get_all_paginated(page_num, page_size, search_key)
-                    .await
-            }
-        }
-    }
-
-    pub async fn get_value<T>(&self, k: &str) -> Result<T>
-    where
-        T: Serialize + for<'de> Deserialize<'de> + Clone,
-    {
-        match self {
-            Cache::Redis(cache) => cache.get_value(k).await,
-            Cache::Memory(cache) => cache.get_value(k).await,
-        }
-    }
-
-    pub async fn set_value<T>(&self, k: &str, value: &T) -> Result<String>
-    where
-        T: Serialize + Sync,
-    {
-        match self {
-            Cache::Redis(cache) => cache.set_value(k, value).await,
-            Cache::Memory(cache) => cache.set_value(k, value).await,
-        }
-    }
-
-    pub async fn set_value_ex<T>(&self, k: &str, value: &T, t: i32) -> Result<bool>
-    where
-        T: Serialize + Sync,
-    {
-        match self {
-            Cache::Redis(cache) => cache.set_value_ex(k, value, t).await,
-            Cache::Memory(cache) => cache.set_value_ex(k, value, t).await,
-        }
-    }
-
-    pub async fn with_namespace(&self, namespace: String) -> Self {
-        match self {
-            Cache::Redis(cache) => Cache::Redis(cache.with_namespace(namespace).await),
-            Cache::Memory(cache) => Cache::Memory(cache.with_namespace(namespace).await),
-        }
-    }
-
-    pub async fn set_namespace(&self, namespace: String) {
-        match self {
-            Cache::Redis(cache) => cache.set_namespace(namespace).await,
-            Cache::Memory(cache) => cache.set_namespace(namespace).await,
-        }
-    }
-
-    pub async fn namespaced_key(&self, key: &str) -> String {
-        match self {
-            Cache::Redis(cache) => cache.namespaced_key(key).await,
-            Cache::Memory(cache) => cache.namespaced_key(key).await,
-        }
-    }
-
-    pub async fn namespaced_keys(&self, keys: Vec<String>) -> Vec<String> {
-        match self {
-            Cache::Redis(cache) => cache.namespaced_keys(keys).await,
-            Cache::Memory(cache) => cache.namespaced_keys(keys).await,
-        }
-    }
-
-    pub async fn brpop(
-        &self,
-        keys: Vec<String>,
-        timeout: usize,
-    ) -> Result<Option<(String, String)>> {
-        match self {
-            Cache::Redis(cache) => cache.brpop(keys, timeout).await,
-            Cache::Memory(cache) => cache.brpop(keys, timeout).await,
-        }
-    }
-
-    pub async fn sadd(&self, key: &str, members: &[&str]) -> Result<i64> {
-        match self {
-            Cache::Redis(cache) => cache.sadd(key, members).await,
-            Cache::Memory(cache) => cache.sadd(key, members).await,
-        }
-    }
-
-    pub async fn set_nx_ex<V>(&self, key: &str, value: V, ttl_in_seconds: usize) -> Result<bool>
-    where
-        V: ToString + Send + Sync,
-    {
-        match self {
-            Cache::Redis(cache) => cache.set_nx_ex(key, value, ttl_in_seconds).await,
-            Cache::Memory(cache) => cache.set_nx_ex(key, value, ttl_in_seconds).await,
-        }
-    }
-
-    pub async fn zrange(&self, key: &str, start: i64, stop: i64) -> Result<Vec<String>> {
-        match self {
-            Cache::Redis(cache) => cache.zrange(key, start, stop).await,
-            Cache::Memory(cache) => cache.zrange(key, start, stop).await,
-        }
-    }
-
-    pub async fn zrangebyscore_limit(
-        &self,
-        key: &str,
-        min_score: f64,
-        max_score: f64,
-        offset: isize,
-        count: isize,
-    ) -> Result<Vec<String>> {
-        match self {
-            Cache::Redis(cache) => {
-                cache
-                    .zrangebyscore_limit(key, min_score, max_score, offset, count)
-                    .await
-            }
-            Cache::Memory(cache) => {
-                cache
-                    .zrangebyscore_limit(key, min_score, max_score, offset, count)
-                    .await
-            }
-        }
-    }
-
-    pub async fn zadd<V, S>(&self, key: &str, value: V, score: S) -> Result<i64>
-    where
-        V: ToString + Send + Sync,
-        S: Into<f64> + Send + Sync,
-    {
-        match self {
-            Cache::Redis(cache) => cache.zadd(key, value, score).await,
-            Cache::Memory(cache) => cache.zadd(key, value, score).await,
-        }
-    }
-
-    pub async fn lpush<V>(&self, key: &str, value: V) -> Result<i64>
-    where
-        V: ToString + Send + Sync,
-    {
-        match self {
-            Cache::Redis(cache) => cache.lpush(key, value).await,
-            Cache::Memory(cache) => cache.lpush(key, value).await,
-        }
-    }
-
-    pub async fn zadd_ch<V, S>(&self, key: &str, value: V, score: S) -> Result<i64>
-    where
-        V: ToString + Send + Sync,
-        S: Into<f64> + Send + Sync,
-    {
-        match self {
-            Cache::Redis(cache) => cache.zadd_ch(key, value, score).await,
-            Cache::Memory(cache) => cache.zadd_ch(key, value, score).await,
-        }
-    }
-
-    pub async fn zrem<V>(&self, key: &str, value: V) -> Result<bool>
-    where
-        V: ToString + Send + Sync,
-    {
-        match self {
-            Cache::Redis(cache) => cache.zrem(key, value).await,
-            Cache::Memory(cache) => cache.zrem(key, value).await,
-        }
-    }
-}
-
-// 全局缓存实例
-static GLOBAL_CACHE: OnceCell<Arc<Cache>> = OnceCell::new();
-pub struct CacheManager;
+pub struct CacheManager(Store);
+static STORE: OnceCell<CacheManager> = OnceCell::new();
 
 impl CacheManager {
-    /// 初始化全局缓存
     pub async fn init() -> Result<()> {
-        let cache = Cache::new().await?;
-        GLOBAL_CACHE
-            .set(Arc::new(cache))
-            .map_err(|_| "Failed to initialize global cache".to_string())?;
+        let config = &APPCOFIG.cache;
+        let store = match config.cache_type.as_str() {
+            "memory" => Store::Memory(Mutex::default()),
+            "redis" => {
+                let url = config.url.as_deref().ok_or("Redis URL cannot be empty")?;
+                let manager = RedisConnectionManager::new(url)?;
+                let pool = Pool::builder()
+                    .max_size(config.pool_size.unwrap_or(2).max(1))
+                    .build(manager)
+                    .await?;
+                let prefix = match config.namespace.as_deref().unwrap_or("qiluo") {
+                    "" => "capcha:".to_owned(),
+                    ns => format!("{ns}:capcha:"),
+                };
+                Store::Redis { pool, prefix }
+            }
+            _ => return Err("Unsupported cache type".into()),
+        };
+        STORE
+            .set(Self(store))
+            .map_err(|_| "Captcha cache already initialized".into())
+    }
+
+    pub fn instance() -> &'static Self {
+        STORE
+            .get()
+            .expect("captcha cache must be initialized at startup")
+    }
+
+    pub async fn insert(&self, id: i64, challenge: CaptchaCacheInfo) -> Result<()> {
+        match &self.0 {
+            Store::Memory(cache) => {
+                let mut rows = cache.lock()?;
+                let now = Instant::now();
+                while rows.front().is_some_and(|row| row.1 <= now) || rows.len() >= CAPACITY {
+                    rows.pop_front();
+                }
+                rows.push_back((id, now + TTL, challenge));
+            }
+            Store::Redis { pool, prefix } => {
+                let value = serde_json::to_string(&challenge)?;
+                pool.get()
+                    .await?
+                    .set_ex::<_, _, ()>(format!("{prefix}{id}"), value, TTL.as_secs())
+                    .await?;
+            }
+        }
         Ok(())
     }
 
-    /// 获取全局缓存实例
-    pub async fn instance() -> Arc<Cache> {
-        GLOBAL_CACHE.get().cloned().expect(
-            "Cache not initialized. This should not happen if CacheManager::init() was called during application startup."
-        )
+    pub async fn take(&self, id: i64) -> Result<CaptchaCacheInfo> {
+        match &self.0 {
+            Store::Memory(cache) => {
+                let mut rows = cache.lock()?;
+                let index = rows
+                    .iter()
+                    .position(|row| row.0 == id)
+                    .ok_or("Missing captcha")?;
+                rows.remove(index)
+                    .filter(|row| row.1 > Instant::now())
+                    .map(|row| row.2)
+                    .ok_or_else(|| "Expired captcha".into())
+            }
+            Store::Redis { pool, prefix } => {
+                let value: Option<String> =
+                    pool.get().await?.get_del(format!("{prefix}{id}")).await?;
+                Ok(serde_json::from_str(&value.ok_or("Missing captcha")?)?)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn captcha_is_single_use_bounded_and_expires_without_a_worker() {
+        let cache = CacheManager(Store::Memory(Mutex::default()));
+        let challenge = CaptchaCacheInfo {
+            client_id: "browser".into(),
+            cache_text: "abc".into(),
+        };
+        for id in 0..=CAPACITY {
+            cache.insert(id as i64, challenge.clone()).await.unwrap();
+        }
+        assert!(cache.take(0).await.is_err());
+        assert_eq!(cache.take(1).await.unwrap().client_id, "browser");
+        assert!(cache.take(1).await.is_err());
+        let Store::Memory(rows) = &cache.0 else {
+            unreachable!()
+        };
+        rows.lock().unwrap().front_mut().unwrap().1 = Instant::now();
+        assert!(cache.take(2).await.is_err());
+        assert!(cache.take(3).await.is_ok());
     }
 }

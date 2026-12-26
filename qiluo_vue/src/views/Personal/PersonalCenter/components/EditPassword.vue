@@ -107,14 +107,11 @@ const save = async () => {
       .then(async () => {
         try {
           saveLoading.value = true
-          const formData = await getFormData()
-          console.log(formData)
-          const res = await PutResetPassword(formData)
+          const { old_password, new_password } = await getFormData()
+          const res = await PutResetPassword({ old_password, new_password })
           if (res) {
             ElMessage.success(t('personal.modifiedsucess'))
-          }
-          // 这里可以调用修改密码的接口
-          else ElMessage.error(t('personal.modifiedfail'))
+          } else ElMessage.error(t('personal.modifiedfail'))
         } catch (error) {
           console.log(error)
         } finally {

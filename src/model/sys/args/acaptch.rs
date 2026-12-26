@@ -10,6 +10,7 @@ pub struct CaptchaImage {
 
 #[derive(Debug, Serialize, Deserialize, Clone, Validate)]
 pub struct ClientInfo {
+    #[validate(length(max = 128))]
     pub client_id: String,
 }
 

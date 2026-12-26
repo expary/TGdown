@@ -91,8 +91,6 @@ export interface TableProps extends Omit<Partial<ElTableProps<Recordable>>, 'dat
   align?: 'left' | 'center' | 'right'
   // 表头对齐方式
   headerAlign?: 'left' | 'center' | 'right'
-  imagePreview?: string[]
-  videoPreview?: string[]
   sortable?: boolean
   data?: Recordable[]
 }

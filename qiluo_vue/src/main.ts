@@ -3,9 +3,6 @@ import 'vue/jsx'
 // 引入windi css
 import '@/plugins/unocss'
 
-// 导入全局的svg图标
-import '@/plugins/svgIcon'
-
 // 初始化多语言
 import { setupI18n } from '@/plugins/vueI18n'
 

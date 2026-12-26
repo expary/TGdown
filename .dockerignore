@@ -5,6 +5,8 @@
 # Rust 构建产物（不需要，Docker 内部会重新构建）
 target/
 **/target/
+**/node_modules/
+qiluo_vue/
 
 # 本地数据库文件
 *.db

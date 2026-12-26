@@ -1,4 +1,4 @@
-use crate::service::sys::s_sys_white_jwt;
+use crate::model::sys::model::msys_user::SysUserModel;
 use axum::{
     extract::FromRequestParts,
     http::{request::Parts, StatusCode},
@@ -18,8 +18,6 @@ use jsonwebtoken::{
 };
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-
-use crate::service::sys::s_sys_user;
 
 pub struct Keys {
     pub encoding: EncodingKey,
@@ -70,19 +68,15 @@ where
     type Rejection = AuthError;
     /// 将用户信息注入request
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        // The API middleware already authenticated this request before the handler runs.
+        if let Some(user) = parts.extensions.get::<UserInfo>() {
+            return Ok(user.clone());
+        }
         let token_v = get_bear_token(parts).await?;
         // Decode the user data
 
         let token_data = match decode::<Claims>(&token_v, &KEYS.decoding, &Validation::default()) {
-            Ok(token) => {
-                let token_id = token.claims.token_id;
-                let gtoken = s_sys_white_jwt::get_token(token_id).await;
-                if gtoken.is_err() {
-                    return Err(AuthError::CheckOutToken);
-                }
-                token
-            }
-
+            Ok(token) => token,
             Err(err) => match *err.kind() {
                 ErrorKind::InvalidToken => {
                     return Err(AuthError::InvalidToken);
@@ -97,19 +91,15 @@ where
             },
         };
         let claims: Claims = token_data.claims;
-        let userinfo = s_sys_user::get_user_info(claims.uid).await;
-        let userinfo = match userinfo {
-            Ok(user) => user,
-            Err(err) => {
-                tracing::info!("AuthError:{:?}", err);
-                return Err(AuthError::NoneRole);
-            }
-        };
+        let (did, rid) = SysUserModel::session_roles(claims.uid, claims.token_id)
+            .await
+            .map_err(|_| AuthError::DatabaseError)?
+            .ok_or(AuthError::CheckOutToken)?;
         let user = UserInfo {
             username: claims.username,
             uid: claims.uid,
-            did: userinfo.did,
-            rid: userinfo.rid,
+            did,
+            rid,
             token_id: claims.token_id,
         };
         parts.extensions.insert(user.clone());

@@ -5,7 +5,6 @@ import {
   ElPagination,
   ComponentSize,
   ElTooltipProps,
-  ElImage,
   ElEmpty,
   ElCard
 } from 'element-plus'
@@ -28,9 +27,6 @@ import { set, get } from 'lodash-es'
 import { CSSProperties } from 'vue'
 import { getSlot } from '@/utils/tsxHelper'
 import TableActions from './components/TableActions.vue'
-import { createVideoViewer } from '@/components/VideoPlayer'
-import { Icon } from '@/components/Icon'
-import { BaseButton } from '@/components/Button'
 
 export default defineComponent({
   name: 'Table',
@@ -68,16 +64,6 @@ export default defineComponent({
       .def('left'),
     data: {
       type: Array as PropType<Recordable[]>,
-      default: () => []
-    },
-    // 图片自动预览字段数组
-    imagePreview: {
-      type: Array as PropType<string[]>,
-      default: () => []
-    },
-    // 视频自动预览字段数组
-    videoPreview: {
-      type: Array as PropType<string[]>,
       default: () => []
     },
     height: propTypes.oneOfType([Number, String]),
@@ -360,8 +346,7 @@ export default defineComponent({
     })
 
     const renderTreeTableColumn = (columnsChildren: TableColumn[]) => {
-      const { align, headerAlign, showOverflowTooltip, imagePreview, videoPreview } =
-        unref(getProps)
+      const { align, headerAlign, showOverflowTooltip } = unref(getProps)
       return columnsChildren.map((v) => {
         if (v.hidden) return null
         const props = { ...v } as any
@@ -372,10 +357,6 @@ export default defineComponent({
         const slots = {
           default: (...args: any[]) => {
             const data = args[0]
-            let isPreview = false
-            isPreview =
-              imagePreview.some((item) => (item as string) === v.field) ||
-              videoPreview.some((item) => (item as string) === v.field)
 
             return children && children.length
               ? renderTreeTableColumn(children)
@@ -383,9 +364,7 @@ export default defineComponent({
                 ? props.slots.default(...args)
                 : v?.formatter
                   ? v?.formatter?.(data.row, data.column, get(data.row, v.field), data.$index)
-                  : isPreview
-                    ? renderPreview(get(data.row, v.field), v.field)
-                    : get(data.row, v.field)
+                  : get(data.row, v.field)
           }
         }
         if (props?.slots?.header) {
@@ -406,36 +385,6 @@ export default defineComponent({
       })
     }
 
-    const renderPreview = (url: string, field: string) => {
-      const { imagePreview, videoPreview } = unref(getProps)
-      return (
-        <div class="flex items-center">
-          {imagePreview.includes(field) ? (
-            <ElImage
-              src={url}
-              fit="cover"
-              class="w-[100%]"
-              lazy
-              preview-src-list={[url]}
-              preview-teleported
-            />
-          ) : videoPreview.includes(field) ? (
-            <BaseButton
-              type="primary"
-              icon={<Icon icon="vi-ep:video-play" />}
-              onClick={() => {
-                createVideoViewer({
-                  url
-                })
-              }}
-            >
-              预览
-            </BaseButton>
-          ) : null}
-        </div>
-      )
-    }
-
     const renderTableColumn = (columnsChildren?: TableColumn[]) => {
       const {
         columns,
@@ -445,9 +394,7 @@ export default defineComponent({
         align,
         headerAlign,
         showOverflowTooltip,
-        reserveSelection,
-        imagePreview,
-        videoPreview
+        reserveSelection
       } = unref(getProps)
 
       return (columnsChildren || columns).map((v) => {
@@ -491,20 +438,13 @@ export default defineComponent({
             default: (...args: any[]) => {
               const data = args[0]
 
-              let isPreview = false
-              isPreview =
-                imagePreview.some((item) => (item as string) === v.field) ||
-                videoPreview.some((item) => (item as string) === v.field)
-
               return children && children.length
                 ? renderTreeTableColumn(children)
                 : props?.slots?.default
                   ? props.slots.default(...args)
                   : v?.formatter
                     ? v?.formatter?.(data.row, data.column, get(data.row, v.field), data.$index)
-                    : isPreview
-                      ? renderPreview(get(data.row, v.field), v.field)
-                      : get(data.row, v.field)
+                    : get(data.row, v.field)
             }
           }
           if (props?.slots?.header) {

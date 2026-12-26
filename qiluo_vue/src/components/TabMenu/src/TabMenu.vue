@@ -106,10 +106,10 @@ export default defineComponent({
         window.open(item.path)
         return
       }
-      const newPath = item.children ? item.path : item.path.split('/')[0]
+      const newPath = item.path
       const oldPath = unref(tabActive)
-      tabActive.value = item.children ? item.path : item.path.split('/')[0]
-      if (item.children) {
+      tabActive.value = newPath
+      if (item.children?.length) {
         if (newPath === oldPath || !unref(showMenu)) {
           // showMenu.value = unref(fixedMenu) ? true : !unref(showMenu)
           showMenu.value = !unref(showMenu)
@@ -162,11 +162,11 @@ export default defineComponent({
             {() => {
               return unref(tabRouters).map((v) => {
                 const item = (
-                  v.meta?.alwaysShow || (v?.children?.length && v?.children?.length > 1)
+                  v.meta?.alwaysShow || v.children?.length !== 1
                     ? v
                     : {
-                        ...(v?.children && v?.children[0]),
-                        path: pathResolve(v.path, (v?.children && v?.children[0])?.path as string)
+                        ...v.children[0],
+                        path: pathResolve(v.path, v.children[0].path)
                       }
                 ) as AppRouteRecordRaw
                 return (
@@ -201,7 +201,7 @@ export default defineComponent({
           ]}
           onClick={setCollapse}
         >
-          <Icon icon={unref(collapse) ? 'ep:d-arrow-right' : 'ep:d-arrow-left'}></Icon>
+          <Icon icon={unref(collapse) ? 'vi-ep:d-arrow-right' : 'vi-ep:d-arrow-left'}></Icon>
         </div>
         <Menu
           class={[

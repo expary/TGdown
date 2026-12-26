@@ -132,6 +132,10 @@ fn get_oper_sys_info(sys: &mut System, networks: &mut Networks) -> SysInfo {
         used_swap: sys.used_swap(),
     };
     SysInfo {
+        sampled_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
         server,
         cpu,
         memory,

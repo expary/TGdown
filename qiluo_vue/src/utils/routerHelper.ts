@@ -8,7 +8,11 @@ import type {
 import { isUrl } from '@/utils/is'
 import { omit, cloneDeep } from 'lodash-es'
 
-const modules = import.meta.glob('../views/**/*.{vue,tsx}')
+// Only page components registered by the product menu are route entry points.
+const modules = import.meta.glob([
+  '../views/Dashboard/{Analysis,Workplace}.vue',
+  '../views/Tg/*/*.vue'
+])
 
 /* Layout */
 export const Layout = () => import('@/layout/Layout.vue')
@@ -35,60 +39,6 @@ export const getRawRoute = (route: RouteLocationNormalized): RouteLocationNormal
         }))
       : undefined) as RouteRecordNormalized[]
   }
-}
-
-// 前端控制路由生成
-export const generateRoutesByFrontEnd = (
-  routes: AppRouteRecordRaw[],
-  keys: string[],
-  basePath = '/'
-): AppRouteRecordRaw[] => {
-  const res: AppRouteRecordRaw[] = []
-
-  for (const route of routes) {
-    const meta = route.meta ?? {}
-    // skip some route
-    if (meta.hidden && !meta.canTo) {
-      continue
-    }
-
-    let data: Nullable<AppRouteRecordRaw> = null
-
-    let onlyOneChild: Nullable<string> = null
-    if (route.children && route.children.length === 1 && !meta.alwaysShow) {
-      onlyOneChild = (
-        isUrl(route.children[0].path)
-          ? route.children[0].path
-          : pathResolve(pathResolve(basePath, route.path), route.children[0].path)
-      ) as string
-    }
-
-    // 开发者可以根据实际情况进行扩展
-    for (const item of keys) {
-      // 通过路径去匹配
-      if (isUrl(item) && (onlyOneChild === item || route.path === item)) {
-        data = Object.assign({}, route)
-      } else {
-        const routePath = (onlyOneChild ?? pathResolve(basePath, route.path)).trim()
-        if (routePath === item || meta.followRoute === item) {
-          data = Object.assign({}, route)
-        }
-      }
-    }
-
-    // recursive child routes
-    if (route.children && data) {
-      data.children = generateRoutesByFrontEnd(
-        route.children,
-        keys,
-        pathResolve(basePath, data.path)
-      )
-    }
-    if (data) {
-      res.push(data as AppRouteRecordRaw)
-    }
-  }
-  return res
 }
 
 // 后端控制路由生成

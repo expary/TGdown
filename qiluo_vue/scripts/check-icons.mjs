@@ -6,14 +6,19 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const out = resolve(root, process.argv[2] || 'dist')
 const read = (file) => readFileSync(file, 'utf8')
-const dataDir = join(root, 'src/components/IconPicker/src/data')
+// Verify the icons used by real pages plus the server-supplied navigation icons.
 const expected = new Set()
-for (const file of readdirSync(dataDir).filter((name) => name.startsWith('icons.'))) {
-  const names = read(join(dataDir, file)).match(/vi-[\w-]+:[\w-]+/g)
-  if (!names) throw new Error('Cannot read icon names from ' + file)
-  for (const name of names) expected.add(name)
+function collect(dir) {
+  for (const item of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, item.name)
+    if (item.isDirectory()) collect(path)
+    else if (/\.(ts|tsx|vue)$/.test(path)) {
+      for (const icon of read(path).match(/vi-[\w-]+:[\w-]+/g) || []) expected.add(icon)
+    }
+  }
 }
-if (!expected.size) throw new Error('No IconPicker data found')
+collect(join(root, 'src'))
+if (!expected.size) throw new Error('No product icons found')
 
 const html = read(join(out, 'index.html'))
 const entryFiles = new Set()
@@ -50,10 +55,6 @@ check(
   'Missing login icons',
   login.filter((name) => !entry.has(name))
 )
-check(
-  'Catalog icons loaded at startup',
-  [...expected].filter((name) => entry.has(name))
-)
 const missing = [...expected].filter((name) => !entry.has(name) && !deferred.has(name))
 check('Missing offline icons', missing)
 console.log({
@@ -61,3 +62,7 @@ console.log({
   expectedIcons: expected.size,
   availableIcons: expected.size - missing.length
 })
+
+if (new Set([...entry, ...deferred]).size > expected.size + 10) {
+  throw new Error('Unexpected offline icon catalog in the build')
+}

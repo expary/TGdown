@@ -31,58 +31,6 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {
-    #[sea_orm(has_many = "super::sys_user_dept::Entity")]
-    SysUserDept,
-    #[sea_orm(has_many = "super::sys_user_post::Entity")]
-    SysUserPost,
-    #[sea_orm(has_many = "super::sys_user_role::Entity")]
-    SysUserRole,
-}
-
-impl Related<super::sys_user_dept::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::SysUserDept.def()
-    }
-}
-
-impl Related<super::sys_user_post::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::SysUserPost.def()
-    }
-}
-
-impl Related<super::sys_user_role::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::SysUserRole.def()
-    }
-}
-
-impl Related<super::sys_dept::Entity> for Entity {
-    fn to() -> RelationDef {
-        super::sys_user_dept::Relation::SysDept.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(super::sys_user_dept::Relation::SysUser.def().rev())
-    }
-}
-
-impl Related<super::sys_post::Entity> for Entity {
-    fn to() -> RelationDef {
-        super::sys_user_post::Relation::SysPost.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(super::sys_user_post::Relation::SysUser.def().rev())
-    }
-}
-
-impl Related<super::sys_role::Entity> for Entity {
-    fn to() -> RelationDef {
-        super::sys_user_role::Relation::SysRole.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(super::sys_user_role::Relation::SysUser.def().rev())
-    }
-}
+pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}

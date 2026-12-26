@@ -13,45 +13,16 @@ const { t } = useI18n()
  * @description 用于自动设置placeholder
  */
 export const setTextPlaceholder = (schema: FormSchema): PlaceholderModel => {
-  const textMap = [
-    ComponentNameEnum.INPUT,
-    ComponentNameEnum.AUTOCOMPLETE,
-    ComponentNameEnum.INPUT_NUMBER,
-    ComponentNameEnum.INPUT_PASSWORD
-  ]
-  const selectMap = [
-    ComponentNameEnum.SELECT,
-    ComponentNameEnum.TIME_PICKER,
-    ComponentNameEnum.DATE_PICKER,
-    ComponentNameEnum.TIME_SELECT,
-    ComponentNameEnum.SELECT_V2
-  ]
-  if (textMap.includes(schema?.component as ComponentNameEnum)) {
-    return {
-      placeholder: t('common.inputText')
-    }
+  switch (schema.component) {
+    case ComponentNameEnum.INPUT:
+    case ComponentNameEnum.INPUT_NUMBER:
+    case ComponentNameEnum.INPUT_PASSWORD:
+      return { placeholder: t('common.inputText') }
+    case ComponentNameEnum.SELECT:
+      return { placeholder: t('common.selectText') }
+    default:
+      return {}
   }
-  if (selectMap.includes(schema?.component as ComponentNameEnum)) {
-    // 一些范围选择器
-    const twoTextMap = ['datetimerange', 'daterange', 'monthrange', 'datetimerange', 'daterange']
-    if (
-      twoTextMap.includes(
-        ((schema?.componentProps as any)?.type ||
-          (schema?.componentProps as any)?.isRange) as string
-      )
-    ) {
-      return {
-        startPlaceholder: t('common.startTimeText'),
-        endPlaceholder: t('common.endTimeText'),
-        rangeSeparator: '-'
-      }
-    } else {
-      return {
-        placeholder: t('common.selectText')
-      }
-    }
-  }
-  return {}
 }
 
 /**
@@ -100,10 +71,6 @@ export const setComponentProps = (item: FormSchema): Recordable => {
     clearable: true,
     ...item.componentProps,
     ...newOnEvents
-  }
-  // InputTextarea 组件自动设置 type 为 textarea
-  if (item.component === ComponentNameEnum.INPUT_TEXTAREA) {
-    componentProps.type = 'textarea'
   }
   // 需要删除额外的属性
   if (componentProps.slots) {

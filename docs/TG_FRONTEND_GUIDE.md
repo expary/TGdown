@@ -8,7 +8,7 @@
 
 ```bash
 cd qiluo_vue
-pnpm install
+pnpm install --frozen-lockfile
 cp -n .env.example .env.base.local
 pnpm dev
 ```
@@ -23,12 +23,19 @@ pnpm dev
 
 | 使用入口 | 页面 | 相关请求 |
 | --- | --- | --- |
+| 首页 → 分析页、工作台 | [分析页](../qiluo_vue/src/views/Dashboard/Analysis.vue)、[工作台](../qiluo_vue/src/views/Dashboard/Workplace.vue) | [本地 TG 统计](../qiluo_vue/src/api/dashboard/tg.ts) |
 | 账号设置 → 应用设置 | [AppConfig](../qiluo_vue/src/views/Tg/AppConfig/AppConfig.vue) | [应用配置](../qiluo_vue/src/api/tgappconfig/index.ts) |
 | 账号设置 → TG 账号 | [TgUser](../qiluo_vue/src/views/Tg/TgUser/TgUser.vue) | [账号](../qiluo_vue/src/api/tgaccount/index.ts)、[登录与群组](../qiluo_vue/src/api/tglogin/index.ts) |
 | 账号设置 → 机器人 | [TgBot](../qiluo_vue/src/views/Tg/TgBot/TgBot.vue) | [Bot 会话](../qiluo_vue/src/api/tgbotchat/index.ts) |
 | 账号设置 → 代理设置 | [Proxy](../qiluo_vue/src/views/Tg/Proxy/Proxy.vue) | [保存和测试](../qiluo_vue/src/api/tgproxy/index.ts) |
 | 媒体下载 → 创建任务、刷新任务 | [Download](../qiluo_vue/src/views/Tg/Download/Download.vue) | [任务与记录](../qiluo_vue/src/api/tgdownload/index.ts) |
 | 媒体下载 → 管理任务模板 | [DownloadTemplates](../qiluo_vue/src/views/Tg/DownloadTemplates/DownloadTemplates.vue) | [模板与关键词词库](../qiluo_vue/src/api/tgdownload/index.ts) |
+
+首页通过现有的 TG 只读接口统计数据。个人账号和机器人分别读取 `/tg/account/list` 第一页的 3 条记录，卡片使用接口返回的 `total`。下载任务取自 `/tg/download/tasks`，模板取自 `/tg/download/templates`。工作台最多展示最近 6 个任务和 5 个模板。运行中任务包括正在下载、监听和暂停中的任务，排队任务单独计入任务总数。
+
+[首页数据加载逻辑](../qiluo_vue/src/views/Dashboard/useTgDashboard.ts)在进入页面、重新激活或切回浏览器标签时刷新。分析页有运行或排队任务时每 2 秒更新任务，有监听或暂停任务时每 5 秒更新，空闲或请求失败时每 15 秒重试。工作台有运行、排队或监听任务时每 15 秒刷新任务，失败后停止轮询。切走页面或标签不可见时均暂停更新。单个来源失败会保留该来源的上次结果，首次失败显示不可用，可手动重试。在 `qiluo_vue` 目录运行 `node scripts/tg-dashboard-regression.cjs` 可复测。
+
+[前端路由](../qiluo_vue/src/store/modules/permission.ts)从服务端已授权的菜单中仅注册首页和 TG 下载。旧的系统管理、系统监控、测试和工具地址会跳转到可用首页。后端只返回保留的路由和授权，旧库中的其他记录不删除。顶栏的主题开关与登录页共用应用主题状态。
 
 [账号设置](../qiluo_vue/src/views/Tg/AccountSettings/AccountSettings.vue)按当前分栏加载对应面板。切换分栏会更换组件，异步操作需处理组件卸载。下载和模板页沿用 `ContentWrap`、原有工具栏和 Element Plus 弹窗。排查显示问题时先核对当前页面的局部样式和组件属性，避免改动全局样式影响其他业务。
 
@@ -68,7 +75,7 @@ pnpm dev
 
 ## 首屏与构建
 
-[表单控件映射](../qiluo_vue/src/components/Form/src/helper/componentMap.ts)按需加载编辑器和图标选择器。[UnoCSS 配置](../qiluo_vue/uno.config.ts)复用图标集合的首次读取，并将三套后台离线图标放入 `catalog` 层。菜单和图标选择器显式导入该层。动态菜单图标来自后端，清理未使用资源时不能仅依据页面源码中出现的图标名判断。
+[UnoCSS 配置](../qiluo_vue/uno.config.ts)按源码中使用的图标生成样式。服务端菜单和动态生成的图标由[离线图标清单](../qiluo_vue/src/components/Icon/src/shellIcons.ts)补充。增加菜单或更换图标后请运行 `pnpm check:icons dist`，同时检查浅色和暗色主题。验证脚本会检查入口图标、动态菜单图标及是否意外打包完整图标库。
 
 需要复测离线拆分时，使用 `VITE_USE_ONLINE_ICON=false` 和 `VITE_USE_CSS_SPLIT=true`。检查登录浅色与深色主题、语言图标，再检查登录后的动态菜单。在线图标模式和关闭 CSS 拆分时的资源请求会有所不同。
 
