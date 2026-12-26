@@ -15,7 +15,7 @@
 2. 从 [下载服务](src/service/tg/stg_download.rs) 区分手动操作与后台任务。后台任务的并发由 [调度器](src/service/tg/download_scheduler.rs) 控制，文件读写由 [传输模块](src/service/tg/transfer.rs) 限流。
 3. 对照 [媒体流水线](src/service/tg/media_pipeline.rs) 的发送步骤和 [任务快照](src/model/tg/download_persistence.rs)。查重启问题时从 [启动入口](src/app.rs) 反向核对。
 
-[拆分提案 #21](https://github.com/expary/TGdown/issues/21) 描述后续实现。排障时以实际部署的提交、配置和已保存的回执为准。不要在生产库执行故障注入测试。
+[#21](https://github.com/expary/TGdown/issues/21) 已在本分支拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，七类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。排障时以实际部署的提交、配置和已保存的回执为准。不要在生产库执行故障注入测试。
 
 ## 本地开发与构建
 

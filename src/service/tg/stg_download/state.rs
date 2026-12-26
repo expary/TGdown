@@ -2,6 +2,7 @@
 
 use super::records::{needs_batch, transfer_pending};
 use super::registry::DownloadTaskState;
+use super::source::check_monitor_destinations;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::download_persistence::{DownloadSnapshot, HistoryScan};
@@ -16,31 +17,6 @@ pub(super) fn seed_cursor(latest: Option<i32>) -> Option<i32> {
 }
 
 pub(super) const INCOMPLETE_DELIVERY: &str = "发布回执不完整，保留整组文件，请先核对目标群组";
-
-// Cover frames and preview frames can have only a count, without per-message
-// receipts. There is no safe way to filter those outputs on the next scan.
-pub(super) fn check_monitor_destinations(task: &TgDownloadTask) -> Result<()> {
-    if !task.monitor {
-        return Ok(());
-    }
-    // The signed Bot API dialog ID encodes the peer namespace; "supergroup" and
-    // "channel" both identify channel peers. Never compare bare message IDs.
-    let same =
-        |id: Option<&str>| id.and_then(|v| v.trim().parse::<i64>().ok()) == Some(task.peer_id);
-    if !matches!(task.rules.publish_mode.as_str(), "none" | "forward")
-        && same(task.target_chat_id.as_deref())
-    {
-        return Err(Error::bad_request(
-            "持续监听不能向来源会话发布媒体或封面，请更换发布目标或使用仅历史任务",
-        ));
-    }
-    if task.rules.preview_enabled && same(task.rules.preview_target_chat_id.as_deref()) {
-        return Err(Error::bad_request(
-            "持续监听不能向来源会话发送预览视频或预览帧，请更换预览目标或使用仅历史任务",
-        ));
-    }
-    Ok(())
-}
 
 pub(super) fn validate_history_scan(
     history: Option<HistoryScan>,
@@ -73,6 +49,7 @@ pub(super) fn should_schedule_task(status: &str, monitor: bool) -> bool {
 }
 
 pub(super) struct Cycle {
+    pub(super) cancel: tokio_util::sync::CancellationToken,
     pub(super) task: TgDownloadTask,
     pub(super) pending_scan_through: Option<i32>,
     pub(super) history_scan: Option<HistoryScan>,
@@ -93,6 +70,7 @@ pub(super) fn admit(state: &mut DownloadTaskState) -> Option<Cycle> {
     state.task.status = "running".into();
     state.task.error = None;
     Some(Cycle {
+        cancel: state.download_cancel.clone(),
         task: state.task.clone(),
         pending_scan_through: state.pending_scan_through,
         history_scan: state.history_scan,
@@ -253,3 +231,6 @@ pub(super) fn apply_completion(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

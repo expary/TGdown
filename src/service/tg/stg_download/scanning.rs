@@ -1,7 +1,6 @@
 //! Read a bounded source window. Never persist a cursor or admit a transfer here.
 
 use super::forward;
-use super::registry::is_running;
 use super::source::{ensure_message_peer, media_info, peer_ref};
 use super::state::{needs_monitor_seed, seed_cursor};
 use crate::common::error::{Error, Result};
@@ -379,9 +378,10 @@ impl<'a> ScanWindow<'a> {
 pub(super) async fn scan_batch(
     arg: TgMediaScan,
     after_message_id: Option<i32>,
-    task: Option<&TgDownloadTask>,
+    scheduled: Option<(&TgDownloadTask, &tokio_util::sync::CancellationToken)>,
     previous: Option<HistoryScan>,
 ) -> Result<ScanPage> {
+    let task = scheduled.map(|(task, _)| task);
     arg.validate()
         .map_err(|e| Error::bad_request(format!("参数校验失败: {e}")))?;
     let ascending = scan_ascending(&arg)?;
@@ -455,11 +455,9 @@ pub(super) async fn scan_batch(
     };
     let mut exhausted = false;
     while window.wants_more() {
-        if let Some(task) = task {
-            if window.scanned % 32 == 0 && !is_running(task.task_id).await {
-                // A paused scan keeps the last completed page, never a partial album.
-                return Ok(ScanPage::empty(None));
-            }
+        if scheduled.is_some_and(|(_, cancel)| cancel.is_cancelled()) {
+            // A paused scan keeps the last completed page, never a partial album.
+            return Ok(ScanPage::empty(None));
         }
         let Some(message) = iter
             .next()

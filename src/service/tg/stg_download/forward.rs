@@ -40,7 +40,7 @@ pub(super) async fn plan(task: &TgDownloadTask, items: &[TgMediaItem]) -> Result
     if task.rules.publish_mode != "forward" || items.is_empty() {
         return Ok(false);
     }
-    let (account, id, kind) = super::resources::destination(task)
+    let (account, id, kind) = super::source::destination(task)
         .ok_or_else(|| Error::Message("缺少转发目标群组或频道".into()))?;
     let target = TaskChat::load(account, peer_ref(id, kind)?)
         .await

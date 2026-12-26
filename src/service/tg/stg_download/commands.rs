@@ -3,8 +3,7 @@ use super::{
     checkpoint::CHECKPOINTS,
     runner::{ensure_task_worker, schedule_task},
     scanning::task_order,
-    source::peer_ref,
-    state::check_monitor_destinations,
+    source::{check_monitor_destinations, peer_ref},
 };
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadTask, TgDownloadTaskCreate};

@@ -42,7 +42,7 @@ pub async fn task_list(VQuery(query): VQuery<TgTaskListQuery>) -> impl IntoRespo
 }
 
 pub async fn task_resources(VQuery(arg): VQuery<resources::ResourceQuery>) -> impl IntoResponse {
-    ApiResponse::from_result(resources::overview(arg).await)
+    ApiResponse::from_result(queries::resource_overview(arg).await)
 }
 
 pub async fn task_detail(VQuery(arg): VQuery<TgDownloadTaskId>) -> impl IntoResponse {

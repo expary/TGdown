@@ -6,8 +6,6 @@ mod download_scheduler;
 pub mod login_pool;
 mod media_files;
 pub mod media_pipeline;
-#[cfg(test)]
-mod test_fixtures;
 pub mod proxy_test;
 pub mod stg_account;
 pub mod stg_app_config;
@@ -18,6 +16,8 @@ pub mod stg_keyword_library;
 pub mod stg_login;
 pub mod stg_proxy;
 mod task_chat;
+#[cfg(test)]
+mod test_fixtures;
 pub mod tg_groups;
 pub mod tg_login;
 mod transfer;

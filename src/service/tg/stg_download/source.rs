@@ -1,7 +1,7 @@
 //! Shared Telegram peer and attachment identity checks for scan, fetch and forwarding.
 
 use crate::common::error::{Error, Result};
-use crate::model::tg::args::atg_download::{TgDownloadRecord, TgMediaIdentity};
+use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask, TgMediaIdentity};
 use crate::service::tg::media_files::safe_name;
 use grammers_client::media::Media;
 use grammers_session::types::{PeerId, PeerKind};
@@ -92,6 +92,61 @@ pub(super) fn check_download_source(
             "消息 {} 的附件与扫描记录不符，已停止下载并保留原进度，请核对来源消息",
             record.message_id
         )));
+    }
+    Ok(())
+}
+
+// Bot API destinations have no history counters. Never substitute another account.
+pub(super) fn destination(task: &TgDownloadTask) -> Option<(i64, i64, &str)> {
+    let rules = &task.rules;
+    if rules.publish_mode == "none" && !rules.preview_enabled {
+        return Some((task.account_id, task.peer_id, &task.chat_type));
+    }
+    if task.upload_mode == "bot" {
+        return None;
+    }
+    let account = task.upload_account_id.unwrap_or(task.account_id);
+    if rules.publish_mode == "none" {
+        Some((
+            rules.preview_account_id.unwrap_or(account),
+            rules
+                .preview_target_chat_id
+                .as_deref()?
+                .trim()
+                .parse()
+                .ok()?,
+            rules.preview_target_chat_type.as_deref()?,
+        ))
+    } else {
+        Some((
+            account,
+            task.target_chat_id.as_deref()?.trim().parse().ok()?,
+            task.target_chat_type.as_deref()?,
+        ))
+    }
+}
+
+// Cover frames and preview frames can have only a count, without per-message
+// receipts. There is no safe way to filter those outputs on the next scan.
+pub(super) fn check_monitor_destinations(task: &TgDownloadTask) -> Result<()> {
+    if !task.monitor {
+        return Ok(());
+    }
+    // The signed Bot API dialog ID encodes the peer namespace; "supergroup" and
+    // "channel" both identify channel peers. Never compare bare message IDs.
+    let same =
+        |id: Option<&str>| id.and_then(|v| v.trim().parse::<i64>().ok()) == Some(task.peer_id);
+    if !matches!(task.rules.publish_mode.as_str(), "none" | "forward")
+        && same(task.target_chat_id.as_deref())
+    {
+        return Err(Error::bad_request(
+            "持续监听不能向来源会话发布媒体或封面，请更换发布目标或使用仅历史任务",
+        ));
+    }
+    if task.rules.preview_enabled && same(task.rules.preview_target_chat_id.as_deref()) {
+        return Err(Error::bad_request(
+            "持续监听不能向来源会话发送预览视频或预览帧，请更换预览目标或使用仅历史任务",
+        ));
     }
     Ok(())
 }

@@ -2,7 +2,12 @@
 
 [开发文档](../doc.md) · [职责、状态和提交协议](TG_DOWNLOAD_ARCHITECTURE.md) · [实施清单 #21](https://github.com/expary/TGdown/issues/21#issuecomment-8093166000)
 
-这是后续代码变更的评审手册。基线为 [faecaab](https://github.com/expary/TGdown/tree/faecaabdb4498947a649b75a273b150f2a3c2db0)。表中的“建议补测”与“修复验收”都不表示已实现。提交拆分文档不关闭对应的行为问题。
+本分支已实现 #21 的职责拆分。原始对照为 [faecaab](https://github.com/expary/TGdown/tree/faecaabdb4498947a649b75a273b150f2a3c2db0)。下表保留评审与回退顺序。每项行为修复仍以对应测试、Issue 和部署的提交为准。
+
+- [入口及依赖检查](../tests/check_tg_download_architecture.py) 核对九个下载路由、启动恢复、流水线依赖方向、扫描器和快照写入入口。该脚本只检查源码约定。请求与重启后的数据另由运行测试验证。
+- [状态表](../src/service/tg/stg_download/state/tests.rs) 覆盖允许和拒绝入场、同轮暂停与失败、旧取消信号和新执行轮次。[注册表测试](../src/service/tg/stg_download/registry.rs) 让写操作排队，删除任务并复用 ID，证明旧等待者不能写入新任务。
+- [故障注入](../src/service/tg/stg_download/checkpoint/tests.rs) 使用真正的 `Checkpoints` 与 `TaskJournal`，存储替身以 JSON 往返模拟已保存的内容。`Reject` 在提交前返回错误，`LoseReply` 在写入后丢失响应。确认失败时还要检查真实临时文件是否保留。
+- [跨模块场景](../src/service/tg/stg_download/tests/) 按扫描、下载、调度、重启、回执、转发、清理分组。SQLite 专项使用触发器拒绝终态保存，进程重启脚本则从独立磁盘数据库再次启动后端。
 
 ## 迁移顺序
 
@@ -10,10 +15,10 @@
 
 | 步骤 | 单次变更范围 | 评审时要看到的证据 | 回退边界 |
 | --- | --- | --- | --- |
-| 0 固定基线 | 建立合成快照、模拟发送和故障注入夹具。记录八个路由及启动恢复入口 | 同一输入的 HTTP 字段、记录顺序、写入原因、发送次数、文件和游标均可比较 | 仅测试改动 |
+| 0 固定基线 | 建立合成快照、模拟发送和故障注入夹具。覆盖原八个路由、新增的资源查询及启动恢复入口 | 同一输入的 HTTP 字段、记录顺序、写入原因、发送次数、文件和游标均可比较 | 仅测试改动 |
 | 1 共享文件规则 | 提取 `media_files`、测试夹具及其调用点 | 原件路径、UTF-8 长文件名、旧共享路径、文件长度处理一致。生产流水线不再反向引用 `stg_download` | 同时回退共享函数和两侧调用方 |
 | 2 接口分离 | 提取 `http / commands / queries`，保留父模块导出 | 路由方法、输入、错误响应和 ID 类型一致。创建与继续仍使用正确规则 | 入口重新指向原实现，不改客户端 |
-| 3 状态与恢复 | 提取 `state / recovery`，维持原快照与状态字符串 | 表驱动覆盖允许与拒绝转换。旧快照读取后再写、再读，调度资格和逐项回执等价 | 回退转换逻辑，保留原始快照 |
+| 3 状态与恢复 | 提取 `state / records / recovery`，维持原快照与状态字符串 | 表驱动覆盖允许与拒绝转换。旧快照读取后再写、再读，调度资格和逐项回执等价 | 回退转换逻辑，保留原始快照 |
 | 4 注册表与提交 | 提取 `registry / checkpoint`，每次迁移一种写入原因。先控制，再冻结和进度，最后发送与收尾 | 检查[七处保存](TG_DOWNLOAD_ARCHITECTURE.md#七处保存与失败处理)及删除失败。对照写入顺序、内存与数据库两侧结果 | 回退对应调用方和提交策略。一次操作只保留一条实际写入路径 |
 | 5 执行与交付 | 按 `scanning → fetch → delivery → runner` 分次移动。保留 `Journal`、调度器与传输额度 | 相册跨边界、暂停、在途操作、部分回执、重启及清理矩阵通过 | 按移动的逆序回退。不得同时运行两个执行器 |
 | 6 有证据的优化 | 分开提交活跃索引、启动分批读取、摘要读取和持久化优化 | 相同输入下的语义对照、资源曲线和失败恢复。涉及存储格式时另附升级和降级演练 | 格式变更与结构迁移独立发布，保留可读版本 |
@@ -30,12 +35,12 @@
 
 ## 回归矩阵
 
-下表的函数名在基线源码中可查。每个用例只覆盖其已有断言，最后一列列出迁移时需要单独证明的行为。
+用函数名查找现有用例。修改对应模块时还要核对最后一列，逐项标明自动化覆盖与手动验证的范围。
 
-| 场景 | 现有测试入口 | 建议补测或核对 |
+| 场景 | 现有测试入口 | 改动时核对 |
 | --- | --- | --- |
-| 排队与删除 | `queued_starts_recheck_pause_and_delete_after_admission` | 写锁等待期间删除成功或失败，旧等待者不会复活任务。删除失败仍可查询 |
-| 暂停与继续 | `pause_or_checkpoint_failure_keeps_cursor_and_blocks_worker` | 写库失败后周期扫描不能启动。延迟保存时另一个下载完成，控制字段合并不能丢记录 |
+| 排队与删除 | `queued_starts_recheck_pause_and_delete_after_admission`、`queued_writer_cannot_target_a_replacement_with_the_same_id` | 写锁等待期间删除成功或失败，旧等待者不会复活任务。删除失败仍可查询 |
+| 暂停与继续 | `failed_create_resume_pause_and_delete_do_not_expose_uncommitted_control`、`slow_pause_allows_reads_and_keeps_downloads_completed_during_save` | 写库失败后周期扫描不能启动。延迟保存时另一个下载完成，控制字段合并不能丢记录 |
 | 并行下载 | `failed_download_stops_admission_and_drains_active_work` | 一项失败，另一项随后成功，第三项不入场。重启能读回成功项 |
 | 跨窗口相册 | `scan_window_finishes_boundary_album_without_consuming_next_group` | 预读下一组首条消息不能越过游标。按数量、日期、全部回溯各跑一次 |
 | 监听定位 | `empty_monitor_seed_is_not_repeated` | 首次定位期间暂停与普通暂停分开断言，纯文本增量也能提交扫描边界 |
@@ -100,12 +105,14 @@
 
 ## 可执行验证
 
-在仓库根目录、独立测试环境中运行。先按[前端维护指南](TG_FRONTEND_GUIDE.md)安装锁文件对应依赖并准备前端配置。Linux 构建需要项目所用的 Rust 工具链、SQLite 开发库和 pkg-config。专项视频测试需要带 libx264 的 FFmpeg 和 ffprobe。下列命令仅引用基线已有脚本，新增故障矩阵需随实施补齐。
+在仓库根目录、独立测试环境中运行。先按[前端维护指南](TG_FRONTEND_GUIDE.md)安装锁文件对应依赖并准备前端配置。Linux 构建需要项目所用的 Rust 工具链、SQLite 开发库和 pkg-config。专项视频测试需要带 libx264 的 FFmpeg 和 ffprobe。常规 Rust 测试已包含写入故障矩阵，不需要 Telegram 账号。涉及真实数据库或网络的用例单独运行。
 
 ### 常规检查
 
 ~~~sh
 set -e
+python3 tests/check_tg_download_architecture.py
+rustfmt --edition 2021 --check src/service/tg/stg_download.rs
 cargo test --locked -j 1 --lib -- --test-threads=1
 (cd qiluo_vue && pnpm run check:tg && pnpm run check:tg:compile)
 ~~~
@@ -118,8 +125,8 @@ cargo test --locked -j 1 --lib -- --test-threads=1
 set -e
 for scenario in lowmem_profile_loads_one_pool_and_bounded_workers \
   sqlite_worker_resumes_frozen_files_across_failed_cursor_commit \
-  real_preview_upload_resumes_only_unconfirmed_frames \
-  real_portrait_cover_uses_three_timestamps_and_rebuilds_interrupted_outputs \
+  overview_uses_the_correct_account_and_keeps_task_state \
+  media_pipeline:: profile_dashboard_queries \
   profile_monitor_snapshots profile_mysql_receipt_encoding
 do
   env environment=lowmem TGDOWN_DATABASE_URL='sqlite::memory:' \

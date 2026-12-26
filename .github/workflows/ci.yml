@@ -29,7 +29,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config ffmpeg
+      - run: python3 tests/check_tg_download_architecture.py
       - run: cargo test --locked
+      - name: Verify frozen task recovery and read-only resources in isolated processes
+        env:
+          environment: lowmem
+          TGDOWN_DATABASE_URL: 'sqlite::memory:'
+          TGDOWN_JWT_SECRET: offline-test-only
+        run: |
+          for scenario in sqlite_worker_resumes_frozen_files_across_failed_cursor_commit overview_uses_the_correct_account_and_keeps_task_state; do
+            cargo test --locked --lib "$scenario" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/$scenario.log"
+            grep -F '1 passed; 0 failed' "$RUNNER_TEMP/$scenario.log"
+          done
+      - name: Verify local media handling with FFmpeg
+        run: cargo test --locked --lib media_pipeline:: -- --ignored --test-threads=1
       - run: cargo build --locked --bin qiluo
       - name: Verify SQLite recovery on loopback
         run: |

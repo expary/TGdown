@@ -96,6 +96,7 @@ enum Outcome {
 
 async fn run_cycle(cycle: Cycle) -> Result<Outcome> {
     let Cycle {
+        cancel,
         task,
         pending_scan_through,
         history_scan,
@@ -123,7 +124,7 @@ async fn run_cycle(cycle: Cycle) -> Result<Outcome> {
             order: Some(task.order.clone()),
             reverse: None,
         };
-        scan_batch(scan, after_message_id, Some(&task), history_scan).await?
+        scan_batch(scan, after_message_id, Some((&task, &cancel)), history_scan).await?
     };
     if seed_monitor_cursor {
         return Ok(Outcome::Finish(scanned_through_message_id));

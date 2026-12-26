@@ -2,9 +2,8 @@
 
 use super::registry::{self, DownloadTaskState};
 use super::runner;
-use super::state::{
-    check_monitor_destinations, seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY,
-};
+use super::source::check_monitor_destinations;
+use super::state::{seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
 use crate::common::error::Result;
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;

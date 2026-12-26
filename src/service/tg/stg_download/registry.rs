@@ -245,3 +245,28 @@ impl TaskWrite {
 pub(super) async fn test_tasks() -> tokio::sync::MutexGuard<'static, Tasks> {
     TASKS.lock().await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::tg::test_fixtures::filter_task;
+
+    #[tokio::test]
+    async fn queued_writer_cannot_target_a_replacement_with_the_same_id() {
+        let mut task = filter_task();
+        task.task_id = -9123441;
+        let id = task.task_id;
+        register(DownloadTaskState::new(task.clone()))
+            .await
+            .unwrap();
+        let owner = lock_task(id).await.unwrap();
+        let mut queued = Box::pin(lock_task(id));
+        assert!(futures::poll!(&mut queued).is_pending());
+        owner.remove().await.unwrap();
+        task.status = "paused".into();
+        register(DownloadTaskState::new(task)).await.unwrap();
+        assert!(queued.await.is_err());
+        let replacement = lock_task(id).await.unwrap().remove().await.unwrap();
+        assert_eq!(replacement.task.status, "paused");
+    }
+}

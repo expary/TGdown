@@ -1,7 +1,7 @@
 //! Validate and merge frozen record identities, delivery intents and receipts.
 
 use super::registry::DownloadTaskState;
-use super::state::check_monitor_destinations;
+use super::source::check_monitor_destinations;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask, TgMediaItem};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
