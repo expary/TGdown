@@ -32,7 +32,7 @@ pnpm dev
 | 媒体下载 → 创建任务、刷新任务 | [Download](../qiluo_vue/src/views/Tg/Download/Download.vue) | [任务与记录](../qiluo_vue/src/api/tgdownload/index.ts) |
 | 媒体下载 → 管理任务模板 | [DownloadTemplates](../qiluo_vue/src/views/Tg/DownloadTemplates/DownloadTemplates.vue) | [模板与关键词词库](../qiluo_vue/src/api/tgdownload/index.ts) |
 
-首页通过现有的 TG 只读接口统计数据。个人账号和机器人分别读取 `/tg/account/list` 第一页的 3 条记录，卡片使用接口返回的 `total`。下载任务取自 `/tg/download/tasks`，模板取自 `/tg/download/templates`。工作台最多展示最近 6 个任务和 5 个模板。运行中任务包括正在下载、监听和暂停中的任务，排队任务单独计入任务总数。
+首页通过现有的 TG 只读接口统计数据。个人账号和机器人分别读取 `/tg/account/list` 第一页的 3 条记录，卡片使用接口返回的 `total`。下载任务取自 `/tg/download/tasks`，模板取自 `/tg/download/templates`。工作台的最近任务每页显示 5 条，模板最多显示 5 个。媒体下载页的消息明细每页显示 10 条。运行中任务包括正在下载、监听和暂停中的任务，排队任务单独计入任务总数。
 
 [首页数据加载逻辑](../qiluo_vue/src/views/Dashboard/useTgDashboard.ts)在进入页面、重新激活或切回浏览器标签时刷新。分析页有运行或排队任务时每 2 秒更新任务，有监听或暂停任务时每 5 秒更新，空闲或请求失败时每 15 秒重试。工作台和分析页共用相同的刷新策略。切走页面或标签不可见时均暂停更新。单个来源失败会保留该来源的上次结果，首次失败显示不可用，可手动重试。在 `qiluo_vue` 目录运行 `node scripts/tg-dashboard-regression.cjs` 可复测。
 

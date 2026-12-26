@@ -20,6 +20,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 const CHUNK_SIZE: usize = 512 * 1024;
 const DEFAULT_CHUNK_WORKERS: usize = 8;
@@ -381,6 +382,25 @@ async fn create_nonresumable_output(path: &Path) -> Result<tokio::fs::File> {
     Ok(tokio::fs::File::create(path).await?)
 }
 
+/// Called with the media lock held and all writers closed. Invalidate the
+/// checkpoint before unlinking its data, including any staged metadata.
+pub(super) async fn discard_download(path: &Path) -> Result<()> {
+    let checkpoint = checkpoint_path(path);
+    let staged = checkpoint.with_extension("json.part");
+    for file in [checkpoint.as_path(), staged.as_path(), path] {
+        match tokio::fs::remove_file(file).await {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(Error::Message(format!(
+                    "清理暂停下载的临时文件失败: {error}"
+                )))
+            }
+        }
+    }
+    sync_parent(path).await
+}
+
 pub async fn finish_download(path: &Path) {
     if let Err(error) = sync_parent(path).await {
         tracing::warn!("保存下载文件目录失败，已保留恢复记录: {error}");
@@ -494,6 +514,7 @@ pub async fn download_media<D: Downloadable>(
     path: &Path,
     progress: Option<ProgressHandle>,
     retry_limit: u8,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     if let Some(data) = media.to_data() {
         let mut output = create_nonresumable_output(path).await?;
@@ -508,11 +529,12 @@ pub async fn download_media<D: Downloadable>(
     let Some(size) = media.size() else {
         let mut output = create_nonresumable_output(path).await?;
         let mut download = client.iter_download(media);
-        while let Some(data) = download
-            .next()
-            .await
-            .map_err(|error| Error::Message(format!("下载媒体失败: {error}")))?
-        {
+        while let Some(chunk) = cancel.run_until_cancelled(download.next()).await {
+            let Some(data) =
+                chunk.map_err(|error| Error::Message(format!("下载媒体失败: {error}")))?
+            else {
+                break;
+            };
             output.write_all(&data).await?;
             if let Some(progress) = &progress {
                 progress.add(data.len() as u64);
@@ -528,36 +550,43 @@ pub async fn download_media<D: Downloadable>(
         media.dc_id(),
         size as u64,
     );
-    download_chunks(path, size as u64, source, progress, |index| async move {
-        let chunk =
-            i32::try_from(index).map_err(|_| Error::Message("媒体分块数量超出范围".into()))?;
-        for attempt in 0..=retry_limit.min(20) {
-            cooldown.wait().await;
-            match client
-                .iter_download(media)
-                .chunk_size(CHUNK_SIZE as i32)
-                .skip_chunks(chunk)
-                .next()
-                .await
-            {
-                Ok(data) => return Ok(data.unwrap_or_default()),
-                Err(error) => {
-                    if attempt < retry_limit.min(20) {
-                        if let Some(delay) = retry_delay(&error, attempt) {
-                            if error.is("FLOOD_WAIT") || error.is("FLOOD_PREMIUM_WAIT") {
-                                cooldown.extend(delay);
-                            } else {
-                                tokio::time::sleep(delay).await;
+    download_chunks(
+        path,
+        size as u64,
+        source,
+        progress,
+        cancel,
+        |index| async move {
+            let chunk =
+                i32::try_from(index).map_err(|_| Error::Message("媒体分块数量超出范围".into()))?;
+            for attempt in 0..=retry_limit.min(20) {
+                cooldown.wait().await;
+                match client
+                    .iter_download(media)
+                    .chunk_size(CHUNK_SIZE as i32)
+                    .skip_chunks(chunk)
+                    .next()
+                    .await
+                {
+                    Ok(data) => return Ok(data.unwrap_or_default()),
+                    Err(error) => {
+                        if attempt < retry_limit.min(20) {
+                            if let Some(delay) = retry_delay(&error, attempt) {
+                                if error.is("FLOOD_WAIT") || error.is("FLOOD_PREMIUM_WAIT") {
+                                    cooldown.extend(delay);
+                                } else {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                continue;
                             }
-                            continue;
                         }
+                        return Err(Error::Message(format!("下载分块失败: {error}")));
                     }
-                    return Err(Error::Message(format!("下载分块失败: {error}")));
                 }
             }
-        }
-        unreachable!()
-    })
+            unreachable!()
+        },
+    )
     .await
 }
 
@@ -566,6 +595,7 @@ async fn download_chunks<F, Fut>(
     size: u64,
     source: String,
     progress: Option<ProgressHandle>,
+    cancel: &CancellationToken,
     fetch: F,
 ) -> Result<()>
 where
@@ -641,7 +671,9 @@ where
     let mut position = 0;
     let mut pending = 0;
     let mut failure = None;
-    while let Some((index, result)) = chunks.next().await {
+    // Only interrupt network waits. Dropping a Tokio filesystem future could
+    // otherwise leave a write or rename racing a retry of the same media.
+    while let Some(Some((index, result))) = cancel.run_until_cancelled(chunks.next()).await {
         let data = match result {
             Ok(data) => data,
             Err(error) => {
@@ -680,6 +712,10 @@ where
         }
     }
     drop(chunks);
+    if cancel.is_cancelled() {
+        file.flush().await?;
+        return Ok(());
+    }
     // A completion bit is durable only after the matching bytes are flushed.
     file.flush().await?;
     file.sync_all().await?;
@@ -858,6 +894,56 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn pause_interrupts_stalled_chunk_and_resume_restarts_at_zero() {
+        let directory = TestDirectory::new();
+        let path = directory.file();
+        let checkpoint = checkpoint_path(&path);
+        let size = CHUNK_SIZE as u64 + 1;
+        let cancel = CancellationToken::new();
+        let signal = cancel.clone();
+        let job = download_chunks(&path, size, "source".into(), None, &cancel, |index| {
+            let signal = signal.clone();
+            async move {
+                if index == 0 {
+                    return Ok(vec![1; CHUNK_SIZE]);
+                }
+                signal.cancel();
+                std::future::pending().await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(checkpoint.is_file());
+        let staged = checkpoint.with_extension("json.part");
+        tokio::fs::write(&staged, b"incomplete").await.unwrap();
+        let sibling = path.with_file_name("different.part");
+        tokio::fs::write(&sibling, b"unrelated").await.unwrap();
+        discard_download(&path).await.unwrap();
+        discard_download(&path).await.unwrap();
+        assert!(!path.exists() && !checkpoint.exists() && !staged.exists());
+        assert_eq!(tokio::fs::read(sibling).await.unwrap(), b"unrelated");
+        let indices = Mutex::new(Vec::new());
+        download_chunks(
+            &path,
+            size,
+            "source".into(),
+            None,
+            &CancellationToken::new(),
+            |index| {
+                indices.lock().unwrap().push(index);
+                async move { Ok(vec![2; if index == 0 { CHUNK_SIZE } else { 1 }]) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*indices.lock().unwrap(), vec![0, 1]);
+        assert_eq!(tokio::fs::read(path).await.unwrap(), vec![2; size as usize]);
+    }
+
     #[test]
     fn uploaded_album_members_do_not_inflate_the_next_files_speed() {
         let task_id = -1006;
@@ -922,7 +1008,7 @@ mod tests {
         let released = tokio::sync::Notify::new();
         let scope = TransferScope::new(-1010, TransferDirection::Download, Some(size));
         scope.start();
-
+        let cancel = CancellationToken::new();
         let fetch = |index: usize| {
             let (active, peak, order, first_batch, released) =
                 (&active, &peak, &order, &first_batch, &released);
@@ -944,7 +1030,14 @@ mod tests {
                 Ok(vec![index as u8; if index == 25 { 37 } else { CHUNK_SIZE }])
             }
         };
-        let download = download_chunks(&path, size, "media".into(), Some(scope.handle()), fetch);
+        let download = download_chunks(
+            &path,
+            size,
+            "media".into(),
+            Some(scope.handle()),
+            &cancel,
+            fetch,
+        );
         tokio::time::timeout(Duration::from_secs(15), download)
             .await
             .unwrap()
@@ -972,13 +1065,20 @@ mod tests {
         let directory = TestDirectory::new();
         let path = directory.file();
         let size = CHUNK_SIZE as u64 * 2 + 17;
-        let result = download_chunks(&path, size, "source-a".into(), None, |index| async move {
-            if index == 1 {
-                Err(Error::Message("simulated disconnect".into()))
-            } else {
-                Ok(vec![index as u8 + 1; CHUNK_SIZE])
-            }
-        })
+        let result = download_chunks(
+            &path,
+            size,
+            "source-a".into(),
+            None,
+            &CancellationToken::new(),
+            |index| async move {
+                if index == 1 {
+                    Err(Error::Message("simulated disconnect".into()))
+                } else {
+                    Ok(vec![index as u8 + 1; CHUNK_SIZE])
+                }
+            },
+        )
         .await;
         assert!(result.is_err());
         let state: DownloadCheckpoint =
@@ -993,6 +1093,7 @@ mod tests {
             size,
             "source-a".into(),
             Some(scope.handle()),
+            &CancellationToken::new(),
             |index| {
                 requested.lock().unwrap().push(index);
                 async move {
@@ -1014,10 +1115,17 @@ mod tests {
             .all(|byte| *byte == 2));
         assert!(bytes[CHUNK_SIZE * 2..].iter().all(|byte| *byte == 3));
         requested.lock().unwrap().clear();
-        download_chunks(&path, size, "source-b".into(), None, |index| {
-            requested.lock().unwrap().push(index);
-            async move { Ok(vec![9; if index == 2 { 17 } else { CHUNK_SIZE }]) }
-        })
+        download_chunks(
+            &path,
+            size,
+            "source-b".into(),
+            None,
+            &CancellationToken::new(),
+            |index| {
+                requested.lock().unwrap().push(index);
+                async move { Ok(vec![9; if index == 2 { 17 } else { CHUNK_SIZE }]) }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(*requested.lock().unwrap(), vec![0, 1, 2]);
@@ -1035,17 +1143,22 @@ mod tests {
         let directory = TestDirectory::new();
         let path = directory.file();
         let size = CHUNK_SIZE as u64 * 2;
-        assert!(
-            download_chunks(&path, size, "old-source".into(), None, |index| async move {
+        assert!(download_chunks(
+            &path,
+            size,
+            "old-source".into(),
+            None,
+            &CancellationToken::new(),
+            |index| async move {
                 if index == 1 {
                     Err(Error::Message("simulated disconnect".into()))
                 } else {
                     Ok(vec![1; CHUNK_SIZE])
                 }
-            })
-            .await
-            .is_err()
-        );
+            }
+        )
+        .await
+        .is_err());
         let state: DownloadCheckpoint =
             serde_json::from_slice(&tokio::fs::read(checkpoint_path(&path)).await.unwrap())
                 .unwrap();
@@ -1060,10 +1173,17 @@ mod tests {
         drop(output);
 
         let requested = Arc::new(Mutex::new(Vec::new()));
-        download_chunks(&path, size, "old-source".into(), None, |index| {
-            requested.lock().unwrap().push(index);
-            async move { Ok(vec![index as u8 + 1; CHUNK_SIZE]) }
-        })
+        download_chunks(
+            &path,
+            size,
+            "old-source".into(),
+            None,
+            &CancellationToken::new(),
+            |index| {
+                requested.lock().unwrap().push(index);
+                async move { Ok(vec![index as u8 + 1; CHUNK_SIZE]) }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(*requested.lock().unwrap(), vec![0, 1]);
@@ -1087,13 +1207,16 @@ mod tests {
     async fn short_chunk_never_becomes_complete() {
         let directory = TestDirectory::new();
         let path = directory.file();
-        assert!(
-            download_chunks(&path, 20, "source".into(), None, |_| async {
-                Ok(vec![1; 19])
-            })
-            .await
-            .is_err()
-        );
+        assert!(download_chunks(
+            &path,
+            20,
+            "source".into(),
+            None,
+            &CancellationToken::new(),
+            |_| async { Ok(vec![1; 19]) }
+        )
+        .await
+        .is_err());
         let state: DownloadCheckpoint =
             serde_json::from_slice(&tokio::fs::read(checkpoint_path(&path)).await.unwrap())
                 .unwrap();

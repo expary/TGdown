@@ -138,6 +138,8 @@ pub async fn add(VJson(arg): VJson<TgBotChatAdd>) -> impl IntoResponse {
 pub struct BotAvatarQuery {
     #[serde(with = "crate::model::prelude::i64_to_string")]
     pub id: i64,
+    #[serde(default)]
+    pub profile: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, validator::Validate)]
@@ -156,7 +158,16 @@ pub async fn avatar(VQuery(arg): VQuery<BotAvatarQuery>) -> impl IntoResponse {
         let proxy = crate::model::tg::model::mtg_proxy::TgProxyModel::active_proxy_url().await?;
         let client = BotApiClient::with_proxy(&token, proxy.as_deref())?;
         let bot = client.get_me_info().await?;
-        client.bot_avatar(bot.id).await
+        let avatar = client.bot_avatar(bot.id).await;
+        if arg.profile {
+            // Keep the name available even if Telegram cannot serve the photo.
+            return Ok(json!({
+                "display_name": bot.first_name,
+                "username": bot.username,
+                "avatar_data_url": avatar.unwrap_or_default()
+            }));
+        }
+        avatar.map(|photo| json!(photo))
     }
     .await;
     ApiResponse::from_result(result)

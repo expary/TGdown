@@ -594,7 +594,11 @@ const toggleTaskPause = async (task: TgDownloadTask) => {
       await PauseTgDownloadTask({ task_id: task.task_id })
       if (!componentActive) return
       ElMessage.success(
-        task.status === 'running' ? '已请求暂停，当前消息处理完成后生效' : '任务已暂停'
+        task.status !== 'running'
+          ? '任务已暂停'
+          : task.transfer_progress?.phase === 'downloading'
+            ? '已请求暂停，未完成的下载将清理，继续时重新下载'
+            : '已请求暂停，当前操作结束后生效'
       )
     }
     await loadTasks()

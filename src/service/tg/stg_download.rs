@@ -24,6 +24,7 @@ use std::sync::{
     Arc,
 };
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use validator::Validate;
 
 mod forward;
@@ -35,6 +36,8 @@ pub(super) use video_cover::video_cover_path;
 struct DownloadTaskState {
     resources: Arc<resources::ResourceCache>,
     write_lock: Arc<Mutex<()>>,
+    // Only a persisted, explicit pause cancels reads. Network failures still resume.
+    download_cancel: CancellationToken,
     task: TgDownloadTask,
     // Records are append-only. Rebuild this transient index on restore.
     record_positions: HashMap<i32, usize>,
@@ -211,6 +214,7 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
     DownloadTaskState {
         resources: Arc::default(),
         write_lock: Arc::default(),
+        download_cancel: Default::default(),
         task,
         record_positions: records
             .iter()
@@ -1290,7 +1294,7 @@ async fn scan_batch(
 
 pub async fn download(VJson(arg): VJson<TgMediaDownload>) -> impl IntoResponse {
     ApiResponse::from_result(
-        download_impl(arg, None)
+        download_impl(arg, None, CancellationToken::new())
             .await
             .and_then(|item| item.ok_or_else(|| Error::Message("下载已暂停".into()))),
     )
@@ -1317,6 +1321,7 @@ async fn download_to_temp(
     media: &Media,
     tmp: &std::path::Path,
     progress: Option<transfer::ProgressHandle>,
+    cancel: &CancellationToken,
 ) -> std::result::Result<(), InvocationError> {
     use futures::TryStreamExt;
     // grammers 0.12's concurrent downloader queues completed chunks without
@@ -1331,7 +1336,8 @@ async fn download_to_temp(
             handle.add(chunk.len() as u64);
         }
     });
-    write_media_chunks(&mut file, chunks).await?;
+    // Cancel only the next Telegram read. Never abandon a filesystem operation.
+    write_media_chunks(&mut file, chunks.take_until(cancel.cancelled())).await?;
     file.sync_all().await?;
     Ok(())
 }
@@ -1431,46 +1437,81 @@ fn check_download_source(
     Ok(())
 }
 
+async fn commit_download(
+    tmp: &std::path::Path,
+    path: &std::path::Path,
+    size: Option<u64>,
+    result: Result<bool>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    if cancel.is_cancelled() || !result? {
+        transfer::discard_download(tmp).await?;
+        return Ok(false);
+    }
+    if !file_complete(tmp, size) {
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err(Error::Message(
+            "下载文件缺失或长度与 Telegram 不符，已保留旧文件".into(),
+        ));
+    }
+    tokio::fs::rename(tmp, path)
+        .await
+        .map_err(|error| Error::Message(format!("保存媒体失败: {error}")))?;
+    transfer::finish_download(tmp).await;
+    Ok(true)
+}
+
 async fn download_impl(
     arg: TgMediaDownload,
     scheduled: Option<(&TgDownloadTask, &TgDownloadRecord)>,
+    cancel: CancellationToken,
 ) -> Result<Option<TgMediaItem>> {
     arg.validate()
         .map_err(|e| Error::bad_request(format!("参数校验失败: {e}")))?;
     normalized_order(arg.order.as_deref(), arg.reverse)?;
-    let cfg = TgAccountModel::get_login_config(arg.account_id).await?;
-    let entry = login_pool::get_or_create(arg.account_id, cfg.api_id, &cfg.session_path).await?;
-    let (client, session) = {
-        let sess = entry.lock().await;
-        if !sess
-            .client
-            .is_authorized()
-            .await
-            .map_err(|e| Error::Message(format!("检查登录状态失败: {e}")))?
-        {
-            return Err(Error::bad_request("该账号尚未登录"));
-        }
-        (sess.client.clone(), sess.session.clone())
+    let Some(source) = cancel
+        .run_until_cancelled(async {
+            let cfg = TgAccountModel::get_login_config(arg.account_id).await?;
+            let entry =
+                login_pool::get_or_create(arg.account_id, cfg.api_id, &cfg.session_path).await?;
+            let (client, session) = {
+                let sess = entry.lock().await;
+                if !sess
+                    .client
+                    .is_authorized()
+                    .await
+                    .map_err(|e| Error::Message(format!("检查登录状态失败: {e}")))?
+                {
+                    return Err(Error::bad_request("该账号尚未登录"));
+                }
+                (sess.client.clone(), sess.session.clone())
+            };
+            let peer_id = peer_ref(arg.peer_id, &arg.chat_type)?;
+            let requested_peer = peer_id;
+            let peer = task_chat::resolve(&client, &session, peer_id)
+                .await
+                .map_err(|e| Error::Message(format!("解析群组失败: {e}")))?;
+            let peer_ref = peer
+                .to_ref()
+                .await
+                .map_err(|e| Error::Message(format!("读取群组失败: {e}")))?
+                .ok_or_else(|| Error::Message("群组引用不可用".into()))?;
+            let message = client
+                .get_messages_by_id(peer_ref, &[arg.message_id])
+                .await
+                .map_err(|e| Error::Message(format!("读取指定消息失败: {e}")))?
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(|| Error::not_found("未找到指定消息或消息已不可用"))?;
+            ensure_message_peer(requested_peer, message.peer_id())?;
+            Ok::<_, Error>((client, message))
+        })
+        .await
+    else {
+        return Ok(None);
     };
-    let peer_id = peer_ref(arg.peer_id, &arg.chat_type)?;
-    let requested_peer = peer_id;
-    let peer = task_chat::resolve(&client, &session, peer_id)
-        .await
-        .map_err(|e| Error::Message(format!("解析群组失败: {e}")))?;
-    let peer_ref = peer
-        .to_ref()
-        .await
-        .map_err(|e| Error::Message(format!("读取群组失败: {e}")))?
-        .ok_or_else(|| Error::Message("群组引用不可用".into()))?;
-    let message = client
-        .get_messages_by_id(peer_ref, &[arg.message_id])
-        .await
-        .map_err(|e| Error::Message(format!("读取指定消息失败: {e}")))?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| Error::not_found("未找到指定消息或消息已不可用"))?;
-    ensure_message_peer(requested_peer, message.peer_id())?;
+    let (client, message) = source?;
     let media = message
         .media()
         .ok_or_else(|| Error::bad_request("媒体已不可用"))?;
@@ -1504,10 +1545,18 @@ async fn download_impl(
     let sequential = crate::config::APPCOFIG.workers.tg_sequential_downloads;
     let tmp = download_temporary_path(&path, arg.message_id, sequential);
     let download_lock = media_download_lock(&tmp).await;
-    let _download_guard = download_lock.lock().await;
+    let Some(_download_guard) = cancel.run_until_cancelled(download_lock.lock()).await else {
+        return Ok(None);
+    };
     if !file_complete(&path, size) {
         let scope = transfer::current_scope(TransferDirection::Download, size);
-        let _permit = transfer::acquire(arg.account_id).await?;
+        let Some(permit) = cancel
+            .run_until_cancelled(transfer::acquire(arg.account_id))
+            .await
+        else {
+            return Ok(None);
+        };
+        let _permit = permit?;
         if let Some(task) = task {
             if !is_running(task.task_id).await {
                 return Ok(None);
@@ -1517,31 +1566,29 @@ async fn download_impl(
             scope.start();
         }
         let progress = scope.as_ref().map(TransferScope::handle);
-        if sequential {
-            if !transfer_media(task, &tmp, || {
+        let result = if sequential {
+            transfer_media(task, &tmp, || {
                 if let Some(handle) = &progress {
                     handle.reset();
                 }
-                download_to_temp(&client, &media, &tmp, progress.clone())
+                download_to_temp(&client, &media, &tmp, progress.clone(), &cancel)
             })
-            .await?
-            {
-                return Ok(None);
-            }
+            .await
         } else {
             let retries = task.map_or(0, |task| task.rules.retry_limit);
-            transfer::download_media(&client, &media, &tmp, progress, retries).await?;
+            transfer::download_media(&client, &media, &tmp, progress, retries, &cancel)
+                .await
+                .map(|()| true)
+        };
+        // Serialize the final rename with change_pause. We still own the media
+        // lock, so a different task cannot reuse these bytes during cleanup.
+        let _commit = match task {
+            Some(task) => Some(lock_task(task.task_id).await?),
+            None => None,
+        };
+        if !commit_download(&tmp, &path, size, result, &cancel).await? {
+            return Ok(None);
         }
-        if !file_complete(&tmp, size) {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(Error::Message(
-                "下载文件缺失或长度与 Telegram 不符，已保留旧文件".into(),
-            ));
-        }
-        tokio::fs::rename(&tmp, &path)
-            .await
-            .map_err(|error| Error::Message(format!("保存媒体失败: {error}")))?;
-        transfer::finish_download(&tmp).await;
     }
     if let Some((task, record)) = scheduled {
         if media_type == "video"
@@ -1807,6 +1854,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
         DownloadTaskState {
             resources: Arc::default(),
             write_lock: Arc::default(),
+            download_cancel: Default::default(),
             task: task.clone(),
             record_positions: HashMap::new(),
             records: Arc::default(),
@@ -1888,6 +1936,11 @@ async fn change_pause(task_id: i64, pause: bool) -> Result<TgDownloadTask> {
         .get_mut(&task_id)
         .ok_or_else(|| Error::not_found("下载任务不存在"))?;
     state.pause_requested = pause;
+    if pause {
+        state.download_cancel.cancel();
+    } else {
+        state.download_cancel = CancellationToken::new();
+    }
     state.task.status = snapshot.task.status;
     state.task.error = None;
     Ok(state.task.clone())
@@ -2147,7 +2200,7 @@ async fn download_task_item(
     position: usize,
 ) -> Result<()> {
     let task_id = task.task_id;
-    let expected = {
+    let (expected, cancel) = {
         let mut tasks = DOWNLOAD_TASKS.lock().await;
         let state = tasks
             .get_mut(&task_id)
@@ -2160,7 +2213,7 @@ async fn download_task_item(
         record.error = None;
         state.task.current_message_id = Some(record.message_id);
         state.task.current_file_name = Some(record.original_file_name.clone());
-        record.clone()
+        (record.clone(), state.download_cancel.clone())
     };
     let output_path = record_path(base, &expected);
     if !expected.forward_via_upload && file_complete(&output_path, expected.size) {
@@ -2192,6 +2245,7 @@ async fn download_task_item(
             reverse: None,
         },
         Some((task, &expected)),
+        cancel,
     )
     .await;
     {
@@ -3172,6 +3226,7 @@ pub(super) mod tests {
             task,
             resources: Arc::default(),
             write_lock: Default::default(),
+            download_cancel: Default::default(),
             records: Default::default(),
             next_record_id: 1,
             record_positions: Default::default(),
@@ -3356,6 +3411,42 @@ pub(super) mod tests {
         assert!(!tmp.exists());
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"original");
         tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pause_wins_before_rename_for_both_download_modes_without_touching_completed_media() {
+        let dir = std::env::temp_dir().join(format!("tgdown-pause-{}", rand::random::<u64>()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let path = dir.join("media.mp4");
+        tokio::fs::write(&path, b"original").await.unwrap();
+        for sequential in [false, true] {
+            let tmp = super::download_temporary_path(&path, 7, sequential);
+            tokio::fs::write(&tmp, b"partial").await.unwrap();
+            let cancel = super::CancellationToken::new();
+            cancel.cancel();
+            let done = super::commit_download(&tmp, &path, Some(7), Ok(true), &cancel)
+                .await
+                .unwrap();
+            assert!(!done);
+            assert!(!tmp.exists());
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"original");
+        }
+        let tmp = super::download_temporary_path(&path, 7, false);
+        tokio::fs::write(&tmp, b"partial").await.unwrap();
+        let cancel = super::CancellationToken::new();
+        let error = Err(super::Error::Message("network failure".into()));
+        assert!(super::commit_download(&tmp, &path, None, error, &cancel)
+            .await
+            .is_err());
+        assert_eq!(tokio::fs::read(&tmp).await.unwrap(), b"partial");
+        tokio::fs::write(&tmp, b"complete").await.unwrap();
+        assert!(
+            super::commit_download(&tmp, &path, Some(8), Ok(true), &cancel)
+                .await
+                .unwrap()
+        );
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"complete");
+        tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
     #[tokio::test]
@@ -4235,6 +4326,31 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn only_a_task_owned_video_has_a_deletable_cover() {
+        let task = filter_task();
+        let mut record = download_record(104, None, "video", vec![401]);
+        record.source_media = Some(super::TgMediaIdentity::Document(26));
+        let base = super::source_directory(task.account_id, task.peer_id, Some(task.task_id));
+        let source = super::record_path(&base, &record);
+        record.local_path = Some(source.to_string_lossy().into_owned());
+        let cover = super::video_cover_path(&source, task.task_id, record.message_id);
+        assert_ne!(
+            cover,
+            super::video_cover_path(&source, task.task_id + 1, record.message_id)
+        );
+        assert_ne!(
+            cover,
+            super::video_cover_path(&source, task.task_id, record.message_id + 1)
+        );
+        assert_eq!(
+            super::owned_paths(&task, &record).collect::<Vec<_>>(),
+            [source, cover]
+        );
+        record.local_path = Some("/shared/104.bin".into());
+        assert!(super::owned_paths(&task, &record).next().is_none());
+    }
+
     #[tokio::test]
     async fn unfinished_preview_preserves_original_and_processed_copy_across_restart() {
         #[derive(Default)]
@@ -4304,31 +4420,6 @@ pub(super) mod tests {
         for path in processed.ancestors().skip(1).take(9) {
             let _ = std::fs::remove_dir(path);
         }
-    }
-
-    #[test]
-    fn only_a_task_owned_video_has_a_deletable_cover() {
-        let task = filter_task();
-        let mut record = download_record(104, None, "video", vec![401]);
-        record.source_media = Some(super::TgMediaIdentity::Document(26));
-        let base = super::source_directory(task.account_id, task.peer_id, Some(task.task_id));
-        let source = super::record_path(&base, &record);
-        record.local_path = Some(source.to_string_lossy().into_owned());
-        let cover = super::video_cover_path(&source, task.task_id, record.message_id);
-        assert_ne!(
-            cover,
-            super::video_cover_path(&source, task.task_id + 1, record.message_id)
-        );
-        assert_ne!(
-            cover,
-            super::video_cover_path(&source, task.task_id, record.message_id + 1)
-        );
-        assert_eq!(
-            super::owned_paths(&task, &record).collect::<Vec<_>>(),
-            [source, cover]
-        );
-        record.local_path = Some("/shared/104.bin".into());
-        assert!(super::owned_paths(&task, &record).next().is_none());
     }
 
     #[tokio::test]
