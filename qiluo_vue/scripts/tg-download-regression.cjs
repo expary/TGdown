@@ -1036,6 +1036,33 @@ function harness(overrides = {}, query = {}) {
     assert.equal(calls, 2)
     h.unmount()
   })
+  await test('a retry between polls can change receipts, preview frames and errors without changing the task summary', async () => {
+    const taskRow = {
+      ...task('same-error'), rules: { publish_mode: 'forward' },
+      status: 'error', error: 'request failed', target_count: 3, downloaded_count: 3
+    }
+    let version = '1'
+    let calls = 0
+    const h = harness({ GetTgDownloadTaskDetail: async () => {
+      calls++
+      return { data: { task: { ...taskRow, record_version: version }, records: [
+        { message_id: 1, published_message_ids: [101] },
+        { message_id: 2, published_message_ids: version === '1' ? [] : [102] },
+        { message_id: 3, published_message_ids: [], error: 'poll-' + version }
+      ] } }
+    } })
+    const s = h.state
+    await s.openTaskDetail(taskRow)
+    assert.equal(s.delivery.value.confirmed, 1)
+    for (version of ['2', '2', '3']) {
+      s.refreshTaskDetail([{ ...taskRow, record_version: version }])
+      await tick()
+      assert.equal(s.delivery.value.confirmed, 2)
+      assert.equal(s.detailRecords.value[2].error, 'poll-' + version)
+    }
+    assert.equal(calls, 3)
+    h.unmount()
+  })
   await test('the board counts whole records, independently of relation filters and previews', async () => {
     const h = harness()
     const s = h.state

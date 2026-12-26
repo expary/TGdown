@@ -108,6 +108,9 @@ pub struct TgDownloadTask {
     pub current_file_name: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub transfer_progress: Option<TgTransferProgress>,
+    // A view token, never a durable cursor or a JavaScript number.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub record_version: Option<String>,
     pub created_at: String,
 }
 

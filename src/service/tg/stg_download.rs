@@ -33,7 +33,27 @@ mod video_cover;
 pub use resources::task_resources;
 pub(super) use video_cover::video_cover_path;
 
+// Record versions are local to this process. A restart invalidates open browser snapshots.
+struct RecordVersion(u64);
+
+impl Default for RecordVersion {
+    fn default() -> Self {
+        Self(rand::random())
+    }
+}
+
+impl RecordVersion {
+    fn edit<'a>(
+        &mut self,
+        records: &'a mut Arc<Vec<TgDownloadRecord>>,
+    ) -> &'a mut Vec<TgDownloadRecord> {
+        self.0 = self.0.wrapping_add(1);
+        Arc::make_mut(records)
+    }
+}
+
 struct DownloadTaskState {
+    record_version: RecordVersion,
     resources: Arc<resources::ResourceCache>,
     write_lock: Arc<Mutex<()>>,
     // Only a persisted, explicit pause cancels reads. Network failures still resume.
@@ -53,6 +73,13 @@ struct DownloadTaskState {
 }
 
 impl DownloadTaskState {
+    fn task_view(&self) -> TgDownloadTask {
+        TgDownloadTask {
+            record_version: Some(self.record_version.0.to_string()),
+            ..self.task.clone()
+        }
+    }
+
     fn snapshot(&self) -> DownloadSnapshot {
         DownloadSnapshot {
             task: self.task.clone(),
@@ -218,6 +245,7 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
         write_lock: Arc::default(),
         download_cancel: Default::default(),
         task,
+        record_version: Default::default(),
         active_downloads: Default::default(),
         record_positions: records
             .iter()
@@ -684,7 +712,7 @@ fn merge_batch(
             )));
         }
     }
-    let records = Arc::make_mut(&mut state.records);
+    let records = state.record_version.edit(&mut state.records);
     for record in batch {
         let current = &mut records[state.record_positions[&record.message_id]];
         current.clone_from(record);
@@ -864,7 +892,7 @@ async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
             Ok(true) => cleanup_batch(task, &mut batch, &journal).await?,
             Err(error) => {
                 if let Some(state) = DOWNLOAD_TASKS.lock().await.get_mut(&id) {
-                    for record in Arc::make_mut(&mut state.records) {
+                    for record in state.record_version.edit(&mut state.records) {
                         if batch.iter().any(|r| r.record_id == record.record_id) {
                             record.error = Some(format!("{error}"));
                         }
@@ -1649,7 +1677,7 @@ pub async fn list_tasks() -> impl IntoResponse {
         .lock()
         .await
         .values()
-        .map(|state| (state.task.clone(), state.records.clone()))
+        .map(|state| (state.task_view(), state.records.clone()))
         .collect::<Vec<_>>();
     // Read immutable record snapshots without holding up the download workers.
     let mut list = snapshots
@@ -1845,6 +1873,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
         current_message_id: None,
         current_file_name: None,
         transfer_progress: None,
+        record_version: None,
         created_at: chrono::Local::now().to_rfc3339(),
     };
     let task_id = task.task_id;
@@ -1863,6 +1892,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
             write_lock: Arc::default(),
             download_cancel: Default::default(),
             task: task.clone(),
+            record_version: Default::default(),
             active_downloads: Default::default(),
             record_positions: HashMap::new(),
             records: Arc::default(),
@@ -1974,7 +2004,7 @@ pub async fn task_detail(VQuery(arg): VQuery<TgDownloadTaskId>) -> impl IntoResp
         .map(|state| TgDownloadTaskDetail {
             task: TgDownloadTask {
                 transfer_progress: transfer::progress(arg.task_id),
-                ..state.task.clone()
+                ..state.task_view()
             },
             records: state.records.clone(),
         })
@@ -2053,7 +2083,7 @@ fn stage_downloads(
             scanned_through.ok_or_else(|| Error::Message("扫描结果缺少消息游标".into()))?;
         state.pending_scan_through = Some(through);
         let created_at = chrono::Local::now().to_rfc3339();
-        let records = Arc::make_mut(&mut state.records);
+        let records = state.record_version.edit(&mut state.records);
         records.reserve(items.len());
         for item in items {
             if state.record_positions.contains_key(&item.message_id) {
@@ -2108,7 +2138,7 @@ fn stage_downloads(
         .map(|(position, _)| position)
         .collect::<Vec<_>>();
     if state.task.rules.publish_mode == "forward" && !positions.is_empty() {
-        let records = Arc::make_mut(&mut state.records);
+        let records = state.record_version.edit(&mut state.records);
         positions.retain(|&position| {
             let record = &mut records[position];
             if record.forward_via_upload {
@@ -2216,7 +2246,7 @@ async fn download_task_item(
         if state.pause_requested {
             return Ok(());
         }
-        let record = &mut Arc::make_mut(&mut state.records)[position];
+        let record = &mut state.record_version.edit(&mut state.records)[position];
         state.active_downloads.insert(position);
         record.status = "downloading".into();
         record.error = None;
@@ -2237,7 +2267,11 @@ async fn download_task_item(
         {
             let mut tasks = DOWNLOAD_TASKS.lock().await;
             if let Some(state) = tasks.get_mut(&task_id) {
-                if let Some(record) = Arc::make_mut(&mut state.records).get_mut(position) {
+                if let Some(record) = state
+                    .record_version
+                    .edit(&mut state.records)
+                    .get_mut(position)
+                {
                     record.status = "skipped".into();
                     record.deduplicated = true;
                     record.size = Some(cached.len());
@@ -2276,7 +2310,11 @@ async fn download_task_item(
     {
         let mut tasks = DOWNLOAD_TASKS.lock().await;
         if let Some(state) = tasks.get_mut(&task_id) {
-            if let Some(record) = Arc::make_mut(&mut state.records).get_mut(position) {
+            if let Some(record) = state
+                .record_version
+                .edit(&mut state.records)
+                .get_mut(position)
+            {
                 match &download_result {
                     Ok(Some(result)) => {
                         record.status = "downloaded".into();
@@ -2934,6 +2972,7 @@ pub(super) mod tests {
             current_message_id: None,
             current_file_name: None,
             transfer_progress: None,
+            record_version: None,
             created_at: "now".into(),
         }
     }
@@ -3104,6 +3143,7 @@ pub(super) mod tests {
             current_message_id: None,
             current_file_name: None,
             transfer_progress: None,
+            record_version: None,
             created_at: "now".into(),
         };
         let make_item = |media_type: &str, caption: &str| TgMediaItem {
@@ -3251,6 +3291,7 @@ pub(super) mod tests {
             download_cancel: Default::default(),
             records: Default::default(),
             next_record_id: 1,
+            record_version: Default::default(),
             active_downloads: Default::default(),
             record_positions: Default::default(),
             running: true,
@@ -3258,6 +3299,29 @@ pub(super) mod tests {
             last_scanned_message_id: Some(15),
             pending_scan_through: None,
         }
+    }
+
+    #[test]
+    fn version_covers_receipts_previews_and_errors_but_is_not_checkpointed() {
+        let mut state = running_state();
+        let mut item = download_record(1, None, "video", vec![]);
+        state.records = Arc::new(vec![item.clone()]);
+        state.record_positions.insert(1, 0);
+        let version = state.task_view().record_version.unwrap();
+        assert_eq!(state.task_view().record_version.as_ref(), Some(&version));
+        item.published_message_ids.push(19);
+        super::merge_batch(&mut state, &[item.clone()], false).unwrap();
+        let receipt = state.task_view().record_version.unwrap();
+        assert_ne!(receipt, version);
+        item.preview_frames_sent = 2;
+        super::merge_batch(&mut state, &[item], false).unwrap();
+        let preview = state.task_view().record_version.unwrap();
+        assert_ne!(preview, receipt);
+        state.record_version.edit(&mut state.records)[0].error = Some("retry".into());
+        assert_ne!(state.task_view().record_version.unwrap(), preview);
+        assert!(serde_json::to_value(state.snapshot()).unwrap()["task"]
+            .get("record_version")
+            .is_none());
     }
 
     #[test]

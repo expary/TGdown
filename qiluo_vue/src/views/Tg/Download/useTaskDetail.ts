@@ -173,8 +173,8 @@ export function useTaskDetail() {
     // 发送过程中，回执的变化未必影响任务计数。空闲监听和已结束的任务则避免重复拉取整表。
     if (
       detailError.value ||
-      current.status === 'running' ||
-      current.status === 'pausing' ||
+      current.record_version !== previous.record_version ||
+      (current.record_version == null && ['running', 'pausing'].includes(current.status)) ||
       current.status !== previous.status ||
       current.target_count !== previous.target_count ||
       current.downloaded_count !== previous.downloaded_count ||

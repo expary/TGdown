@@ -73,6 +73,7 @@ export interface TgDownloadTask {
   target_count?: number
   downloaded_count?: number
   forwarded_count?: number
+  record_version?: string
   deduplicated_count?: number
   current_message_id?: number | null
   current_file_name?: string | null
