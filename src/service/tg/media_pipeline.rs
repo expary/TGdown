@@ -33,6 +33,17 @@ static PROCESSED_COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(super) trait Journal: Sync {
     async fn begin(&self, batch: &[TgDownloadRecord], interval: u16) -> Result<bool>;
     async fn confirm(&self, batch: &[TgDownloadRecord]) -> Result<()>;
+
+    // A retry can start with the previous attempt's in-flight marker. The
+    // journal tracks the whole batch, and cleanup reads this working copy.
+    // Only normalize it after the send returned a complete set of receipts.
+    async fn confirm_delivery(&self, batch: &mut [TgDownloadRecord]) -> Result<()> {
+        for record in &mut *batch {
+            record.publish_in_progress = false;
+            record.error = None;
+        }
+        self.confirm(batch).await
+    }
 }
 
 pub(super) fn needs_primary(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
@@ -1054,7 +1065,7 @@ async fn publish_album(
                 chat_id,
                 chat_type,
                 &upload_items,
-                caption,
+                (rules.publish_mode != "forward").then_some(caption),
                 reply_to,
                 "document",
             )
@@ -1543,7 +1554,7 @@ async fn publish_primary(
                 let id = target.send(&[], title, None).await?[0];
                 root = Some(id);
                 record_cover(batch, id, 0, true);
-                journal.confirm(batch).await?;
+                journal.confirm_delivery(batch).await?;
             } else if covers.is_empty()
                 && mode == "cover_reply"
                 && media.iter().any(|m| m.media_type != "video")
@@ -1572,7 +1583,7 @@ async fn publish_primary(
                     }
                 }
                 record_cover(batch, id, done, done == covers.len());
-                journal.confirm(batch).await?;
+                journal.confirm_delivery(batch).await?;
             }
         }
     }
@@ -1582,7 +1593,11 @@ async fn publish_primary(
         .filter(|(_, record)| needs_primary(record, rules))
         .map(|(index, record)| prepared_for(media, record).map(|item| (index, item)))
         .collect::<Result<Vec<_>>>()?;
-    let limit = if mode == "album" { ALBUM_ITEM_LIMIT } else { 1 };
+    let limit = if matches!(mode, "album" | "forward") {
+        ALBUM_ITEM_LIMIT
+    } else {
+        1
+    };
     let groups = account_publish::compatible_album_ranges(&pending, |(_, item)| {
         account_publish::album_class(&item.media_type, media_send_mode(item, rules))
     });
@@ -1605,7 +1620,7 @@ async fn publish_primary(
             for (&(index, _), id) in chunk.iter().zip(ids) {
                 batch[index].published_message_ids.push(id);
             }
-            journal.confirm(batch).await?;
+            journal.confirm_delivery(batch).await?;
         }
     }
     if rules.cleanup_local_files {
@@ -1662,7 +1677,7 @@ async fn publish_previews(
                 let root = target.send(&[preview], caption, None).await?[0];
                 batch[index].preview_root_message_id = Some(root);
                 batch[index].preview_published = rules.preview_frame_count == 0;
-                journal.confirm(batch).await?;
+                journal.confirm_delivery(batch).await?;
                 root
             }
             _ => return Err(pipeline_error("预览回执异常，请核对预览目标群组")),
@@ -1702,7 +1717,7 @@ async fn publish_previews(
             let ids = target.send(chunk, "", Some(root)).await?;
             batch[index].preview_frames_sent += ids.len();
             batch[index].preview_published = batch[index].preview_frames_sent == total;
-            journal.confirm(batch).await?;
+            journal.confirm_delivery(batch).await?;
             remove_generated(chunk.iter().map(|m| m.processed_path.clone()).collect()).await;
         }
         if !batch[index].preview_published {
@@ -1711,6 +1726,31 @@ async fn publish_previews(
         }
     }
     Ok(true)
+}
+
+// The temporary source has already been verified by the downloader. Keep the
+// original filename, caption and bytes, independent of any legacy template edits.
+fn forward_media(task: &TgDownloadTask, batch: &[TgDownloadRecord]) -> Result<Vec<PreparedMedia>> {
+    batch
+        .iter()
+        .filter(|r| needs_primary(r, &task.rules))
+        .map(|record| {
+            if !record.forward_via_upload || record.media_type == "message" {
+                return Err(pipeline_error(
+                    "相册转发方式不一致，已停止发送，请核对来源消息",
+                ));
+            }
+            Ok(PreparedMedia {
+                message_id: record.message_id,
+                processed_path: super::stg_download::verified_source(task, record)?,
+                file_name: record.original_file_name.clone(),
+                media_type: record.media_type.clone(),
+                caption: record.caption.clone(),
+                checksum: None,
+                checksum_algorithm: None,
+            })
+        })
+        .collect()
 }
 
 pub(super) async fn process_and_publish(
@@ -1732,6 +1772,20 @@ pub(super) async fn process_and_publish(
         }
         if !primary {
             return Ok(true);
+        }
+        if batch
+            .iter()
+            .any(|r| r.forward_via_upload && needs_primary(r, rules))
+        {
+            let media = forward_media(task, batch)?;
+            let target = Destination {
+                publisher: &Publisher::Account,
+                account,
+                chat_id,
+                chat_type,
+                rules,
+            };
+            return publish_primary(&target, batch, &media, journal).await;
         }
         let ids = batch
             .iter()
@@ -1757,7 +1811,7 @@ pub(super) async fn process_and_publish(
         {
             record.published_message_ids.push(id);
         }
-        journal.confirm(batch).await?;
+        journal.confirm_delivery(batch).await?;
         return Ok(true);
     }
     if !primary && !preview && !batch.iter().any(|r| needs_processing(r, rules)) {
@@ -2151,6 +2205,116 @@ mod delivery_tests {
         std::fs::write(&path, b"fixture").unwrap();
         record.local_path = Some(path.to_string_lossy().into_owned());
         record
+    }
+
+    #[tokio::test]
+    async fn forward_upload_keeps_original_media_and_skips_confirmed_album_members() {
+        let dir = TempDir::new();
+        let mut task = filter_task();
+        task.rules.publish_mode = "forward".into();
+        task.rules.upload_mode = "account".into();
+        let mut batch: Vec<_> = (21..24)
+            .map(|id| {
+                let mut r = file_record(&dir, id, "image");
+                r.forward_via_upload = true;
+                r.caption = format!("原始说明 {id}");
+                r.original_file_name = format!("IMG_{id}.jpg");
+                r.size = Some(7);
+                r
+            })
+            .collect();
+        batch[0].local_path = None;
+        batch[0].published_message_ids = vec![30];
+        let media = forward_media(&task, &batch).unwrap();
+        assert_eq!(media.len(), 2);
+        assert_eq!(media[0].file_name, "IMG_22.jpg");
+        assert_eq!(media[1].caption, "原始说明 23");
+        assert_eq!(std::fs::read(&media[1].processed_path).unwrap(), b"fixture");
+        let pause = Checkpoints {
+            pause_after: Some(0),
+            ..Default::default()
+        };
+        assert!(!process_and_publish(&task, &mut batch, &pause)
+            .await
+            .unwrap());
+        assert!(pause.saved.lock().unwrap().is_empty());
+        batch[2].forward_via_upload = false;
+        assert!(forward_media(&task, &batch).is_err());
+        batch[2].forward_via_upload = true;
+        let (publisher, requests, handle) = mock_publisher(vec![album(31..33)]).await;
+        let target = Destination {
+            publisher: &publisher,
+            account: 2,
+            chat_id: "-123",
+            chat_type: "group",
+            rules: &task.rules,
+        };
+        let journal = Checkpoints::default();
+        assert!(publish_primary(&target, &mut batch, &media, &journal)
+            .await
+            .unwrap());
+        assert_eq!(journal.saved.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap()[0].0, "sendMediaGroup");
+        assert_eq!(batch[0].published_message_ids, [30]);
+        assert_eq!(batch[1].published_message_ids, [31]);
+        assert_eq!(batch[2].published_message_ids, [32]);
+        assert!(forward_media(&task, &batch).unwrap().is_empty());
+        assert!(process_and_publish(&task, &mut batch, &journal)
+            .await
+            .unwrap());
+        assert_eq!(journal.saved.lock().unwrap().len(), 1);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn retried_forward_album_clears_old_sending_flags_only_on_complete_receipts() {
+        let dir = TempDir::new();
+        let mut task = filter_task();
+        task.rules.publish_mode = "forward".into();
+        task.rules.upload_mode = "account".into();
+        let mut batch: Vec<_> = (1..=5)
+            .map(|id| {
+                let mut r = file_record(&dir, id, "video");
+                r.forward_via_upload = true;
+                r.publish_in_progress = true;
+                r.error = Some("FILE_PART_MISSING".into());
+                r
+            })
+            .collect();
+        let media = forward_media(&task, &batch).unwrap();
+        let (publisher, requests, handle) =
+            mock_publisher(vec![album(101..105), album(101..106)]).await;
+        let target = Destination {
+            publisher: &publisher,
+            account: 2,
+            chat_id: "-123",
+            chat_type: "group",
+            rules: &task.rules,
+        };
+        let journal = Checkpoints::default();
+        assert!(publish_primary(&target, &mut batch, &media, &journal)
+            .await
+            .is_err());
+        assert!(journal.saved.lock().unwrap().is_empty());
+        assert!(batch
+            .iter()
+            .all(|r| r.publish_in_progress && r.published_message_ids.is_empty()));
+        assert!(publish_primary(&target, &mut batch, &media, &journal)
+            .await
+            .unwrap());
+        for (index, record) in batch.iter().enumerate() {
+            assert_eq!(record.published_message_ids, [101 + index as i32]);
+            assert!(!record.publish_in_progress);
+            assert!(record.error.is_none());
+        }
+        let mut recovered = journal.saved.lock().unwrap()[0].clone();
+        assert_eq!(recovered, batch);
+        assert!(process_and_publish(&task, &mut recovered, &journal)
+            .await
+            .unwrap());
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        handle.abort();
     }
 
     #[tokio::test]

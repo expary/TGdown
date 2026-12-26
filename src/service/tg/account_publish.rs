@@ -5,9 +5,13 @@
 
 use crate::common::error::{Error, Result};
 use crate::model::tg::model::mtg_account::TgAccountModel;
-use crate::service::tg::login_pool;
 use crate::service::tg::transfer::{
-    acquire, current_scope, ProgressReader, TransferDirection, TransferScope,
+    acquire, current_scope, upload_chunk_concurrency, ProgressReader, TransferDirection,
+    TransferScope,
+};
+use crate::service::tg::{
+    login_pool,
+    task_chat::{self, TaskChat},
 };
 use grammers_client::media::{InputMedia, InputVideo, Uploaded};
 use grammers_client::message::InputMessage;
@@ -19,7 +23,13 @@ use std::time::Duration;
 use tokio::fs::File;
 use tokio::process::Command;
 
+mod album;
+mod upload;
+
 const ALBUM_LIMIT: usize = 10;
+// Match grammers 0.12 for small files, including any later album repair.
+const PART_BYTES: u64 = 512 * 1024;
+const BIG_FILE_SIZE: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AlbumClass {
@@ -99,7 +109,12 @@ fn target_peer_id(chat_id: &str, chat_type: &str) -> Result<PeerId> {
     Ok(peer_id)
 }
 
-async fn authorized_client(account_id: i64) -> Result<grammers_client::Client> {
+async fn authorized_client(
+    account_id: i64,
+) -> Result<(
+    grammers_client::Client,
+    std::sync::Arc<grammers_session::storages::SqliteSession>,
+)> {
     let cfg = TgAccountModel::get_login_config(account_id).await?;
     let entry = login_pool::get_or_create(account_id, cfg.api_id, &cfg.session_path).await?;
     let mut session = entry.lock().await;
@@ -116,25 +131,29 @@ async fn authorized_client(account_id: i64) -> Result<grammers_client::Client> {
     }
     let client = session.client.clone();
     session.touch();
-    Ok(client)
+    Ok((client, session.session.clone()))
 }
 
 async fn resolve_target(
     client: &grammers_client::Client,
+    session: &grammers_session::storages::SqliteSession,
     chat_id: &str,
     chat_type: &str,
 ) -> Result<PeerRef> {
     let peer_id = target_peer_id(chat_id, chat_type)?;
-    let peer = client
-        .resolve_peer(peer_id.to_ambient_ref())
+    let peer = task_chat::resolve(client, session, peer_id)
         .await
         .map_err(|error| {
             Error::Message(format!(
                 "无法解析发布目标群组；请确认上传账号已加入并有发言权限: {error}"
             ))
         })?;
-    if peer.id() != peer_id {
-        return Err(Error::Message("解析到的发布目标群组不匹配".into()));
+    // A queued upload may resume after the sender has lost posting rights.
+    if task_chat::Access::from_peer(&peer)
+        .map_err(|e| Error::Message(e.into()))?
+        .read_only
+    {
+        return Err(Error::Message(task_chat::NO_SEND.into()));
     }
     peer.to_ref()
         .await
@@ -142,30 +161,52 @@ async fn resolve_target(
         .ok_or_else(|| Error::Message("无法取得发布目标群组 access hash".into()))
 }
 
-fn input_media(media: InputMedia, caption: &str, reply_to: Option<i32>) -> InputMedia {
-    media.caption(caption.to_string()).reply_to(reply_to)
+struct ItemUpload {
+    uploaded: Uploaded,
+    scope: Option<TransferScope>,
+    file: File,
+    metadata: std::fs::Metadata,
 }
 
 async fn upload_item_file(
     client: &grammers_client::Client,
     item: &AccountUploadItem,
-) -> Result<(Uploaded, Option<TransferScope>)> {
+) -> Result<ItemUpload> {
     let path = Path::new(&item.path);
-    let file = File::open(path).await.map_err(account_error)?;
-    let size = file.metadata().await.map_err(account_error)?.len() as usize;
+    let mut file = File::open(path).await.map_err(account_error)?;
+    let metadata = file.metadata().await.map_err(account_error)?;
+    let size = usize::try_from(metadata.len()).map_err(account_error)?;
     let scope = current_scope(TransferDirection::Upload, Some(size as u64));
     if let Some(scope) = &scope {
         scope.start();
     }
-    let mut file = ProgressReader::new(file, scope.as_ref().map(TransferScope::handle));
-    // `upload_file` uses the processed path's basename. The template's rendered
-    // name is the user-facing Telegram filename, so pass it explicitly.
-    let uploaded = client
-        .upload_stream(&mut file, size, item.file_name.clone())
-        .await
-        .map_err(account_error)?;
+    let progress = scope.as_ref().map(TransferScope::handle);
+    // Use the rendered name, not the processed path's basename.
+    let uploaded = if size > BIG_FILE_SIZE {
+        upload::upload_big(
+            client,
+            &mut file,
+            size,
+            item.file_name.clone(),
+            progress,
+            upload_chunk_concurrency(),
+        )
+        .await?
+    } else {
+        // grammers calculates the ordered MD5 required for small uploads.
+        let mut reader = ProgressReader::new(&mut file, progress);
+        client
+            .upload_stream(&mut reader, size, item.file_name.clone())
+            .await
+            .map_err(account_error)?
+    };
     // The caller owns the scope until Telegram confirms the message or album.
-    Ok((uploaded, scope))
+    Ok(ItemUpload {
+        uploaded,
+        scope,
+        file,
+        metadata,
+    })
 }
 
 fn video_mime_type(file_name: &str) -> &'static str {
@@ -241,36 +282,6 @@ async fn probe_video_metadata(path: &Path) -> Result<(Duration, i32, i32)> {
     Ok((Duration::from_secs_f64(duration_seconds), width, height))
 }
 
-async fn upload_input_media(
-    client: &grammers_client::Client,
-    item: &AccountUploadItem,
-    caption: &str,
-    reply_to: Option<i32>,
-    send_mode: &str,
-) -> Result<(InputMedia, Option<TransferScope>)> {
-    let send_mode = effective_send_mode(item, send_mode);
-    let (uploaded, scope) = upload_item_file(client, item).await?;
-    let media = if item.media_type == "image" && send_mode == "photo" {
-        InputMedia::new().photo(uploaded)
-    } else if item.media_type == "video" && send_mode == "video" {
-        let (duration, width, height) = probe_video_metadata(Path::new(&item.path)).await?;
-        let thumb = upload_video_thumbnail(client, item).await?;
-        InputMedia::new().media(
-            InputVideo::new(uploaded)
-                .mime_type(video_mime_type(&item.file_name))
-                .thumb(thumb)
-                .duration(duration)
-                .size(width, height)
-                .supports_streaming(true),
-        )
-    } else {
-        InputMedia::new()
-            .caption(caption.to_string())
-            .document(uploaded)
-    };
-    Ok((input_media(media, caption, reply_to), scope))
-}
-
 async fn upload_video_thumbnail(
     client: &grammers_client::Client,
     item: &AccountUploadItem,
@@ -323,8 +334,8 @@ pub async fn send_account_text(
     text: &str,
     reply_to: Option<i32>,
 ) -> Result<i32> {
-    let client = authorized_client(account_id).await?;
-    let peer = resolve_target(&client, chat_id, chat_type).await?;
+    let (client, session) = authorized_client(account_id).await?;
+    let peer = resolve_target(&client, &session, chat_id, chat_type).await?;
     let message = client
         .send_message(
             peer,
@@ -347,10 +358,14 @@ pub async fn send_account_one(
     send_mode: &str,
 ) -> Result<i32> {
     let _permit = acquire(account_id).await?;
-    let client = authorized_client(account_id).await?;
-    let peer = resolve_target(&client, chat_id, chat_type).await?;
+    let (client, session) = authorized_client(account_id).await?;
+    let peer = resolve_target(&client, &session, chat_id, chat_type).await?;
     let send_mode = effective_send_mode(item, send_mode);
-    let (uploaded, _scope) = upload_item_file(&client, item).await?;
+    let ItemUpload {
+        uploaded,
+        scope: _scope,
+        ..
+    } = upload_item_file(&client, item).await?;
     let message = if item.media_type == "image" && send_mode == "photo" {
         client
             .send_message(
@@ -400,7 +415,7 @@ pub(super) async fn send_account_album(
     chat_id: &str,
     chat_type: &str,
     items: &[AccountUploadItem],
-    caption: &str,
+    caption: Option<&str>,
     reply_to: Option<i32>,
     send_mode: &str,
 ) -> Result<Vec<i32>> {
@@ -419,15 +434,48 @@ pub(super) async fn send_account_album(
         return Err(Error::bad_request("相册包含不兼容的媒体发送类型"));
     }
     let _permit = acquire(account_id).await?;
-    let client = authorized_client(account_id).await?;
-    let peer = resolve_target(&client, chat_id, chat_type).await?;
+    let (client, session) = authorized_client(account_id).await?;
+    let peer = resolve_target(&client, &session, chat_id, chat_type).await?;
     let mut medias = Vec::with_capacity(items.len());
     let mut scopes = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let item_caption = if index == 0 { caption } else { "" };
-        let (media, scope) =
-            upload_input_media(&client, item, item_caption, reply_to, send_mode).await?;
-        medias.push(media);
+        // Re-uploaded forwards keep each original caption. Regular album
+        // templates provide a single explicit caption for the first item.
+        let item_caption = match caption {
+            Some(first) if index == 0 => first,
+            Some(_) => "",
+            None => &item.caption,
+        };
+        // Resolve temporary parts before starting the next file. Only the
+        // send_album call below can publish a message.
+        let position = index + 1;
+        let started = std::time::Instant::now();
+        let (media, scope) = album::prepare(&client, peer, item, send_mode)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    position,
+                    count = items.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Telegram 相册文件准备失败，未提交本组"
+                );
+                Error::Message(format!(
+                    "相册第 {position}/{} 个文件准备失败，本组尚未发送。{error}",
+                    items.len()
+                ))
+            })?;
+        tracing::info!(
+            position,
+            count = items.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Telegram 已确认相册文件，等待整组发送"
+        );
+        medias.push(
+            InputMedia::new()
+                .media(media)
+                .caption(item_caption)
+                .reply_to(reply_to),
+        );
         scopes.push(scope);
     }
     let sent = client
@@ -461,6 +509,22 @@ pub(super) fn checked_receipts(
     Ok(ids.into_iter().flatten().collect())
 }
 
+fn forward_error(error: grammers_mtsender::InvocationError) -> Error {
+    if error.is("CHAT_FORWARDS_RESTRICTED") {
+        Error::Message(task_chat::PROTECTED.into())
+    } else if error.is("CHAT_WRITE_FORBIDDEN")
+        || error.is("CHAT_SEND_*")
+        || error.is("CHAT_ADMIN_REQUIRED")
+        || error.is("USER_BANNED_IN_CHANNEL")
+    {
+        Error::Message(task_chat::NO_SEND.into())
+    } else {
+        Error::Message(format!(
+            "Telegram 转发失败，重试前请核对目标群回执。{error}"
+        ))
+    }
+}
+
 /// Forward source messages without downloading or re-uploading their media.
 pub async fn forward_account_messages(
     account_id: i64,
@@ -473,13 +537,29 @@ pub async fn forward_account_messages(
     if message_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let client = authorized_client(account_id).await?;
-    let source = resolve_target(&client, source_chat_id, source_chat_type).await?;
-    let destination = resolve_target(&client, destination_chat_id, destination_chat_type).await?;
-    let forwarded = client
-        .forward_messages(destination, message_ids, source)
+    let source = TaskChat::load(
+        account_id,
+        target_peer_id(source_chat_id, source_chat_type)?,
+    )
+    .await
+    .map_err(|reason| Error::Message(format!("转发账号无法读取来源会话。{reason}")))?;
+    if source.access.protected {
+        return Err(Error::Message(task_chat::PROTECTED.into()));
+    }
+    let destination = TaskChat::load(
+        account_id,
+        target_peer_id(destination_chat_id, destination_chat_type)?,
+    )
+    .await
+    .map_err(|reason| Error::Message(format!("无法读取转发目标。{reason}")))?;
+    if destination.access.read_only {
+        return Err(Error::Message(task_chat::NO_SEND.into()));
+    }
+    let forwarded = source
+        .client
+        .forward_messages(destination.peer, message_ids, source.peer)
         .await
-        .map_err(account_error)?;
+        .map_err(forward_error)?;
     checked_receipts(
         message_ids.len(),
         forwarded

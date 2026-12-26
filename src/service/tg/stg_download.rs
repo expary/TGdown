@@ -7,10 +7,10 @@ use crate::model::tg::model::mtg_download_template::TgDownloadTemplateModel;
 use crate::model::tg::model::mtg_keyword_library::TgKeywordLibraryModel;
 use crate::service::prelude::*;
 use crate::service::tg::download_scheduler::{DownloadScheduler, Reservation};
-use crate::service::tg::login_pool;
 use crate::service::tg::media_pipeline;
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary, needs_processing, Journal};
 use crate::service::tg::transfer::{self, TransferDirection, TransferScope};
+use crate::service::tg::{login_pool, task_chat};
 use futures::{stream::FuturesUnordered, StreamExt};
 use grammers_client::media::Media;
 use grammers_mtsender::InvocationError;
@@ -26,7 +26,12 @@ use std::sync::{
 use tokio::sync::Mutex;
 use validator::Validate;
 
+mod forward;
+mod resources;
+pub use resources::task_resources;
+
 struct DownloadTaskState {
+    resources: Arc<resources::ResourceCache>,
     write_lock: Arc<Mutex<()>>,
     task: TgDownloadTask,
     // Records are append-only. Rebuild this transient index on restore.
@@ -88,6 +93,29 @@ fn seed_cursor(latest: Option<i32>) -> Option<i32> {
     Some(latest.unwrap_or(0))
 }
 
+const INCOMPLETE_DELIVERY: &str = "发布回执不完整，保留整组文件，请先核对目标群组";
+
+// Older builds could reject cleanup after a successful manual retry because
+// the batch copy still carried the old in-flight marker. Only revise the
+// diagnostic when every attempted forward has a distinct durable receipt.
+fn confirmed_forward_retry(records: &[TgDownloadRecord]) -> bool {
+    let mut receipts = HashSet::new();
+    for record in records {
+        if record.publish_in_progress || record.error.is_some() {
+            return false;
+        }
+        match (
+            record.status.as_str(),
+            record.published_message_ids.as_slice(),
+        ) {
+            ("pending", []) if record.forward_via_upload => (),
+            ("downloaded" | "skipped", &[id]) if id > 0 && receipts.insert(id) => (),
+            _ => return false,
+        }
+    }
+    !receipts.is_empty()
+}
+
 fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[TgDownloadRecord]) {
     task.current_message_id = None;
     task.current_file_name = None;
@@ -99,8 +127,17 @@ fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[T
                 && (needs_primary(record, &task.rules) || needs_preview(record, &task.rules)))
     });
     if sending && (interrupted || pending) {
+        // Keep the actionable diagnosis on restore. A missing upload part is
+        // not a receipt, and the task must remain stopped until manual review.
+        let missing_part = task.status == "error"
+            && task
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("FILE_PART_MISSING"));
         task.status = "error".into();
-        let message = if task.rules.publish_mode == "forward" {
+        let message = if missing_part {
+            "Telegram 合并上传文件时缺少分块（FILE_PART_MISSING），请核对目标群后手动重试。详见消息明细"
+        } else if task.rules.publish_mode == "forward" {
             "转发进度未完成，请先核对转发目标，再手动继续"
         } else {
             "发布或预览进度未完成，请先核对目标群组，再手动继续"
@@ -108,6 +145,13 @@ fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[T
         task.error = Some(message.into());
     } else if pause_requested || task.status == "pausing" {
         task.status = "paused".into();
+    } else if task.status == "error"
+        && task.rules.publish_mode == "forward"
+        && !task.rules.preview_enabled
+        && task.error.as_deref() == Some(INCOMPLETE_DELIVERY)
+        && confirmed_forward_retry(records)
+    {
+        task.error = Some("已发送的消息回执已保存，任务在清理文件时停止。点击「重试」会跳过已确认的消息，继续处理剩余任务。".into());
     } else if interrupted {
         task.status = restored_task_status(&task.status, &task.rules.publish_mode).into();
     }
@@ -115,6 +159,16 @@ fn restore_status(task: &mut TgDownloadTask, pause_requested: bool, records: &[T
 
 fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
     let mut task = snapshot.task;
+    // Older versions rejected noforwards before scanning any files. Keep the
+    // failed task stopped and let its owner explicitly retry with the new route.
+    if task.status == "error"
+        && task.rules.publish_mode == "forward"
+        && snapshot.records.is_empty()
+        && task.error.as_deref()
+            == Some("来源群或消息已开启内容保护，不能转发或下载。请联系来源管理员确认权限。")
+    {
+        task.error = Some("上次因来源限制直接转发而停止，尚未发送。点击「重试」可重新扫描并下载媒体，再上传到目标群。".into());
+    }
     if task.upload_mode.is_empty() {
         task.upload_mode = if task.bot_id.is_some() {
             "bot".into()
@@ -153,6 +207,7 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
         .unwrap_or(0)
         .saturating_add(1);
     DownloadTaskState {
+        resources: Arc::default(),
         write_lock: Arc::default(),
         task,
         record_positions: records
@@ -341,8 +396,9 @@ fn media_directory(base: &std::path::Path, identity: Option<TgMediaIdentity>) ->
 }
 
 fn cleanup_enabled(rules: &TgTemplateRules) -> bool {
-    // A preview clip or a plain local download is not a replacement for the original.
-    rules.cleanup_local_files && !matches!(rules.publish_mode.as_str(), "none" | "forward")
+    // A forwarding task owns only its temporary re-upload files. Never
+    // remove another task's cached source, even if that file is identical.
+    rules.publish_mode == "forward" || (rules.cleanup_local_files && rules.publish_mode != "none")
 }
 
 pub(super) fn file_complete(path: &std::path::Path, size: Option<u64>) -> bool {
@@ -405,21 +461,34 @@ fn has_cleanup_receipt(rules: &TgTemplateRules, record: &TgDownloadRecord) -> bo
         || (record.preview_published && record.preview_root_message_id.is_some_and(|id| id > 0))
 }
 
+fn pending_forward_download(task: &TgDownloadTask, record: &TgDownloadRecord) -> bool {
+    task.rules.publish_mode == "forward" && record.forward_via_upload && transfer_pending(record)
+}
+
 fn needs_batch(task: &TgDownloadTask, record: &TgDownloadRecord) -> bool {
+    if pending_forward_download(task, record) {
+        return true;
+    }
     let rules = &task.rules;
     matches!(record.status.as_str(), "downloaded" | "skipped")
         && (needs_primary(record, rules)
             || needs_preview(record, rules)
             || needs_processing(record, rules)
             || (cleanup_enabled(rules)
+                && (rules.publish_mode != "forward" || record.forward_via_upload)
                 && has_cleanup_receipt(rules, record)
                 && owned_paths(task, record).next().is_some()))
 }
 
-fn publish_batches(
-    task: &TgDownloadTask,
-    records: &[TgDownloadRecord],
-) -> Vec<Vec<TgDownloadRecord>> {
+// Record positions are append-only while a worker holds the task. Keep just
+// indices here and read fresh metadata after each album finishes downloading.
+#[derive(Default)]
+struct BatchPlan {
+    members: Vec<usize>,
+    downloads: Vec<usize>,
+}
+
+fn plan_batches(task: &TgDownloadTask, records: &[TgDownloadRecord]) -> Vec<BatchPlan> {
     let rules = &task.rules;
     // Keep the entire album (and its original position) when only one member
     // remains pending. Do not copy completed albums, captions or file paths.
@@ -432,12 +501,13 @@ fn publish_batches(
             .filter_map(|r| r.grouped_id)
             .collect()
     };
-    let mut batches = Vec::<Vec<TgDownloadRecord>>::new();
+    let mut batches = Vec::<BatchPlan>::new();
     let mut grouped = HashMap::new();
-    for record in records
-        .iter()
-        .filter(|r| matches!(r.status.as_str(), "downloaded" | "skipped"))
-    {
+    for (position, record) in records.iter().enumerate() {
+        let download = pending_forward_download(task, record);
+        if !download && !matches!(record.status.as_str(), "downloaded" | "skipped") {
+            continue;
+        }
         let index = if let Some(group) = record.grouped_id.filter(|_| rules.group_mode != "message")
         {
             if !selected_groups.contains(&group) {
@@ -451,11 +521,30 @@ fn publish_batches(
             batches.len()
         };
         if index == batches.len() {
-            batches.push(Vec::new());
+            batches.push(BatchPlan::default());
         }
-        batches[index].push(record.clone());
+        batches[index].members.push(position);
+        if download {
+            batches[index].downloads.push(position);
+        }
     }
     batches
+}
+
+#[cfg(test)]
+fn publish_batches(
+    task: &TgDownloadTask,
+    records: &[TgDownloadRecord],
+) -> Vec<Vec<TgDownloadRecord>> {
+    plan_batches(task, records)
+        .into_iter()
+        .map(|plan| {
+            plan.members
+                .into_iter()
+                .map(|i| records[i].clone())
+                .collect()
+        })
+        .collect()
 }
 
 fn owned_paths(task: &TgDownloadTask, record: &TgDownloadRecord) -> impl Iterator<Item = PathBuf> {
@@ -486,22 +575,37 @@ async fn cleanup_batch(
     records: &mut [TgDownloadRecord],
     journal: &impl Journal,
 ) -> Result<()> {
-    if !cleanup_enabled(&task.rules) {
+    if !cleanup_enabled(&task.rules)
+        || (task.rules.publish_mode == "forward" && !records.iter().any(|r| r.forward_via_upload))
+    {
         return Ok(());
     }
     if records.iter().any(|r| {
         r.publish_in_progress || needs_primary(r, &task.rules) || needs_preview(r, &task.rules)
     }) {
-        return Err(Error::Message(
-            "发布回执不完整，保留整组文件，请先核对目标群组".into(),
-        ));
+        tracing::warn!(
+            count = records.len(),
+            sending = records.iter().filter(|r| r.publish_in_progress).count(),
+            missing = records
+                .iter()
+                .filter(|r| needs_primary(r, &task.rules))
+                .count(),
+            preview = records
+                .iter()
+                .filter(|r| needs_preview(r, &task.rules))
+                .count(),
+            "发布状态未确认，已保留整组文件"
+        );
+        return Err(Error::Message(INCOMPLETE_DELIVERY.into()));
     }
     // Also re-checkpoint when resuming after a failed save. In-memory receipts
     // may be newer than the last committed snapshot in that case.
     journal.confirm(records).await?;
     let mut removed = false;
     for record in records.iter_mut() {
-        if !has_cleanup_receipt(&task.rules, record) {
+        if (task.rules.publish_mode == "forward" && !record.forward_via_upload)
+            || !has_cleanup_receipt(&task.rules, record)
+        {
             continue;
         }
         for path in owned_paths(task, record) {
@@ -543,6 +647,7 @@ fn merge_batch(
         if !seen.insert(record.message_id)
             || current.record_id != record.record_id
             || current.message_id != record.message_id
+            || current.forward_via_upload != record.forward_via_upload
             || current.source_media != record.source_media
             || current.media_type != record.media_type
             || current.grouped_id != record.grouped_id
@@ -628,14 +733,47 @@ async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
         if state.pause_requested {
             return Ok(());
         }
-        publish_batches(task, &state.records)
+        plan_batches(task, &state.records)
     };
     let journal = TaskJournal(id);
-    for mut batch in batches {
+    for plan in batches {
         if !is_running(id).await {
             break;
         }
-        let result = media_pipeline::process_and_publish(task, &mut batch, &journal).await;
+        // Forwarded videos can be gigabytes each. Never wait for the entire
+        // history window before delivering and cleaning up the first album.
+        if !plan.downloads.is_empty() {
+            download_positions(task, plan.downloads).await?;
+        }
+        let mut batch = {
+            let tasks = DOWNLOAD_TASKS.lock().await;
+            let state = tasks
+                .get(&id)
+                .ok_or_else(|| Error::not_found("下载任务不存在"))?;
+            if state.pause_requested || !state.running {
+                break;
+            }
+            plan.members
+                .into_iter()
+                .map(|pos| state.records[pos].clone())
+                .collect::<Vec<_>>()
+        };
+        if batch.iter().any(transfer_pending) {
+            return Err(Error::Message(
+                "本组仍有未下载的媒体，已保留进度并停止发送".into(),
+            ));
+        }
+        let result = async {
+            if task.rules.publish_mode == "forward"
+                && batch
+                    .iter()
+                    .any(|r| r.forward_via_upload && needs_primary(r, &task.rules))
+            {
+                forward::check_batch(task, &batch).await?;
+            }
+            media_pipeline::process_and_publish(task, &mut batch, &journal).await
+        }
+        .await;
         match result {
             Ok(false) => break,
             Ok(true) => cleanup_batch(task, &mut batch, &journal).await?,
@@ -837,7 +975,10 @@ fn append_scan_group(
     group: Vec<TgMediaItem>,
     backfill_limit: Option<std::num::NonZeroU16>,
 ) -> Result<()> {
-    let matched = filter_task_group(task, group);
+    let mut matched = filter_task_group(task, group);
+    if task.rules.publish_mode == "forward" {
+        forward::group_transport(&mut matched);
+    }
     if let Some(limit) = backfill_limit {
         if selected.len() + matched.len() > usize::from(limit.get()) {
             return Err(Error::bad_request(format!(
@@ -876,7 +1017,7 @@ async fn scan_batch(
     let ascending = scan_ascending(&arg)?;
     let cfg = TgAccountModel::get_login_config(arg.account_id).await?;
     let entry = login_pool::get_or_create(arg.account_id, cfg.api_id, &cfg.session_path).await?;
-    let client = {
+    let (client, session) = {
         let sess = entry.lock().await;
         if !sess
             .client
@@ -886,13 +1027,19 @@ async fn scan_batch(
         {
             return Err(Error::bad_request("该账号尚未登录"));
         }
-        sess.client.clone()
+        (sess.client.clone(), sess.session.clone())
     };
     let peer_id = peer_ref(arg.peer_id, &arg.chat_type)?;
-    let peer = client
-        .resolve_peer(peer_id.to_ambient_ref())
+    let peer = task_chat::resolve(&client, &session, peer_id)
         .await
         .map_err(|e| Error::Message(format!("解析群组失败: {e}")))?;
+    // noforwards concerns the direct forward RPC. The reader still needs an
+    // accessible attachment and a successful file read for each upload.
+    let forwarding = task.is_some_and(|t| t.rules.publish_mode == "forward");
+    let source_restricted = forwarding
+        && task_chat::Access::from_peer(&peer)
+            .map_err(|e| Error::Message(e.into()))?
+            .protected;
     let peer_ref = peer
         .to_ref()
         .await
@@ -1015,6 +1162,8 @@ async fn scan_batch(
                 None => continue,
             };
         let item = TgMediaItem {
+            direct_forward_restricted: source_restricted
+                || (forwarding && task_chat::message_protected(&message.raw)),
             message_id: message.id(),
             source_media,
             file_name,
@@ -1217,7 +1366,7 @@ async fn download_impl(
     normalized_order(arg.order.as_deref(), arg.reverse)?;
     let cfg = TgAccountModel::get_login_config(arg.account_id).await?;
     let entry = login_pool::get_or_create(arg.account_id, cfg.api_id, &cfg.session_path).await?;
-    let client = {
+    let (client, session) = {
         let sess = entry.lock().await;
         if !sess
             .client
@@ -1227,12 +1376,11 @@ async fn download_impl(
         {
             return Err(Error::bad_request("该账号尚未登录"));
         }
-        sess.client.clone()
+        (sess.client.clone(), sess.session.clone())
     };
     let peer_id = peer_ref(arg.peer_id, &arg.chat_type)?;
     let requested_peer = peer_id;
-    let peer = client
-        .resolve_peer(peer_id.to_ambient_ref())
+    let peer = task_chat::resolve(&client, &session, peer_id)
         .await
         .map_err(|e| Error::Message(format!("解析群组失败: {e}")))?;
     let peer_ref = peer
@@ -1322,6 +1470,7 @@ async fn download_impl(
         transfer::finish_download(&tmp).await;
     }
     Ok(Some(TgMediaItem {
+        direct_forward_restricted: false,
         message_id: message.id(),
         source_media: Some(identity),
         file_name: path.to_string_lossy().into(),
@@ -1336,17 +1485,32 @@ async fn download_impl(
 }
 
 pub async fn list_tasks() -> impl IntoResponse {
-    let mut tasks = DOWNLOAD_TASKS
+    let snapshots = DOWNLOAD_TASKS
         .lock()
         .await
         .values()
-        .map(|state| state.task.clone())
+        .map(|state| (state.task.clone(), state.records.clone()))
         .collect::<Vec<_>>();
-    for task in &mut tasks {
-        task.transfer_progress = transfer::progress(task.task_id);
-    }
-    tasks.sort_by(|left, right| right.created_at.cmp(&left.created_at));
-    ApiResponse::ok(TgDownloadTaskList { list: tasks })
+    // Forward-only tasks mark matched messages as downloaded before sending.
+    // Only confirmed receipts count towards the dashboard's forwarding progress.
+    let mut list = snapshots
+        .into_iter()
+        .map(|(mut task, records)| {
+            task.transfer_progress = transfer::progress(task.task_id);
+            let forwarded_count = (task.rules.publish_mode == "forward").then(|| {
+                records
+                    .iter()
+                    .filter(|item| item.published_message_ids.iter().any(|id| *id > 0))
+                    .count()
+            });
+            ListedDownloadTask {
+                task,
+                forwarded_count,
+            }
+        })
+        .collect::<Vec<_>>();
+    list.sort_by(|left, right| right.task.created_at.cmp(&left.task.created_at));
+    ApiResponse::ok(TgDownloadTaskList { list })
 }
 
 pub async fn create_task(VJson(arg): VJson<TgDownloadTaskCreate>) -> impl IntoResponse {
@@ -1545,6 +1709,7 @@ async fn create_task_impl(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
     DOWNLOAD_TASKS.lock().await.insert(
         task_id,
         DownloadTaskState {
+            resources: Arc::default(),
             write_lock: Arc::default(),
             task: task.clone(),
             record_positions: HashMap::new(),
@@ -1697,7 +1862,11 @@ fn skip_own_forwards(state: &DownloadTaskState, items: &mut Vec<TgMediaItem>) {
     if items.is_empty()
         || !task.monitor
         || task.rules.publish_mode != "forward"
-        || task.target_chat_id.as_deref().and_then(|id| id.parse().ok()) != Some(task.peer_id)
+        || task
+            .target_chat_id
+            .as_deref()
+            .and_then(|id| id.parse().ok())
+            != Some(task.peer_id)
     {
         return;
     }
@@ -1716,6 +1885,7 @@ fn stage_downloads(
     state: &mut DownloadTaskState,
     mut items: Vec<TgMediaItem>,
     scanned_through: Option<i32>,
+    via_upload: bool,
 ) -> Result<Vec<usize>> {
     if state.pending_scan_through.is_some() && !items.is_empty() {
         return Err(Error::Message("上一批下载尚未完成，已保留原进度".into()));
@@ -1740,6 +1910,8 @@ fn stage_downloads(
                 .insert(item.message_id, records.len());
             records.push(TgDownloadRecord {
                 record_id,
+                forward_via_upload: (via_upload || item.direct_forward_restricted)
+                    && item.media_type != "message",
                 message_id: item.message_id,
                 source_media: item.source_media,
                 file_name: item.file_name.clone(),
@@ -1780,11 +1952,18 @@ fn stage_downloads(
         .collect::<Vec<_>>();
     if state.task.rules.publish_mode == "forward" && !positions.is_empty() {
         let records = Arc::make_mut(&mut state.records);
-        for position in positions.drain(..) {
-            records[position].status = "downloaded".into();
-            records[position].error = None;
+        positions.retain(|&position| {
+            let record = &mut records[position];
+            if record.forward_via_upload {
+                return true;
+            }
+            // Preserve the legacy direct-forward staging marker. The dashboard
+            // uses the per-record route and confirmed receipts, never this marker.
+            record.status = "downloaded".into();
+            record.error = None;
             state.task.downloaded_count += 1;
-        }
+            false
+        });
     }
     Ok(positions)
 }
@@ -1848,6 +2027,24 @@ where
     first_error.map_or(Ok(()), Err)
 }
 
+async fn download_positions(task: &TgDownloadTask, positions: Vec<usize>) -> Result<()> {
+    let task_id = task.task_id;
+    let owner = cleanup_enabled(&task.rules).then_some(task_id);
+    let base = source_directory(task.account_id, task.peer_id, owner);
+    let concurrency = if crate::config::APPCOFIG.workers.tg_sequential_downloads {
+        1
+    } else {
+        transfer::download_concurrency()
+    };
+    run_bounded_operations(
+        positions,
+        concurrency,
+        || async { Ok(is_running(task_id).await) },
+        |position| download_task_item(task, &base, position),
+    )
+    .await
+}
+
 async fn download_task_item(
     task: &TgDownloadTask,
     base: &std::path::Path,
@@ -1870,7 +2067,7 @@ async fn download_task_item(
         record.clone()
     };
     let output_path = record_path(base, &expected);
-    if file_complete(&output_path, expected.size) {
+    if !expected.forward_via_upload && file_complete(&output_path, expected.size) {
         {
             let mut tasks = DOWNLOAD_TASKS.lock().await;
             if let Some(state) = tasks.get_mut(&task_id) {
@@ -2007,6 +2204,9 @@ async fn run_task_once(task_id: i64, reservation: Reservation) {
                 }
             }
         }
+        // Resolve permissions outside all registry and persistence locks. A
+        // resumed batch keeps its recorded transport, even after a settings change.
+        let via_upload = forward::plan(&task, &items).await?;
         let positions = {
             let _guard = lock_task(task_id).await?;
             let (positions, checkpoint) = {
@@ -2015,7 +2215,8 @@ async fn run_task_once(task_id: i64, reservation: Reservation) {
                     .get_mut(&task_id)
                     .ok_or_else(|| Error::not_found("下载任务不存在"))?;
                 let new_selection = !items.is_empty();
-                let positions = stage_downloads(state, items, scanned_through_message_id)?;
+                let positions =
+                    stage_downloads(state, items, scanned_through_message_id, via_upload)?;
                 let checkpoint = (new_selection || !positions.is_empty()).then(|| state.snapshot());
                 (positions, checkpoint)
             };
@@ -2024,20 +2225,9 @@ async fn run_task_once(task_id: i64, reservation: Reservation) {
             }
             positions
         };
-        let owner = cleanup_enabled(&task.rules).then_some(task_id);
-        let base = source_directory(task.account_id, task.peer_id, owner);
-        let concurrency = if crate::config::APPCOFIG.workers.tg_sequential_downloads {
-            1
-        } else {
-            transfer::download_concurrency()
-        };
-        run_bounded_operations(
-            positions,
-            concurrency,
-            || async { Ok(is_running(task_id).await) },
-            |position| download_task_item(&task, &base, position),
-        )
-        .await?;
+        if task.rules.publish_mode != "forward" {
+            download_positions(&task, positions).await?;
+        }
         publish_pending(&task).await?;
         Ok::<Option<i32>, Error>(scanned_through_message_id)
     }
@@ -2132,10 +2322,23 @@ fn apply_completion(state: &mut DownloadTaskState, snapshot: DownloadSnapshot, s
 // window, including the initial history scan, never the older monitor history.
 fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> Result<()> {
     let task = &snapshot.task;
+    let previous = snapshot.last_scanned_message_id.unwrap_or(0);
     if task.rules.publish_mode == "forward" {
+        // Direct forwarding never has local files. Keep the cursor pinned if a
+        // temporary upload has no final receipt, even after local cleanup.
+        if let Some(record) = snapshot.records.iter().find(|r| {
+            r.forward_via_upload
+                && r.message_id > previous
+                && r.message_id <= through
+                && !has_cleanup_receipt(&task.rules, r)
+        }) {
+            return Err(Error::Message(format!(
+                "消息 {} 尚未收到上传回执，已保留进度",
+                record.message_id
+            )));
+        }
         return Ok(());
     }
-    let previous = snapshot.last_scanned_message_id.unwrap_or(0);
     let cleanup = cleanup_enabled(&task.rules);
     for record in snapshot.records.iter() {
         if record.message_id <= previous
@@ -2463,6 +2666,7 @@ pub(super) mod tests {
     ) -> TgDownloadRecord {
         TgDownloadRecord {
             record_id: message_id as u64,
+            forward_via_upload: false,
             message_id,
             source_media: None,
             file_name: format!("{message_id}.bin"),
@@ -2543,8 +2747,9 @@ pub(super) mod tests {
         }
     }
 
-    fn media_item(message_id: i32, caption: &str) -> TgMediaItem {
+    pub(super) fn media_item(message_id: i32, caption: &str) -> TgMediaItem {
         TgMediaItem {
+            direct_forward_restricted: false,
             message_id,
             source_media: None,
             file_name: format!("{message_id}.mp4"),
@@ -2692,6 +2897,7 @@ pub(super) mod tests {
             created_at: "now".into(),
         };
         let make_item = |media_type: &str, caption: &str| TgMediaItem {
+            direct_forward_restricted: false,
             message_id: 1,
             source_media: None,
             file_name: "clip.mp4".into(),
@@ -2769,6 +2975,28 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn missing_part_diagnosis_survives_restart_without_scheduling_a_resend() {
+        let mut snapshot = running_state().snapshot();
+        snapshot.task.status = "error".into();
+        snapshot.task.rules.publish_mode = "forward".into();
+        let detail = "FILE_PART_MISSING caused by messages.uploadMedia (value: 962)";
+        snapshot.task.error = Some(detail.into());
+        let mut record = download_record(21, None, "video", vec![]);
+        record.forward_via_upload = true;
+        record.publish_in_progress = true;
+        record.error = Some(detail.into());
+        snapshot.records = Arc::new(vec![record.clone()]);
+        for _ in 0..2 {
+            let state = super::restore_snapshot(snapshot);
+            assert!(!super::can_start(&state));
+            assert_eq!(state.task.status, "error");
+            assert!(state.task.error.as_deref().unwrap().contains("缺少分块"));
+            assert_eq!(state.records[0], record);
+            snapshot = state.snapshot();
+        }
+    }
+
+    #[test]
     fn restored_monitor_blocks_uncertain_sends_and_keeps_confirmed_receipts() {
         for (preview, in_flight, blocked) in [
             (false, false, false),
@@ -2808,6 +3036,7 @@ pub(super) mod tests {
         task.status = "running".into();
         super::DownloadTaskState {
             task,
+            resources: Arc::default(),
             write_lock: Default::default(),
             records: Default::default(),
             next_record_id: 1,
@@ -3232,7 +3461,7 @@ pub(super) mod tests {
             item.grouped_id = Some(789);
         }
         assert_eq!(
-            super::stage_downloads(&mut state, items, Some(25)).unwrap(),
+            super::stage_downloads(&mut state, items, Some(25), false).unwrap(),
             [0, 1]
         );
         assert_eq!(state.task.target_count, 2);
@@ -3253,12 +3482,16 @@ pub(super) mod tests {
         assert_eq!(restored.task.status, "paused");
         assert_eq!(restored.records[1].status, "pending");
         assert_eq!(restored.records[1].grouped_id, Some(789));
-        assert!(
-            super::stage_downloads(&mut restored, vec![media_item(100, "new")], Some(101)).is_err()
-        );
+        assert!(super::stage_downloads(
+            &mut restored,
+            vec![media_item(100, "new")],
+            Some(101),
+            false
+        )
+        .is_err());
         restored.pause_requested = false;
         assert_eq!(
-            super::stage_downloads(&mut restored, Vec::new(), Some(25)).unwrap(),
+            super::stage_downloads(&mut restored, Vec::new(), Some(25), false).unwrap(),
             [1]
         );
         assert_eq!(restored.records.len(), 2);
@@ -3274,7 +3507,13 @@ pub(super) mod tests {
         assert_eq!(restored.last_scanned_message_id, Some(25));
         assert_eq!(restored.pending_scan_through, None);
         assert_eq!(
-            super::stage_downloads(&mut restored, vec![media_item(100, "new")], Some(101)).unwrap(),
+            super::stage_downloads(
+                &mut restored,
+                vec![media_item(100, "new")],
+                Some(101),
+                false
+            )
+            .unwrap(),
             [2]
         );
         assert_eq!(restored.records[2].record_id, 3);
@@ -3323,7 +3562,7 @@ pub(super) mod tests {
         let mut state = super::restore_snapshot(Storage::load_all().await.unwrap().pop().unwrap());
         assert_eq!(state.pending_scan_through, None);
         assert_eq!(state.last_scanned_message_id, Some(15));
-        super::stage_downloads(&mut state, items, Some(25)).unwrap();
+        super::stage_downloads(&mut state, items, Some(25), false).unwrap();
         Storage::save_state(&super::pause_transition(&state, true).unwrap())
             .await
             .unwrap();
@@ -3422,9 +3661,11 @@ pub(super) mod tests {
     #[test]
     fn failed_checkpoint_or_transfer_never_abandons_the_frozen_batch() {
         let mut state = running_state();
-        assert!(super::stage_downloads(&mut state, vec![media_item(16, "test")], None).is_err());
+        assert!(
+            super::stage_downloads(&mut state, vec![media_item(16, "test")], None, false).is_err()
+        );
         assert!(state.records.is_empty());
-        super::stage_downloads(&mut state, vec![media_item(16, "test")], Some(18)).unwrap();
+        super::stage_downloads(&mut state, vec![media_item(16, "test")], Some(18), false).unwrap();
         assert!(!super::finish_idle_monitor(&mut state));
         Arc::make_mut(&mut state.records)[0].status = "failed".into();
         let failed = super::end_snapshot(
@@ -3437,7 +3678,7 @@ pub(super) mod tests {
         let mut restored = super::restore_snapshot(failed);
         assert_eq!(restored.task.status, "error");
         assert_eq!(
-            super::stage_downloads(&mut restored, Vec::new(), Some(18)).unwrap(),
+            super::stage_downloads(&mut restored, Vec::new(), Some(18), false).unwrap(),
             [0]
         );
         Arc::make_mut(&mut restored.records)[0].status = "skipped".into();
@@ -3450,9 +3691,11 @@ pub(super) mod tests {
         assert_eq!(restored.last_scanned_message_id, Some(15));
         assert_eq!(restored.pending_scan_through, Some(18));
         assert_eq!(restored.task.status, "error");
-        assert!(super::stage_downloads(&mut restored, Vec::new(), Some(18))
-            .unwrap()
-            .is_empty());
+        assert!(
+            super::stage_downloads(&mut restored, Vec::new(), Some(18), false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3467,13 +3710,213 @@ pub(super) mod tests {
         let mut other = super::restore_snapshot(state.snapshot());
         other.task.target_chat_id = Some((state.task.peer_id - 1).to_string());
         let items = vec![media_item(16, "copy"), media_item(17, "new")];
-        super::stage_downloads(&mut other, items.clone(), Some(17)).unwrap();
+        super::stage_downloads(&mut other, items.clone(), Some(17), false).unwrap();
         assert_eq!(other.task.target_count, 3);
 
-        super::stage_downloads(&mut state, items, Some(17)).unwrap();
+        super::stage_downloads(&mut state, items, Some(17), false).unwrap();
         assert_eq!(state.task.target_count, 2);
         assert_eq!(state.records[1].message_id, 17);
         assert_eq!(state.pending_scan_through, Some(17));
+    }
+
+    #[test]
+    fn restricted_album_uses_file_downloads_without_changing_the_next_post() {
+        let mut state = running_state();
+        state.task.rules.publish_mode = "forward".into();
+        state.task.rules.group_mode = "auto".into();
+        let mut group = vec![media_item(16, "a"), media_item(17, "b")];
+        for item in &mut group {
+            item.grouped_id = Some(889);
+        }
+        group[1].direct_forward_restricted = true;
+        let mut selected = Vec::new();
+        super::append_scan_group(&state.task, &mut selected, group, None).unwrap();
+        super::append_scan_group(&state.task, &mut selected, vec![media_item(18, "c")], None)
+            .unwrap();
+        assert_eq!(
+            super::stage_downloads(&mut state, selected, Some(18), false).unwrap(),
+            [0, 1]
+        );
+        let plans = super::plan_batches(&state.task, &state.records);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].downloads, [0, 1]);
+        assert_eq!(plans[0].members, [0, 1]);
+        assert_eq!(plans[1].members, [2]);
+        assert!(plans[1].downloads.is_empty());
+        assert!(!state.records[2].forward_via_upload);
+        assert_eq!(state.records[0].status, "pending");
+    }
+
+    #[test]
+    fn relay_two_albums_resume_only_unfinished_files_and_keep_confirmed_receipts() {
+        let mut state = running_state();
+        state.task.rules.publish_mode = "forward".into();
+        state.task.rules.group_mode = "auto".into();
+        let items = (0..10)
+            .map(|i| {
+                let mut video = media_item(16 + i, "caption");
+                video.direct_forward_restricted = true;
+                video.grouped_id = Some(if i < 5 { 990 } else { 991 });
+                video
+            })
+            .collect();
+        assert_eq!(
+            super::stage_downloads(&mut state, items, Some(25), true)
+                .unwrap()
+                .len(),
+            10
+        );
+        let plans = super::plan_batches(&state.task, &state.records);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].downloads, [0, 1, 2, 3, 4]);
+        assert_eq!(plans[1].downloads, [5, 6, 7, 8, 9]);
+        let records = Arc::make_mut(&mut state.records);
+        for (i, record) in records[..5].iter_mut().enumerate() {
+            record.status = "downloaded".into();
+            record.published_message_ids = vec![100 + i as i32];
+        }
+        records[5].status = "downloaded".into();
+        records[6].status = "failed".into();
+        let mut restored = super::restore_snapshot(state.snapshot());
+        assert_eq!(restored.pending_scan_through, Some(25));
+        assert_eq!(restored.last_scanned_message_id, Some(15));
+        let plans = super::plan_batches(&restored.task, &restored.records);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].members, [5, 6, 7, 8, 9]);
+        assert_eq!(plans[0].downloads, [6, 7, 8, 9]);
+        assert!(super::verify_batch_files(&restored.snapshot(), 25).is_err());
+        restored.task.rules.group_mode = "message".into();
+        let plans = super::plan_batches(&restored.task, &restored.records);
+        assert_eq!(plans.len(), 5);
+        assert!(plans[0].downloads.is_empty());
+        assert_eq!(plans[1].downloads, [6]);
+        assert_eq!(restored.records[4].published_message_ids, [104]);
+    }
+
+    #[test]
+    fn retry_after_saved_forward_receipts_only_plans_cleanup_and_the_next_album() {
+        let mut snapshot = running_state().snapshot();
+        snapshot.task.status = "error".into();
+        snapshot.task.rules.publish_mode = "forward".into();
+        snapshot.task.rules.group_mode = "auto".into();
+        snapshot.task.error = Some(super::INCOMPLETE_DELIVERY.into());
+        snapshot.pending_scan_through = Some(25);
+        let dir = super::source_directory(
+            snapshot.task.account_id,
+            snapshot.task.peer_id,
+            Some(snapshot.task.task_id),
+        );
+        snapshot.records = Arc::new(
+            (16..26)
+                .map(|id| {
+                    let mut r =
+                        download_record(id, Some(if id < 21 { 91 } else { 92 }), "video", vec![]);
+                    r.forward_via_upload = true;
+                    if id < 21 {
+                        r.published_message_ids.push(100 + id);
+                        r.local_path = Some(super::record_path(&dir, &r).display().to_string());
+                    } else {
+                        r.status = "pending".into();
+                        r.local_path = None;
+                    }
+                    r
+                })
+                .collect(),
+        );
+        let state = super::restore_snapshot(snapshot.clone());
+        assert!(!super::can_start(&state));
+        assert_eq!(state.task.status, "error");
+        assert!(state.task.error.as_deref().unwrap().contains("跳过已确认"));
+        let retry = super::pause_transition(&state, false).unwrap();
+        assert_eq!(retry.records, snapshot.records);
+        assert_eq!(retry.pending_scan_through, Some(25));
+        let plans = super::plan_batches(&retry.task, &retry.records);
+        assert_eq!(plans.len(), 2);
+        assert!(plans[0].downloads.is_empty());
+        assert!(plans[0]
+            .members
+            .iter()
+            .all(|&i| !super::needs_primary(&retry.records[i], &retry.task.rules)));
+        assert_eq!(plans[1].downloads, [5, 6, 7, 8, 9]);
+        for kind in 0..5 {
+            let mut bad = snapshot.clone();
+            let first = &mut Arc::make_mut(&mut bad.records)[0];
+            match kind {
+                0 => first.publish_in_progress = true,
+                1 => first.published_message_ids.clear(),
+                2 => first.published_message_ids = vec![117],
+                3 => first.published_message_ids = vec![0],
+                _ => first.error = Some("uncertain".into()),
+            }
+            let state = super::restore_snapshot(bad);
+            assert!(!super::can_start(&state));
+            assert!(!state.task.error.as_deref().unwrap().contains("跳过已确认"));
+        }
+    }
+
+    #[test]
+    fn failed_pre_scan_protection_check_can_retry_but_does_not_auto_send() {
+        let mut snapshot = running_state().snapshot();
+        snapshot.task.rules.publish_mode = "forward".into();
+        snapshot.task.status = "error".into();
+        snapshot.task.error =
+            Some("来源群或消息已开启内容保护，不能转发或下载。请联系来源管理员确认权限。".into());
+        snapshot.last_scanned_message_id = None;
+        let restored = super::restore_snapshot(snapshot.clone());
+        assert!(!super::can_start(&restored));
+        assert!(restored.task.error.as_deref().unwrap().contains("重试"));
+        let retry = super::pause_transition(&restored, false).unwrap();
+        assert_eq!(retry.task.status, "pending");
+        assert!(retry.task.error.is_none());
+        assert!(retry.last_scanned_message_id.is_none());
+        assert!(retry.records.is_empty());
+        snapshot.task.error = Some("实际文件下载失败".into());
+        let restored = super::restore_snapshot(snapshot);
+        assert_eq!(restored.task.error.as_deref(), Some("实际文件下载失败"));
+    }
+
+    #[test]
+    fn forward_upload_stages_only_media_and_preserves_the_route_on_resume() {
+        let mut state = running_state();
+        state.task.rules.publish_mode = "forward".into();
+        let video = media_item(16, "original");
+        let mut text = media_item(17, "text");
+        text.media_type = "message".into();
+        assert_eq!(
+            super::stage_downloads(&mut state, vec![video, text], Some(17), true).unwrap(),
+            [0]
+        );
+        assert_eq!(state.task.target_count, 2);
+        assert_eq!(state.task.downloaded_count, 1);
+        assert_eq!(state.records[0].status, "pending");
+        assert_eq!(state.records[1].status, "downloaded");
+        let json = serde_json::to_value(state.snapshot()).unwrap();
+        assert_eq!(json["records"][0]["forward_via_upload"], true);
+        assert!(json["records"][1].get("forward_via_upload").is_none());
+        let mut restored = super::restore_snapshot(serde_json::from_value(json).unwrap());
+        assert!(restored.records[0].forward_via_upload);
+        assert!(!restored.records[1].forward_via_upload);
+        assert_eq!(
+            super::stage_downloads(&mut restored, Vec::new(), Some(17), false).unwrap(),
+            [0]
+        );
+        assert_eq!(restored.task.downloaded_count, 1);
+        assert_eq!(restored.last_scanned_message_id, Some(15));
+        let mut changed = restored.records[0].clone();
+        changed.forward_via_upload = false;
+        assert!(super::merge_batch(&mut restored, &[changed], false).is_err());
+        let upload = &mut Arc::make_mut(&mut restored.records)[0];
+        upload.status = "downloaded".into();
+        assert!(super::verify_batch_files(&restored.snapshot(), 17).is_err());
+        let upload = &mut Arc::make_mut(&mut restored.records)[0];
+        upload.published_message_ids.push(931);
+        upload.publish_in_progress = true;
+        assert!(super::verify_batch_files(&restored.snapshot(), 17).is_err());
+        Arc::make_mut(&mut restored.records)[0].publish_in_progress = false;
+        assert!(super::verify_batch_files(&restored.snapshot(), 17).is_ok());
+        let batches = super::publish_batches(&restored.task, &restored.records);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0][0].message_id, 17);
     }
 
     #[test]
@@ -3485,7 +3928,7 @@ pub(super) mod tests {
             media_item(16, "a"),
             media_item(17, "b"),
         ];
-        assert!(super::stage_downloads(&mut state, items, Some(17))
+        assert!(super::stage_downloads(&mut state, items, Some(17), false)
             .unwrap()
             .is_empty());
         assert_eq!(state.task.target_count, 2);
@@ -3495,11 +3938,18 @@ pub(super) mod tests {
             .push(999);
         let mut recovered = super::restore_snapshot(state.snapshot());
         assert_eq!(recovered.task.status, "error");
-        assert!(recovered.task.error.as_deref().unwrap().contains("转发目标"));
-        assert!(!super::can_start(&recovered));
-        assert!(super::stage_downloads(&mut recovered, Vec::new(), Some(17))
+        assert!(recovered
+            .task
+            .error
+            .as_deref()
             .unwrap()
-            .is_empty());
+            .contains("转发目标"));
+        assert!(!super::can_start(&recovered));
+        assert!(
+            super::stage_downloads(&mut recovered, Vec::new(), Some(17), false)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(recovered.task.downloaded_count, 2);
         let remaining = super::publish_batches(&recovered.task, &recovered.records);
         assert_eq!(remaining.len(), 1);

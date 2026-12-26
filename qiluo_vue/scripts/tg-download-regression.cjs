@@ -54,6 +54,7 @@ function harness(overrides = {}, query = {}) {
     GetTgAccountList: async ({ account_type }) =>
       list([{ id: account_type === 'bot' ? 'bot-current' : 'account-current' }]),
     GetTgDownloadTasks: async () => list([]),
+    GetTgTaskResources: async () => ({ data: null }),
     GetTgDownloadTemplates: async () => list([]),
     GetTgGroups: async ({ id }) => {
       calls.push(['groups', id])
@@ -104,6 +105,7 @@ function harness(overrides = {}, query = {}) {
         ElMessage: new Proxy({}, { get: (_, key) => (message) => messages.push([key, message]) }),
         ElMessageBox: { confirm: overrides.confirm || (async () => undefined) }
       }
+    if (id === './components/TaskBoard.vue' || id === './components/ProgressMeter.vue') return {}
     if (id.startsWith('@/api/')) return api
     if (id.startsWith('@/components/') || id === './components/TransferProgress.vue') return {}
     throw new Error('Unexpected import ' + id)
@@ -930,6 +932,190 @@ function harness(overrides = {}, query = {}) {
     assert.equal(payload.target_chat_id, undefined)
     h.unmount()
   })
+  await test('group totals never block details or leak between two dialogs', async () => {
+    const old = deferred()
+    const current = { counts: { photos: 30, videos: 10, documents: 6, inexact: false } }
+    let calls = 0
+    const h = harness({
+      GetTgTaskResources: async ({ task_id }) => {
+        calls++
+        if (task_id === 'old') return old.promise
+        if (task_id === 'unavailable') throw new Error('unavailable')
+        return { data: current }
+      }
+    })
+    const s = h.state
+    await s.openTaskDetail(task('old'))
+    assert.equal(s.detailLoading.value, false)
+    assert.equal(s.resources.value, undefined)
+    s.detailDialogVisible.value = false
+    await s.openTaskDetail(task('new'))
+    old.resolve({ data: { counts: { photos: 888 } } })
+    await tick()
+    assert.equal(s.resources.value, current)
+    s.refreshTaskDetail([task('new')])
+    assert.equal(calls, 2)
+    await s.openTaskDetail(task('unavailable'))
+    assert.equal(s.resources.value, null)
+    assert.equal(s.detailError.value, '')
+    h.unmount()
+  })
+  await test('resource refresh is independent of task state and never replaces the wrong dialog', async () => {
+    const later = deferred()
+    const requests = []
+    const h = harness({
+      GetTgTaskResources: async (input) => {
+        requests.push(input)
+        if (input.refresh) return later.promise
+        return { data: { source_title: input.task_id, counts: null, target_error: '权限不足' } }
+      }
+    })
+    const s = h.state
+    await s.openTaskDetail(task('first'))
+    assert.equal(s.resourcesLoading.value, false)
+    const pending = s.refreshResources()
+    assert.equal(s.resourcesLoading.value, true)
+    s.refreshResources()
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].refresh, true)
+    s.detailDialogVisible.value = false
+    await s.openTaskDetail(task('second'))
+    later.resolve({ data: { source_title: 'stale', counts: null } })
+    await pending
+    assert.equal(s.resources.value.source_title, 'second')
+    assert.equal(s.resourcesLoading.value, false)
+    assert.equal(s.detailError.value, '')
+    h.unmount()
+  })
+  await test('only re-uploaded media contributes to transfer bars, all receipts count once', async () => {
+    const h = harness()
+    const s = h.state
+    s.detailTask.value = { rules: { publish_mode: 'forward' }, downloaded_count: 51 }
+    const media = { forward_via_upload: true, media_type: 'video' }
+    s.detailRecords.value = [
+      { media_type: 'message', status: 'downloaded', published_message_ids: [28] },
+      { ...media, status: 'pending' },
+      { ...media, status: 'downloading' },
+      { ...media, status: 'downloaded' },
+      { ...media, status: 'downloaded', published_message_ids: [31, 32] },
+      { ...media, status: 'downloaded', publish_in_progress: true },
+      { ...media, status: 'failed' }
+    ]
+    assert.deepEqual({ ...s.delivery.value.upload }, { total: 6, downloaded: 3, confirmed: 1 })
+    assert.equal(s.delivery.value.confirmed, 2)
+    assert.equal(s.delivery.value.uncertain, 1)
+    assert.equal(s.delivery.value.failed, 1)
+    assert.deepEqual(
+      s.detailRecords.value.map((row) => s.recordStatusLabel(s.recordStatus(row))),
+      ['已转发', '待下载', '下载中', '待上传', '已上传', '待核对', '失败']
+    )
+    h.unmount()
+  })
+  await test('new receipts refresh an idle listening task even with unchanged match counts', async () => {
+    const t = {
+      ...task('monitor'),
+      status: 'monitoring',
+      target_count: 1,
+      rules: { publish_mode: 'forward' }
+    }
+    let calls = 0
+    const h = harness({
+      GetTgDownloadTaskDetail: async () => ({
+        data: {
+          task: t,
+          records: [{ message_id: 1, published_message_ids: ++calls === 1 ? [] : [9] }]
+        }
+      })
+    })
+    const s = h.state
+    await s.openTaskDetail(t)
+    s.refreshTaskDetail([{ ...t, forwarded_count: 1 }])
+    await tick()
+    assert.equal(s.delivery.value.confirmed, 1)
+    s.refreshTaskDetail([{ ...t, forwarded_count: 1 }])
+    assert.equal(calls, 2)
+    h.unmount()
+  })
+  await test('the board counts whole records, independently of relation filters and previews', async () => {
+    const h = harness()
+    const s = h.state
+    s.detailTask.value = { rules: { publish_mode: 'cover_reply', preview_enabled: true } }
+    s.detailRecords.value = [
+      {
+        message_id: 1,
+        media_type: 'image',
+        grouped_id: 'album',
+        published_message_ids: [11],
+        cover_published: true
+      },
+      {
+        message_id: 2,
+        media_type: 'image',
+        grouped_id: 'album',
+        published_message_ids: [12],
+        cover_published: true,
+        cover_image_confirmed: true
+      },
+      {
+        message_id: 3,
+        media_type: 'video',
+        published_message_ids: [13, 14],
+        preview_published: true
+      },
+      {
+        message_id: 4,
+        media_type: 'video',
+        published_message_ids: [],
+        preview_root_message_id: 15,
+        preview_published: false
+      },
+      { message_id: 5, media_type: 'video', status: 'failed' },
+      { message_id: 6, media_type: 'video', publish_in_progress: true }
+    ]
+    s.filterByAlbum('album')
+    assert.equal(s.pageRecords.value.length, 2)
+    assert.deepEqual(
+      { ...s.delivery.value, upload: { ...s.delivery.value.upload } },
+      {
+        confirmed: 2,
+        excluded: 1,
+        videos: 4,
+        previews: 1,
+        failed: 1,
+        uncertain: 1,
+        upload: { total: 0, downloaded: 0, confirmed: 0 }
+      }
+    )
+    h.unmount()
+  })
+  await test('message details page by ten and keep totals across pages and filters', async () => {
+    const h = harness()
+    const s = h.state
+    const records = Array.from({ length: 11 }, (_, i) => ({
+      message_id: i + 1,
+      grouped_id: i >= 9 ? 'pair' : undefined,
+      published_message_ids: [100 + i]
+    }))
+    s.detailRecords.value = records
+    await vue.nextTick()
+    assert.deepEqual(s.pageRecords.value, records.slice(0, 10))
+    s.recordPage.value = 2
+    assert.deepEqual(s.pageRecords.value, [records[10]])
+    assert.equal(s.delivery.value.confirmed, 11)
+    s.filterByAlbum('pair')
+    await vue.nextTick()
+    assert.equal(s.recordPage.value, 1)
+    assert.deepEqual(s.pageRecords.value, records.slice(9))
+    assert.equal(s.delivery.value.confirmed, 11)
+    s.detailRelationFilter.value = null
+    await vue.nextTick()
+    s.recordPage.value = 2
+    s.detailRecords.value = records.slice(0, 10)
+    await vue.nextTick()
+    assert.equal(s.recordPage.value, 1)
+    assert.deepEqual(s.pageRecords.value, records.slice(0, 10))
+    h.unmount()
+  })
   await test('forwarded counts use receipts instead of the internal downloaded flag', async () => {
     const h = harness()
     const s = h.state
@@ -942,7 +1128,7 @@ function harness(overrides = {}, query = {}) {
       { status: 'failed' },
       { status: 'skipped' }
     ]
-    assert.equal(s.forwardedCount.value, 1)
+    assert.equal(s.delivery.value.confirmed, 1)
     assert.equal(s.recordMediaTypeLabel('message'), '文字')
     assert.deepEqual(
       s.detailRecords.value.map((r) => s.recordStatusLabel(s.recordStatus(r))),
