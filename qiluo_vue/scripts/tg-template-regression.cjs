@@ -95,6 +95,16 @@ const template = () => ({
 const passed = []
 ;(async () => {
   assert(!s.mediaOptions.some((x) => x.value === 'message'))
+  for (const count of [0, 1, 9, 12, 36]) {
+    const draft = { ...rules.defaultRules(), publish_mode: 'album', preview_enabled: true, preview_frame_count: count }
+    draft.frame_mode = 'interval'
+    draft.frame_interval_secs = 60
+    const reopened = rules.normalizeRules(rules.rulesForSave(draft))
+    assert.equal(reopened.frame_mode, 'interval')
+    assert.equal(reopened.preview_frame_count, count)
+    assert.equal(reopened.frame_interval_secs, 60)
+  }
+  passed.push('interval preview exposes its saved cap and preserves clip-only templates')
   const original = template()
   s.openEdit(original)
   await flush()

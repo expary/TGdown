@@ -22,6 +22,10 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
+mod captions;
+#[cfg(test)]
+use captions::process_hashtags;
+use captions::{render_caption, rendered_file_name};
 mod photo;
 pub(super) mod video;
 use video::Video;
@@ -134,127 +138,6 @@ fn sanitized_name(name: &str) -> String {
     } else {
         name.to_string()
     }
-}
-
-fn render_template(
-    template: &str,
-    record: &TgDownloadRecord,
-    batch: &[TgDownloadRecord],
-) -> String {
-    let videos = batch
-        .iter()
-        .filter(|item| item.media_type == "video")
-        .count();
-    let images = batch
-        .iter()
-        .filter(|item| item.media_type == "image")
-        .count();
-    let total_size = batch.iter().filter_map(|item| item.size).sum::<u64>();
-    let variables = [
-        ("{original_caption}", record.caption.clone()),
-        ("{original_filename}", record.original_file_name.clone()),
-        ("{video_count}", videos.to_string()),
-        ("{image_count}", images.to_string()),
-        ("{total_size}", total_size.to_string()),
-        ("{date}", record.date.clone()),
-        (
-            "{index}",
-            batch
-                .iter()
-                .position(|item| item.message_id == record.message_id)
-                .map(|index| (index + 1).to_string())
-                .unwrap_or_else(|| "1".into()),
-        ),
-    ];
-    variables
-        .into_iter()
-        .fold(template.to_string(), |text, (key, value)| {
-            text.replace(key, &value)
-        })
-}
-
-fn is_hashtag_token(token: &str) -> bool {
-    let mut chars = token.chars();
-    if chars.next() != Some('#') {
-        return false;
-    }
-    chars.any(|character| character.is_alphanumeric() || character == '_')
-}
-
-fn process_hashtags(caption: &str, mode: &str) -> String {
-    match mode {
-        "remove" => caption
-            .split_whitespace()
-            .filter(|token| !is_hashtag_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "only" => caption
-            .split_whitespace()
-            .filter(|token| is_hashtag_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "normalize" => caption
-            .split_whitespace()
-            .map(|token| {
-                if is_hashtag_token(token) {
-                    format!("#{}", token.trim_start_matches('#'))
-                } else {
-                    token.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => caption.to_string(),
-    }
-}
-
-fn render_caption(
-    task: &TgDownloadTask,
-    record: &TgDownloadRecord,
-    batch: &[TgDownloadRecord],
-) -> String {
-    let rules = &task.rules;
-    let mut caption = if rules.caption_mode == "template" {
-        render_template(&rules.caption_template, record, batch)
-    } else {
-        record.caption.clone()
-    };
-    for replacement in &rules.caption_replacements {
-        if !replacement.from.is_empty() {
-            caption = caption.replace(&replacement.from, &replacement.to);
-        }
-    }
-    if rules.block_links {
-        let mut blocked = String::with_capacity(caption.len());
-        for token in caption.split_whitespace() {
-            if token.starts_with("http://")
-                || token.starts_with("https://")
-                || token.starts_with("www.")
-                || token.contains("t.me/")
-            {
-                blocked.push_str("[链接已屏蔽]");
-            } else {
-                blocked.push_str(token);
-            }
-            blocked.push(' ');
-        }
-        caption = blocked.trim_end().to_string();
-    }
-    caption = process_hashtags(&caption, &rules.hashtag_mode);
-    caption.chars().take(TELEGRAM_CAPTION_LIMIT).collect()
-}
-
-fn rendered_file_name(
-    task: &TgDownloadTask,
-    record: &TgDownloadRecord,
-    batch: &[TgDownloadRecord],
-) -> String {
-    let name = if task.rules.filename_mode == "template" {
-        render_template(&task.rules.filename_template, record, batch)
-    } else {
-        record.original_file_name.clone()
-    };
-    sanitized_name(&name)
 }
 
 // Use the same bounded name for the atomic write and for restart validation.
@@ -1903,7 +1786,15 @@ async fn publish_primary(
             if !journal.begin(batch, rules.send_interval_secs).await? {
                 return Ok(false);
             }
-            let ids = target.send(&items, &items[0].caption, root).await?;
+            // Telegram uses the first item's caption for a media group. Use
+            // the first non-empty rendered caption in *this* outgoing chunk,
+            // so reordering, splitting, and retrying do not move receipts.
+            let caption = items
+                .iter()
+                .map(|i| i.caption.as_str())
+                .find(|caption| !caption.trim().is_empty())
+                .unwrap_or_default();
+            let ids = target.send(&items, caption, root).await?;
             if root.is_none() && matches!(mode, "album" | "individual") {
                 root = Some(ids[0]);
                 for record in &mut *batch {

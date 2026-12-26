@@ -1,4 +1,70 @@
 #[tokio::test]
+async fn album_uses_first_nonblank_rendered_caption_without_reordering_messages() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "album".into();
+    task.rules.image_send_mode = "photo".into();
+    for (first, second, expected) in [
+        ("  ", "CaptionOn16", "CaptionOn16"),
+        ("CaptionOn16", "  ", "CaptionOn16"),
+        ("CaptionOn17", "CaptionOn16", "CaptionOn17"),
+    ] {
+        let mut batch = [
+            file_record(&dir, 17, "image"),
+            file_record(&dir, 16, "image"),
+        ];
+        batch[0].caption = first.into();
+        batch[1].caption = second.into();
+        let media = prepare_media(&task, &batch).await.unwrap();
+        let (publisher, requests, handle) = mock_publisher(vec![album(501..503)]).await;
+        let journal = Checkpoints::default();
+        assert!(
+            publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+                .await
+                .unwrap()
+        );
+        assert_eq!(batch[0].published_message_ids, [501]);
+        assert_eq!(batch[1].published_message_ids, [502]);
+        assert!(
+            publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+                .await
+                .unwrap()
+        );
+        let log = requests.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].0, "sendMediaGroup");
+        assert_eq!(log[0].1.matches(expected).count(), 1);
+        if expected == "CaptionOn17" {
+            assert!(!log[0].1.contains("CaptionOn16"));
+        }
+        handle.abort();
+    }
+}
+
+#[test]
+fn interval_preview_limit_survives_restore_and_keeps_sent_prefix() {
+    let mut rules = filter_task().rules;
+    rules.frame_mode = "interval".into();
+    rules.frame_interval_secs = 60;
+    for count in [0, 1, 9, 12, 36] {
+        rules.preview_frame_count = count;
+        let restored = serde_json::from_value(serde_json::to_value(&rules).unwrap()).unwrap();
+        let long = preview_timestamps(720.0, &restored);
+        assert_eq!(long.len(), usize::from(count.min(12)));
+        assert_eq!(
+            preview_timestamps(10.0, &restored),
+            if count > 0 { vec![5.0] } else { vec![] }
+        );
+        assert_eq!(
+            long.into_iter().skip(3).collect::<Vec<_>>(),
+            (3..count.min(12))
+                .map(|n| 30.0 + f64::from(n) * 60.0)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
 async fn bot_album_uses_one_unique_file_part_per_photo() {
     let dir = TempDir::new();
     let mut task = filter_task();

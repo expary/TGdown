@@ -99,24 +99,35 @@ onBeforeUnmount(() => {
       ><ElRadio value="count">按数量均匀分段</ElRadio
       ><ElRadio value="interval">按固定间隔</ElRadio></ElRadioGroup
     ></div
-  ><div v-if="rules.frame_mode === 'count'" class="tg-template__field"
-    ><span>预览取帧数量</span
-    ><ElInputNumber
-      v-model="rules.preview_frame_count"
-      :min="1"
-      :max="12"
-      controls-position="right"
-      :precision="0"
-    /><span class="tg-template__hint">例如 9 分钟视频取 9 帧，会按时间均匀分段抽取。</span></div
-  ><div v-else class="tg-template__field"
-    ><span>取帧间隔（秒）</span
-    ><ElInputNumber
+  ><div v-if="rules.frame_mode === 'interval'" class="tg-template__field">
+    <span>取帧间隔（秒）</span>
+    <ElInputNumber
       v-model="rules.frame_interval_secs"
       :min="1"
       :max="3600"
       controls-position="right"
       :precision="0"
-    /><span class="tg-template__hint">例如设置 60，表示每 60 秒取一帧。</span></div
+    />
+  </div>
+  <div class="tg-template__field">
+    <span>{{ rules.frame_mode === 'interval' ? '最多取帧数量' : '预览取帧数量' }}</span>
+    <ElInputNumber
+      v-model="rules.preview_frame_count"
+      :min="0"
+      :max="36"
+      controls-position="right"
+      :precision="0"
+    />
+    <span v-if="rules.preview_frame_count === 0" class="tg-template__hint"
+      >仅发送预览视频，不取帧。</span
+    >
+    <span v-else-if="rules.frame_mode === 'interval'" class="tg-template__hint">
+      从半个间隔开始，每 {{ rules.frame_interval_secs }} 秒取一帧，最多取
+      {{ rules.preview_frame_count }} 帧。视频过短时取中间一帧。
+    </span>
+    <span v-else class="tg-template__hint"
+      >例如 9 分钟视频取 9 帧，会按时间均匀分段抽取。设为 0 则仅发预览视频。</span
+    > </div
   ><div class="tg-template__field"
     ><span>{{ rules.upload_mode === 'bot' ? '查询群组的账号' : '发送账号' }}</span
     ><ElSelect
