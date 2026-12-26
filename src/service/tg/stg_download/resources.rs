@@ -426,8 +426,8 @@ pub async fn task_resources(VQuery(arg): VQuery<ResourceQuery>) -> impl IntoResp
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::filter_task;
     use super::*;
+    use crate::service::tg::test_fixtures::filter_task;
     use grammers_tl_types::types::messages::SearchCounter as Counter;
 
     fn counter(filter: MessagesFilter, count: i32, inexact: bool) -> SearchCounter {
@@ -639,8 +639,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "run alone with lowmem and TGDOWN_DATABASE_URL=sqlite::memory:"]
     async fn overview_uses_the_correct_account_and_keeps_task_state() {
-        use super::super::tests::download_record;
         use super::super::{list_tasks, restore_snapshot, DownloadSnapshot};
+        use crate::service::tg::test_fixtures::download_record;
         use axum::body::to_bytes;
         use sea_orm::ConnectionTrait;
         let databases = &crate::config::APPCOFIG.databases;

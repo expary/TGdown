@@ -5,6 +5,7 @@
 //! accepted a message, and blindly retrying would create duplicates.
 
 use super::delivery_error::{DeliveryFailure, DeliveryResult, SendFailure, SendResult};
+use super::media_files::{self, bounded_file_name};
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
@@ -101,26 +102,6 @@ fn file_stem_or_default(path: &Path) -> &str {
     path.file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("media.bin")
-}
-
-// The local component limit is in bytes, including a message prefix and extension.
-// Keep a stable suffix so long names with the same first characters stay distinct.
-pub(super) fn bounded_file_name(name: String) -> String {
-    const MAX_BYTES: usize = 255;
-    if name.len() <= MAX_BYTES {
-        return name;
-    }
-    let extension = name
-        .rfind('.')
-        .map(|dot| &name[dot..])
-        .filter(|suffix| (2..=33).contains(&suffix.len()))
-        .unwrap_or_default();
-    let tag = hex::encode(&Sha256::digest(name.as_bytes())[..8]);
-    let mut end = MAX_BYTES - 1 - tag.len() - extension.len();
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}-{tag}{extension}", &name[..end])
 }
 
 fn sanitized_name(name: &str) -> String {
@@ -223,7 +204,7 @@ pub(super) fn valid_local_copy(
         };
         Some(std::fs::metadata(source)?.len() + extra)
     };
-    if !super::stg_download::file_complete(&expected, size) {
+    if !media_files::file_complete(&expected, size) {
         return Ok(false);
     }
     // Only re-read a saved digest on recovery. New output was just hashed
@@ -648,7 +629,7 @@ fn rewrite_checksum_marker(path: &Path, message_id: i32) -> Result<()> {
 fn source_cover(task_id: i64, record: &TgDownloadRecord) -> Option<PathBuf> {
     let path = Path::new(record.local_path.as_deref()?);
     (record.media_type == "video" && record.source_media.is_some())
-        .then(|| super::stg_download::video_cover_path(path, task_id, record.message_id))
+        .then(|| media_files::video_cover_path(path, task_id, record.message_id))
         .filter(|path| {
             path.symlink_metadata()
                 .is_ok_and(|m| m.is_file() && m.len() > 0)
@@ -688,7 +669,7 @@ async fn prepare_item(
     record: &TgDownloadRecord,
 ) -> Result<PreparedMedia> {
     let rules = &task.rules;
-    let source = super::stg_download::verified_source(task, record)?;
+    let source = media_files::verified_source(task, record)?;
     let name = rendered_file_name(task, record, records);
     let mut convert = record.media_type == "image" && rules.image_format != "original";
     let extension = if convert {
@@ -744,7 +725,7 @@ async fn prepare_item(
             } else if !video {
                 std::fs::copy(&source, path)?;
             }
-            if !super::stg_download::file_complete(path, None) {
+            if !media_files::file_complete(path, None) {
                 return Err(pipeline_error("处理副本为空"));
             }
             if rewrite_checksum {
@@ -1343,7 +1324,7 @@ async fn extract_cover_at(
             .map_err(|error| {
                 pipeline_error(format!("无法启动 ffmpeg 截取封面，原视频已保留: {error}"))
             })?;
-        if seek > 0.0 && !super::stg_download::file_complete(&temporary, None) {
+        if seek > 0.0 && !media_files::file_complete(&temporary, None) {
             seek = 0.0;
             continue;
         }
@@ -1453,7 +1434,7 @@ fn preview_frame_path(source: &Path, message_id: i32, index: usize) -> PathBuf {
 }
 
 async fn finish_generated_file(temporary: &Path, destination: &Path) -> Result<()> {
-    if !super::stg_download::file_complete(temporary, None) {
+    if !media_files::file_complete(temporary, None) {
         let _ = tokio::fs::remove_file(temporary).await;
         return Err(pipeline_error("封面或预览文件生成不完整，已保留原件"));
     }
@@ -2019,7 +2000,7 @@ fn forward_media(
             }
             Ok(PreparedMedia {
                 message_id: record.message_id,
-                processed_path: super::stg_download::verified_source(task, record)
+                processed_path: media_files::verified_source(task, record)
                     .map_err(|e| DeliveryFailure::preparing(record.message_id, e))?,
                 source_cover: source_cover(task.task_id, record),
                 video: None,
@@ -2278,7 +2259,7 @@ mod tests {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
-    use crate::service::tg::stg_download::tests::{download_record, filter_task};
+    use crate::service::tg::test_fixtures::{download_record, filter_task};
     use std::sync::{Arc, Mutex};
 
     include!("media_pipeline/delivery_cases.rs");

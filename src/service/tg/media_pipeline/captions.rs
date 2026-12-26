@@ -164,7 +164,7 @@ fn block_links(caption: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::tg::stg_download::tests::{download_record, filter_task};
+    use crate::service::tg::test_fixtures::{download_record, filter_task};
 
     #[test]
     fn link_filter_preserves_spacing_and_punctuation() {

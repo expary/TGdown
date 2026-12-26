@@ -2,20 +2,17 @@
 //! Telegram file references are account-specific. Cache only the JPEG so the
 //! sender can create its own InputPhoto, even when using a different account.
 use crate::common::error::{Error, Result};
+use crate::service::tg::media_files::video_cover_path;
 use grammers_client::{
     media::{Media, Photo},
     Client,
 };
 use grammers_tl_types::enums::Photo as RawPhoto;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 const LIMIT: usize = 10 * 1024 * 1024;
-
-pub(crate) fn video_cover_path(source: &Path, task: i64, message: i32) -> PathBuf {
-    source.with_file_name(format!(".tgdown-video-cover-{task}-{message}.jpg"))
-}
 
 async fn download(client: &Client, photo: Photo, size: usize) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(size);

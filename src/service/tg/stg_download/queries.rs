@@ -266,8 +266,9 @@ pub async fn list_tasks() -> impl IntoResponse {
 }
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{download_record, running_state};
+    use super::super::tests::running_state;
     use super::*;
+    use crate::service::tg::test_fixtures::download_record;
     fn sample(id: i64, time: &str, status: &str) -> DownloadTaskState {
         let mut s = running_state();
         s.task.task_id = id;

@@ -107,8 +107,8 @@ pub(super) async fn check_batch(task: &TgDownloadTask, batch: &[TgDownloadRecord
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::media_item;
     use super::*;
+    use crate::service::tg::test_fixtures::media_item;
 
     #[test]
     fn protected_text_is_not_queued_as_a_file_or_sent_as_an_empty_message() {
