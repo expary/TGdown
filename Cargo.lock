@@ -4101,7 +4101,7 @@ dependencies = [
  "axum-core",
  "axum-extra",
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bb8-redis",
  "byte-unit",
  "captcha_rust",
