@@ -36,7 +36,7 @@ tower-http = { version =  "0.7.1", features = [
 ] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter","json","local-time", "registry"]}
-validator ={ version = "0.20.0", features = ["derive"] }
+validator ={ version = "0.21.0", features = ["derive"] }
 hyper = "1.9.0"
 axum-extra ={ version =  "0.12.6", features = ["typed-header"]}
 chrono = "0.4.44"
