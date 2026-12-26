@@ -9,6 +9,7 @@ grammers-mtproto = "0.12"
 grammers-session = { version = "0.12", features = ["serde"] }
 grammers-mtsender = { version = "0.12", features = ["proxy"] }
 grammers-tl-types = "0.12"
+mime_guess = "2.0.5"
 axum = { version = "0.8.9", default-features = true, features = ["http1", "http2", "json", "macros", "matched-path", "original-uri", "multipart", "tokio", "ws", "form", "query"] }
 fs-err = "3.3.0"
 jsonwebtoken ={ version = "10.3.0", features = ["aws_lc_rs"] }
@@ -72,3 +73,7 @@ sqlite = ["sea-orm/sqlx-sqlite"]
 
 [target.x86_64-unknown-linux-musl.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
+
+[patch.crates-io]
+# Skip redundant gzip on Telegram large file parts only. See vendor/grammers-mtproto-0.12.0/README.md.
+grammers-mtproto = { path = "vendor/grammers-mtproto-0.12.0" }

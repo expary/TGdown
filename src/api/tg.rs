@@ -46,6 +46,12 @@ fn tg_download_routes() -> WebPath {
             get(stg_download::task_detail),
         )
         .route(
+            "/tasks/resources",
+            WebPathType::Get,
+            Some("获取任务群组资源统计"),
+            get(stg_download::task_resources),
+        )
+        .route(
             "/tasks/create",
             WebPathType::Post,
             Some("创建 TG 下载任务"),

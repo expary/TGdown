@@ -123,7 +123,15 @@ pub struct TgTransferProgress {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TgDownloadTaskList {
-    pub list: Vec<TgDownloadTask>,
+    pub list: Vec<ListedDownloadTask>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListedDownloadTask {
+    #[serde(flatten)]
+    pub task: TgDownloadTask,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarded_count: Option<usize>,
 }
 
 /// A message can be edited in place. Photo and document IDs are separate
@@ -138,6 +146,9 @@ pub enum TgMediaIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TgDownloadRecord {
     pub record_id: u64,
+    /// Set at selection time so a restart cannot change how this attachment is sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_via_upload: bool,
     pub message_id: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_media: Option<TgMediaIdentity>,
@@ -188,6 +199,10 @@ pub struct TgDownloadTaskDetail {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TgMediaItem {
+    /// Telegram may prohibit a direct forward for a single post or its chat.
+    /// Only the selected transport, not this scan hint, goes into the snapshot.
+    #[serde(skip)]
+    pub(crate) direct_forward_restricted: bool,
     pub message_id: i32,
     #[serde(skip)]
     pub source_media: Option<TgMediaIdentity>,

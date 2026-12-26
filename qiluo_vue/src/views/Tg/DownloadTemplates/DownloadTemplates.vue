@@ -445,7 +445,8 @@ onMounted(() => {
               />
             </div>
             <p class="tg-template__hint"
-              >Telegram 直接转发原消息，保留文字和媒体。创建任务时选择转发账号和目标。</p
+              >优先由 Telegram
+              直接转发。来源、消息或目标限制转发，或发布账号无法引用来源时，可读取的媒体会下载后重新上传，不保留转发标记。纯文字仅支持直接转发。</p
             >
           </template>
         </ElTabPane>

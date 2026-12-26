@@ -281,7 +281,7 @@ pub async fn group_avatar(VQuery(arg): VQuery<GroupAvatarQuery>) -> impl IntoRes
     ApiResponse::from_result(result)
 }
 
-async fn cached_groups(
+pub(super) async fn cached_groups(
     db: &DatabaseConnection,
     id: i64,
 ) -> Result<Option<Vec<tg_groups::TgChatItem>>> {

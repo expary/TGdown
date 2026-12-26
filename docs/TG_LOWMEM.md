@@ -37,7 +37,7 @@ workers:
 | `tg_image_memory_mib` | 图片转换、统一封面和竖屏拼图时的单图解码和缩放预算，单位 MiB。超过预算会报错，保留原件。原件复制不需解码。 |
 | `tg_ffmpeg_threads` | 为每个 FFmpeg 输入解码、简单滤镜和输出编码分别指定线程数，覆盖主视频、截图、预览。不是整个进程的线程总数或内存上限。 |
 | `tg_ffmpeg_low_priority` | 低配模板启用，省略时为 `false`。在 Linux 上通过 `/usr/bin/nice -n 10` 调低 FFmpeg 子进程的 CPU 优先级；其他平台或该文件缺失时直接调用 FFmpeg。 |
-| `tg_sequential_downloads` | 低配模板启用，省略时为 `false`。任务和手动下载都按 512 KiB 请求媒体分块，等待当前块写入完成再取下一块。每个任务同时下载一个文件，失败后从头读取。关闭此项后使用[分块续传](TELEGRAM_TRANSFERS.md)。 |
+| `tg_sequential_downloads` | 低配模板启用，省略时为 `false`。任务和手动下载都按 512 KiB 请求媒体分块，等待当前块写入完成再取下一块。每个任务同时下载一个文件，失败后从头读取。个人账号大文件上传同时最多 4 块，可通过 `TGDOWN_UPLOAD_CHUNK_CONCURRENCY` 再降低。关闭此项后使用[分块续传和普通上传并发](TELEGRAM_TRANSFERS.md)。 |
 
 七个 `tg_*` 字段都可以省略。前五个为正整数，最后两个为布尔值。省略并发上限和线程数时沿用旧行为，由系统调度并发，FFmpeg 自动选线程。一个长任务可能让后续任务排队，实际监听间隔也可能超过 15 秒。手动扫描、单文件下载接口以及其他进程不受此任务上限约束。
 

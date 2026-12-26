@@ -90,6 +90,7 @@ async function run(origin) {
       else if (p.endsWith('/keyword-libraries') || p.endsWith('/templates') || p.endsWith('/tasks'))
         data = { list: [] }
       else if (p.endsWith('/avatar') || p.endsWith('/chat_avatar')) data = null
+      else if (p.endsWith('/tasks/resources')) data = null
       else if (p.endsWith('/profile')) data = { avatar_data_url: null }
       else if (p.endsWith('/proxy/test_direct')) data = direct
       else {
@@ -276,6 +277,225 @@ async function run(origin) {
         .getByText(/未完成.*502.*已发 10 帧/)
         .first()
         .waitFor()
+      assert.equal(calls.filter((c) => c.path.endsWith('/tasks/resume')).length, 0)
+    })
+    await test('forward board separates group inventory, matches and confirmed receipts', async ({
+      page,
+      open,
+      calls
+    }) => {
+      const task = {
+        task_id: '101',
+        account_id: 'A',
+        peer_id: '-123',
+        target_chat_id: '-456',
+        monitor: true,
+        order: 'desc',
+        limit: 5000,
+        target_count: 4,
+        downloaded_count: 4,
+        forwarded_count: 1,
+        status: 'paused',
+        rules: { publish_mode: 'forward', download_mode: 'monitor' }
+      }
+      const records = [1, 2, 3, 4].map((message_id) => ({
+        message_id,
+        status: 'downloaded',
+        media_type: 'video',
+        file_name: 'clip.mp4',
+        published_message_ids: message_id === 1 ? [73] : [],
+        publish_in_progress: message_id === 2
+      }))
+      await open('download', async (url) => {
+        if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+        if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records } }
+        if (url.pathname.endsWith('/tasks/resources'))
+          return {
+            data: {
+              source_title: '来源频道',
+              source_counts: { photos: 40, videos: 55, documents: 7, inexact: false },
+              source_protected: false,
+              target_protected: false,
+              target_title: '目标频道',
+              counts: { photos: 3, videos: 8, documents: 2, inexact: true }
+            }
+          }
+      })
+      await page.getByRole('button', { name: '转发记录' }).click()
+      const panel = page.getByRole('region', { name: '任务进度看板' })
+      await panel.getByText('约 13').waitFor()
+      await panel.getByText('102', { exact: true }).waitFor()
+      assert.match(await panel.innerText(), /消息 ID 直接转发/)
+      assert.match(await panel.innerText(), /已转发\s+1\s/)
+      assert.match(await panel.innerText(), /未确认转发\s+3\s/)
+      assert.equal(await panel.getByRole('progressbar').getAttribute('aria-valuenow'), '25')
+      assert.equal(await panel.locator('.tg-transfer-progress').count(), 0)
+      assert.equal(calls.filter((c) => c.path.endsWith('/tasks/resources')).length, 1)
+      await page.setViewportSize({ width: 360, height: 740 })
+      assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+    })
+    await test('retry a restricted source once and show real transfer stages', async ({
+      page,
+      open,
+      calls
+    }) => {
+      let task = {
+        task_id: '106',
+        account_id: 'A',
+        upload_account_id: 'B',
+        upload_mode: 'account',
+        peer_id: '-1001012345678',
+        chat_type: 'channel',
+        target_chat_id: '-456',
+        target_chat_type: 'group',
+        monitor: true,
+        order: 'desc',
+        limit: 10,
+        target_count: 0,
+        forwarded_count: 0,
+        downloaded_count: 0,
+        media_types: ['image', 'video'],
+        status: 'error',
+        error: '上次因来源限制直接转发而停止，尚未发送。',
+        rules: { publish_mode: 'forward', download_mode: 'both' }
+      }
+      let records = []
+      await open('download', async (url, request) => {
+        if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+        if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records } }
+        if (url.pathname.endsWith('/tasks/resources'))
+          return {
+            data: {
+              source_counts: { photos: 5, videos: 29, documents: 0, inexact: false },
+              counts: { photos: 0, videos: 0, documents: 0, inexact: false },
+              source_protected: true,
+              target_protected: false,
+              target_read_only: false,
+              sender_can_reference_source: false
+            }
+          }
+        if (url.pathname.endsWith('/tasks/resume')) {
+          assert.equal(request.method(), 'POST')
+          assert.deepEqual(request.postDataJSON(), { task_id: '106' })
+          task = {
+            ...task,
+            status: 'running',
+            error: null,
+            target_count: 10,
+            transfer_progress: {
+              phase: 'downloading',
+              active_files: 1,
+              transferred_bytes: 25 * 1024 ** 2,
+              total_bytes: 100 * 1024 ** 2,
+              bytes_per_second: 1024 ** 2,
+              eta_seconds: 75
+            }
+          }
+          records = Array.from({ length: 10 }, (_, i) => ({
+            record_id: i + 1,
+            message_id: 120 - i,
+            status: i === 0 ? 'downloading' : 'pending',
+            media_type: 'video',
+            file_name: 'sample.mp4',
+            published_message_ids: [],
+            forward_via_upload: true
+          }))
+          return { data: task }
+        }
+      })
+      await page.getByRole('button', { name: '转发记录' }).click()
+      const detail = page.locator('.tg-download__detail')
+      const board = detail.getByRole('region', { name: '任务进度看板' })
+      await board.getByText(/来源频道已开启内容保护/).waitFor()
+      assert.match(await board.innerText(), /由来源账号下载、发布账号上传/)
+      assert.doesNotMatch(await board.innerText(), /无法转发或保存|暂无匹配/)
+      assert.equal(await board.getByRole('progressbar').count(), 3)
+      const retries = () => calls.filter((c) => c.path.endsWith('/tasks/resume')).length
+      await detail.getByRole('button', { name: '重试', exact: true }).click()
+      await page.getByText(/将扫描来源并发送到 -456/).waitFor()
+      await page.getByRole('button', { name: '取消', exact: true }).click()
+      assert.equal(retries(), 0)
+      await detail.getByRole('button', { name: '重试', exact: true }).click()
+      await page.getByRole('button', { name: '确认继续', exact: true }).click()
+      await board.locator('.tg-transfer-progress').getByText('25%', { exact: true }).waitFor()
+      assert.equal(retries(), 1)
+      assert.match(await board.innerText(), /下载中/)
+      assert.match(await board.innerText(), /媒体下载\s+0 \/ 10/)
+      assert.equal(await detail.getByRole('button', { name: '重试', exact: true }).count(), 0)
+      assert.equal(await detail.locator('tbody tr').count(), 10)
+      assert.match(await detail.locator('tbody').innerText(), /待下载/)
+    })
+    await test('paused forward refreshes failed inventory and separates upload receipts', async ({
+      page,
+      open,
+      calls
+    }) => {
+      const task = {
+        task_id: '102',
+        account_id: 'A',
+        upload_account_id: 'B',
+        upload_mode: 'account',
+        peer_id: '-1001012345678',
+        chat_type: 'channel',
+        target_chat_id: '-456',
+        target_chat_type: 'group',
+        monitor: true,
+        order: 'desc',
+        limit: 10,
+        target_count: 3,
+        downloaded_count: 2,
+        forwarded_count: 2,
+        status: 'paused',
+        rules: { publish_mode: 'forward', download_mode: 'both' }
+      }
+      const records = [
+        { message_id: 3, status: 'downloaded', media_type: 'message', published_message_ids: [70] },
+        {
+          message_id: 2,
+          status: 'downloaded',
+          media_type: 'video',
+          forward_via_upload: true,
+          published_message_ids: [71]
+        },
+        {
+          message_id: 1,
+          status: 'pending',
+          media_type: 'image',
+          forward_via_upload: true,
+          published_message_ids: []
+        }
+      ]
+      await open('download', async (url) => {
+        if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+        if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records } }
+        if (url.pathname.endsWith('/tasks/resources')) {
+          const refresh = url.searchParams.get('refresh') === 'true'
+          return {
+            data: {
+              source_counts: { photos: 11, videos: 17, documents: 3, inexact: false },
+              source_protected: false,
+              target_protected: refresh ? true : null,
+              counts: refresh ? { photos: 0, videos: 0, documents: 0, inexact: false } : null,
+              target_error: refresh ? null : '统计超时，请刷新重试'
+            }
+          }
+        }
+      })
+      await page.getByRole('button', { name: '转发记录' }).click()
+      const panel = page.getByRole('region', { name: '任务进度看板' })
+      await panel.getByText('统计超时，请刷新重试').waitFor()
+      assert.match(await panel.innerText(), /来源频道资源\s+31/)
+      await panel.getByRole('button', { name: '刷新资源' }).click()
+      await panel.getByText(/会下载后重新上传/).waitFor()
+      assert.match(await panel.innerText(), /目标群资源\s+0/)
+      assert.match(await panel.innerText(), /含重新上传 1 条/)
+      assert.deepEqual(
+        await panel
+          .getByRole('progressbar')
+          .evaluateAll((bars) => bars.map((bar) => bar.getAttribute('aria-valuenow'))),
+        ['66.6', '50', '50']
+      )
+      assert.equal(calls.filter((c) => c.path.endsWith('/tasks/resources')).length, 2)
       assert.equal(calls.filter((c) => c.path.endsWith('/tasks/resume')).length, 0)
     })
     await test('pause in progress disables the action and sends no control request', async ({

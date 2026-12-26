@@ -8,6 +8,7 @@ export enum TgDownloadApi {
   DeleteTask = '/tg/download/tasks/delete',
   PauseTask = '/tg/download/tasks/pause',
   ResumeTask = '/tg/download/tasks/resume',
+  TaskResources = '/tg/download/tasks/resources',
   TaskDetail = '/tg/download/tasks/detail',
   Templates = '/tg/download/templates',
   SaveTemplate = '/tg/download/templates/save',
@@ -65,8 +66,13 @@ export interface TgDownloadTask {
   status: string
   error?: string | null
   created_at: string
+  target_chat_id?: string | null
+  target_chat_type?: string | null
+  upload_account_id?: string | null
+  upload_mode?: 'account' | 'bot'
   target_count?: number
   downloaded_count?: number
+  forwarded_count?: number
   deduplicated_count?: number
   current_message_id?: number | null
   current_file_name?: string | null
@@ -78,6 +84,7 @@ export type TgDownloadRecordStatus =
 
 export interface TgDownloadRecord {
   record_id?: number
+  forward_via_upload?: boolean
   message_id: number
   source_media?: { photo: string } | { document: string }
   file_name: string
@@ -106,6 +113,28 @@ export interface TgDownloadRecord {
   preview_published?: boolean
   preview_root_message_id?: number | null
   preview_frames_sent?: number
+}
+
+export interface TgResourceCounts {
+  photos: number
+  videos: number
+  documents: number
+  inexact: boolean
+}
+
+export interface TgGroupResources {
+  source_title?: string | null
+  target_title?: string | null
+  source_counts?: TgResourceCounts | null
+  /** The destination, or the source for local-only tasks. */
+  counts: TgResourceCounts | null
+  source_error?: string | null
+  target_error?: string | null
+  source_protected?: boolean | null
+  target_protected?: boolean | null
+  target_read_only?: boolean | null
+  sender_can_reference_source?: boolean | null
+  checked_at?: number
 }
 
 export interface TgDownloadTaskDetail {
@@ -229,6 +258,13 @@ export const PauseTgDownloadTask = (data: { task_id: string }) =>
 
 export const ResumeTgDownloadTask = (data: { task_id: string }) =>
   request.post<IResponse<TgDownloadTask>>({ url: TgDownloadApi.ResumeTask, data, timeout: 15000 })
+
+export const GetTgTaskResources = (params: { task_id: string; refresh?: boolean }) =>
+  request.get<IResponse<TgGroupResources | null>>({
+    url: TgDownloadApi.TaskResources,
+    params,
+    timeout: 12000
+  })
 
 export const GetTgDownloadTaskDetail = (params: { task_id: string }) =>
   request.get<IResponse<TgDownloadTaskDetail>>({

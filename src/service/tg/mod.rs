@@ -13,6 +13,7 @@ pub mod stg_download_template;
 pub mod stg_keyword_library;
 pub mod stg_login;
 pub mod stg_proxy;
+mod task_chat;
 pub mod tg_groups;
 pub mod tg_login;
 mod transfer;

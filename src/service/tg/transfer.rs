@@ -22,7 +22,8 @@ use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CHUNK_SIZE: usize = 512 * 1024;
-const CHUNK_WORKERS: usize = 4;
+const DEFAULT_CHUNK_WORKERS: usize = 8;
+const MAX_CHUNK_WORKERS: usize = 16;
 const CHECKPOINT_INTERVAL: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,41 @@ fn configured_limit(key: &str, default: usize, maximum: usize) -> usize {
 
 pub fn download_concurrency() -> usize {
     configured_limit("TGDOWN_DOWNLOAD_CONCURRENCY", 2, 8)
+}
+
+pub(super) fn upload_chunk_concurrency() -> usize {
+    let limit = configured_limit("TGDOWN_UPLOAD_CHUNK_CONCURRENCY", 8, MAX_CHUNK_WORKERS);
+    if crate::config::APPCOFIG.workers.tg_sequential_downloads {
+        // Retain grammers' previous memory bound on low-memory deployments.
+        limit.min(4)
+    } else {
+        limit
+    }
+}
+
+// Bound the number of outstanding reads for *one* file, independently of
+// the file and account limits. Keep the existing 512 KiB checkpoint offsets.
+fn chunk_concurrency(size: u64) -> usize {
+    chunk_workers(
+        size,
+        configured_limit(
+            "TGDOWN_DOWNLOAD_CHUNK_CONCURRENCY",
+            DEFAULT_CHUNK_WORKERS,
+            MAX_CHUNK_WORKERS,
+        ),
+    )
+}
+
+fn chunk_workers(size: u64, limit: usize) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    let cap = if size <= 2 * MIB {
+        1
+    } else if size <= 10 * MIB {
+        4
+    } else {
+        MAX_CHUNK_WORKERS
+    };
+    limit.clamp(1, cap)
 }
 
 struct TransferBudget {
@@ -222,6 +258,13 @@ pub fn progress(task_id: i64) -> Option<TgTransferProgress> {
         if operation.started.load(Ordering::Relaxed) {
             active_files += 1;
             uploading |= operation.direction == TransferDirection::Upload;
+            // An album retains earlier members until Telegram returns all
+            // message IDs. Their bytes count, but their past rates do not.
+            if operation.direction == TransferDirection::Upload
+                && operation.total.is_some_and(|total| count >= total)
+            {
+                continue;
+            }
             if let Some(start) = *operation
                 .start
                 .lock()
@@ -252,7 +295,8 @@ pub fn progress(task_id: i64) -> Option<TgTransferProgress> {
     })
 }
 
-/// Upload progress counts bytes consumed from the file, not message delivery.
+/// Byte reader for Bot API and small account uploads. Large account uploads
+/// report server acknowledgements directly via ProgressHandle.
 pub struct ProgressReader<R> {
     reader: R,
     handle: Option<ProgressHandle>,
@@ -317,6 +361,7 @@ async fn save_checkpoint(path: &Path, state: &DownloadCheckpoint) -> Result<()> 
     let temporary = path.with_extension("json.part");
     let mut file = tokio::fs::File::create(&temporary).await?;
     file.write_all(&serde_json::to_vec(state)?).await?;
+    file.flush().await?;
     file.sync_all().await?;
     drop(file);
     tokio::fs::rename(temporary, path).await?;
@@ -354,6 +399,31 @@ async fn sync_parent(path: &Path) -> Result<()> {
         tokio::fs::File::open(parent).await?.sync_all().await?;
     }
     Ok(())
+}
+
+// A FloodWait applies to all new reads of this file. Other in-flight
+// responses can still be written. Never hold the lock across an await.
+#[derive(Default)]
+struct ReadCooldown(Mutex<Option<tokio::time::Instant>>);
+
+impl ReadCooldown {
+    fn extend(&self, delay: Duration) {
+        let deadline = tokio::time::Instant::now() + delay;
+        let mut until = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        *until = (*until).max(Some(deadline));
+    }
+
+    async fn wait(&self) {
+        loop {
+            let until = *self.0.lock().unwrap_or_else(|error| error.into_inner());
+            match until {
+                Some(deadline) if deadline > tokio::time::Instant::now() => {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                _ => return,
+            }
+        }
+    }
 }
 
 fn retry_delay(error: &InvocationError, attempt: u8) -> Option<Duration> {
@@ -428,6 +498,7 @@ pub async fn download_media<D: Downloadable>(
     if let Some(data) = media.to_data() {
         let mut output = create_nonresumable_output(path).await?;
         output.write_all(&data).await?;
+        output.flush().await?;
         output.sync_all().await?;
         if let Some(progress) = progress {
             progress.add(data.len() as u64);
@@ -447,9 +518,11 @@ pub async fn download_media<D: Downloadable>(
                 progress.add(data.len() as u64);
             }
         }
+        output.flush().await?;
         output.sync_all().await?;
         return Ok(());
     };
+    let cooldown = &ReadCooldown::default();
     let source = download_source_identity(
         media.to_raw_input_location().as_ref(),
         media.dc_id(),
@@ -459,6 +532,7 @@ pub async fn download_media<D: Downloadable>(
         let chunk =
             i32::try_from(index).map_err(|_| Error::Message("媒体分块数量超出范围".into()))?;
         for attempt in 0..=retry_limit.min(20) {
+            cooldown.wait().await;
             match client
                 .iter_download(media)
                 .chunk_size(CHUNK_SIZE as i32)
@@ -470,7 +544,11 @@ pub async fn download_media<D: Downloadable>(
                 Err(error) => {
                     if attempt < retry_limit.min(20) {
                         if let Some(delay) = retry_delay(&error, attempt) {
-                            tokio::time::sleep(delay).await;
+                            if error.is("FLOOD_WAIT") || error.is("FLOOD_PREMIUM_WAIT") {
+                                cooldown.extend(delay);
+                            } else {
+                                tokio::time::sleep(delay).await;
+                            }
                             continue;
                         }
                     }
@@ -552,16 +630,15 @@ where
         .enumerate()
         .filter_map(|(index, done)| (!done).then_some(index))
         .collect::<Vec<_>>();
-    let workers = if size > 10 * 1024 * 1024 {
-        CHUNK_WORKERS
-    } else {
-        1
-    };
+    let workers = chunk_concurrency(size);
+    let started = Instant::now();
+    let remaining = size - completed_bytes;
     let mut chunks = stream::iter(missing.into_iter().map(|index| {
         let future = fetch(index);
         async move { (index, future.await) }
     }))
     .buffer_unordered(workers);
+    let mut position = 0;
     let mut pending = 0;
     let mut failure = None;
     while let Some((index, result)) = chunks.next().await {
@@ -581,14 +658,22 @@ where
             )));
             break;
         }
-        file.seek(io::SeekFrom::Start(offset)).await?;
+        // Sequential completions can be written without submitting a seek to
+        // Tokio's blocking pool. Always reposition for gaps and resumed ranges.
+        if position != offset {
+            file.seek(io::SeekFrom::Start(offset)).await?;
+        }
         file.write_all(&data).await?;
+        position = offset + data.len() as u64;
         checkpoint.completed[index] = true;
         if let Some(progress) = &progress {
             progress.add(data.len() as u64);
         }
         pending += 1;
         if pending >= CHECKPOINT_INTERVAL {
+            // Tokio may return from write_all before the final write has
+            // finished. Surface any delayed IO error before saving its bit.
+            file.flush().await?;
             file.sync_data().await?;
             save_checkpoint(&checkpoint_file, &checkpoint).await?;
             pending = 0;
@@ -596,10 +681,23 @@ where
     }
     drop(chunks);
     // A completion bit is durable only after the matching bytes are flushed.
+    file.flush().await?;
     file.sync_all().await?;
-    save_checkpoint(&checkpoint_file, &checkpoint).await?;
+    if pending != 0 {
+        save_checkpoint(&checkpoint_file, &checkpoint).await?;
+    }
     if let Some(error) = failure {
         return Err(error);
+    }
+    if remaining > 10 * 1024 * 1024 {
+        let elapsed = started.elapsed();
+        tracing::info!(
+            chunk_concurrency = workers,
+            downloaded_bytes = remaining,
+            elapsed_ms = elapsed.as_millis() as u64,
+            bytes_per_second = (remaining as f64 / elapsed.as_secs_f64().max(0.001)) as u64,
+            "Telegram 文件分块下载完成"
+        );
     }
     Ok(())
 }
@@ -758,6 +856,115 @@ mod tests {
             assert!(progress(task_id).is_none());
         })
         .await;
+    }
+
+    #[test]
+    fn uploaded_album_members_do_not_inflate_the_next_files_speed() {
+        let task_id = -1006;
+        let done = TransferScope::new(task_id, TransferDirection::Upload, Some(10_000));
+        done.start();
+        done.handle().add(10_000);
+        let next = TransferScope::new(task_id, TransferDirection::Upload, Some(200));
+        next.start();
+        let waiting = progress(task_id).unwrap();
+        assert_eq!(waiting.transferred_bytes, 10_000);
+        assert_eq!(waiting.total_bytes, Some(10_200));
+        assert_eq!(waiting.bytes_per_second, 0);
+        assert_eq!(waiting.eta_seconds, None);
+        next.handle().add(100);
+        assert!((1..=1000).contains(&progress(task_id).unwrap().bytes_per_second));
+        next.handle().add(100);
+        assert_eq!(progress(task_id).unwrap().bytes_per_second, 0);
+    }
+
+    #[test]
+    fn download_window_is_bounded_by_file_size_and_setting() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(chunk_workers(0, 8), 1);
+        assert_eq!(chunk_workers(2 * MIB, 16), 1);
+        assert_eq!(chunk_workers(2 * MIB + 1, 8), 4);
+        assert_eq!(chunk_workers(10 * MIB, 8), 4);
+        assert_eq!(chunk_workers(10 * MIB + 1, 8), 8);
+        assert_eq!(chunk_workers(3 * MIB, 2), 2);
+        assert_eq!(chunk_workers(4096 * MIB, 1), 1);
+        assert_eq!(chunk_workers(u64::MAX, 99), MAX_CHUNK_WORKERS);
+    }
+
+    #[tokio::test]
+    async fn flood_wait_delays_other_reads_and_cannot_be_shortened() {
+        let cooldown = ReadCooldown::default();
+        cooldown.wait().await;
+        cooldown.extend(Duration::from_secs(30));
+        let first = *cooldown.0.lock().unwrap();
+        cooldown.extend(Duration::from_millis(1));
+        assert_eq!(*cooldown.0.lock().unwrap(), first);
+        let readers = async { tokio::join!(cooldown.wait(), cooldown.wait()) };
+        assert!(tokio::time::timeout(Duration::from_millis(5), readers)
+            .await
+            .is_err());
+        cooldown.extend(Duration::from_secs(60));
+        assert!(*cooldown.0.lock().unwrap() > first);
+        // An unrelated file does not inherit this wait.
+        ReadCooldown::default().wait().await;
+    }
+
+    #[tokio::test]
+    async fn parallel_file_writes_match_each_offset_and_the_partial_tail() {
+        use std::sync::atomic::AtomicUsize;
+        let directory = TestDirectory::new();
+        let path = directory.file();
+        let size = 25 * CHUNK_SIZE as u64 + 37;
+        let window = chunk_concurrency(size);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let order = Mutex::new(Vec::new());
+        let first_batch = tokio::sync::Barrier::new(window);
+        let released = tokio::sync::Notify::new();
+        let scope = TransferScope::new(-1010, TransferDirection::Download, Some(size));
+        scope.start();
+
+        let fetch = |index: usize| {
+            let (active, peak, order, first_batch, released) =
+                (&active, &peak, &order, &first_batch, &released);
+            async move {
+                let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(n, Ordering::SeqCst);
+                if index < window {
+                    first_batch.wait().await;
+                }
+                // Force a gap so the writer must seek forwards and backwards.
+                if window > 1 && index == 0 {
+                    released.notified().await;
+                }
+                order.lock().unwrap().push(index);
+                if index == 1 {
+                    released.notify_one();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(vec![index as u8; if index == 25 { 37 } else { CHUNK_SIZE }])
+            }
+        };
+        let download = download_chunks(&path, size, "media".into(), Some(scope.handle()), fetch);
+        tokio::time::timeout(Duration::from_secs(15), download)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), window);
+        let order = order.into_inner().unwrap();
+        assert_eq!(order.len(), 26);
+        if window > 1 {
+            assert_ne!(order[0], 0);
+        }
+        assert_eq!(progress(-1010).unwrap().transferred_bytes, size);
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        for (index, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+            assert!(chunk.iter().all(|byte| *byte == index as u8));
+        }
+        let state: DownloadCheckpoint =
+            serde_json::from_slice(&tokio::fs::read(checkpoint_path(&path)).await.unwrap())
+                .unwrap();
+        assert_eq!(state.completed, vec![true; 26]);
     }
 
     #[tokio::test]
