@@ -2,6 +2,8 @@ use crate::model::prelude::*;
 
 #[derive(Debug, Serialize, Default, Clone, Deserialize)]
 pub struct SysInfo {
+    #[serde(default)]
+    pub sampled_at_ms: u64,
     pub server: Server,
     pub cpu: Cpu,
     pub cpu_load: CpuLoad,

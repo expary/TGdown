@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import PanelGroup from './components/PanelGroup.vue'
+import ServerTrends from './components/ServerTrends.vue'
 import { ElRow, ElCol, ElCard, ElSkeleton } from 'element-plus'
 import { Echart } from '@/components/Echart'
 import { pieOptions, barOptions, lineOptions } from './echarts-data'
@@ -124,4 +125,5 @@ getAllApi()
       </ElCard>
     </ElCol>
   </ElRow>
+  <ServerTrends />
 </template>

@@ -24,19 +24,10 @@ const props = defineProps({
   height: propTypes.oneOfType([Number, String]).def('500px')
 })
 
-const isDark = computed(() => appStore.getIsDark)
-
-const theme = computed(() => {
-  const echartTheme: boolean | string = unref(isDark) ? true : 'auto'
-
-  return echartTheme
-})
-
-const options = computed(() => {
-  return Object.assign(props.options, {
-    darkMode: unref(theme)
-  })
-})
+const options = computed<EChartsOption>(() => ({
+  ...props.options,
+  darkMode: appStore.getIsDark ? true : 'auto'
+}))
 
 const elRef = ref<ElRef>()
 
@@ -98,6 +89,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  resizeHandler.cancel()
+  echartRef?.dispose()
+  echartRef = null
   window.removeEventListener('resize', resizeHandler)
   unref(contentEl) &&
     (unref(contentEl) as Element).removeEventListener('transitionend', contentResizeHandler)

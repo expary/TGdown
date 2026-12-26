@@ -145,11 +145,15 @@ impl App {
         let app = self.routes();
         let app = self.configure_middlewares(app);
 
-        if serverconfig.ssl.enable {
+        let trends = crate::service::sys::s_sys_server_info::start_trends();
+        let result = if serverconfig.ssl.enable {
             self.start_https_server(app, &addr).await
         } else {
             self.start_http_server(app, &addr).await
-        }
+        };
+        crate::service::sys::s_sys_server_info::stop_trends();
+        let _ = trends.await;
+        result
     }
 
     async fn start_https_server(
@@ -330,6 +334,7 @@ impl App {
             _ = terminate => {},
         }
 
+        crate::service::sys::s_sys_server_info::stop_trends();
         info!("signal received, starting graceful shutdown");
     }
 }

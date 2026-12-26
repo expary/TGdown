@@ -23,6 +23,7 @@ pnpm dev
 
 | 使用入口 | 页面 | 相关请求 |
 | --- | --- | --- |
+| 首页 → 分析页 → 服务器监控 | [ServerTrends](../qiluo_vue/src/views/Dashboard/components/ServerTrends.vue) | [服务器采样流](../qiluo_vue/src/api/serverinfo/index.ts) |
 | 账号设置 → 应用设置 | [AppConfig](../qiluo_vue/src/views/Tg/AppConfig/AppConfig.vue) | [应用配置](../qiluo_vue/src/api/tgappconfig/index.ts) |
 | 账号设置 → TG 账号 | [TgUser](../qiluo_vue/src/views/Tg/TgUser/TgUser.vue) | [账号](../qiluo_vue/src/api/tgaccount/index.ts)、[登录与群组](../qiluo_vue/src/api/tglogin/index.ts) |
 | 账号设置 → 机器人 | [TgBot](../qiluo_vue/src/views/Tg/TgBot/TgBot.vue) | [Bot 会话](../qiluo_vue/src/api/tgbotchat/index.ts) |
@@ -31,6 +32,16 @@ pnpm dev
 | 媒体下载 → 管理任务模板 | [DownloadTemplates](../qiluo_vue/src/views/Tg/DownloadTemplates/DownloadTemplates.vue) | [模板与关键词词库](../qiluo_vue/src/api/tgdownload/index.ts) |
 
 [账号设置](../qiluo_vue/src/views/Tg/AccountSettings/AccountSettings.vue)按当前分栏加载对应面板。切换分栏会更换组件，异步操作需处理组件卸载。下载和模板页沿用 `ContentWrap`、原有工具栏和 Element Plus 弹窗。排查显示问题时先核对当前页面的局部样式和组件属性，避免改动全局样式影响其他业务。
+
+## 服务器监控和历史回看
+
+CPU 占用率读左轴，接收和发送速率读右轴。点击指标名称可以隐藏或恢复对应曲线。默认开启的「平滑」对相邻数据加权，只影响曲线形状。悬停时显示该时间点的采样值或分钟均值，峰值取自所选时段的原始采样。
+
+切换 5 分钟、30 分钟、1 小时、6 小时或 24 小时查看趋势。「历史回看」会固定当前画面，拖动时间轴或点击左右箭头可以浏览更早的记录。所选时长覆盖全部记录时，页面会提示「已显示全部记录」。点击「回到实时」可以跟上最新采样。
+
+[后端采样器](../src/service/sys/s_sys_server_info/trends.rs)每 2 秒记录一次整机 CPU 和非回环网卡的合计收发速率。最近 30 分钟可以查看明细，较早的时段按分钟汇总。数据从首次启动新版服务时开始积累，最多回看 24 小时。每 5 次采样批量写入一次，正常关闭会写入剩余记录。服务进程需要能写入工作目录下的 `data/server-trends/`，容器部署时可持久化该目录。服务重启或采样中断会在曲线上留下间隔。
+
+`GET /api/sys/serverinfo/server_update?trends=true` 沿用服务器监控权限，首次连接和重连会发送历史快照，之后增量更新。旧版服务只能显示最近 5 分钟的实时数据。运行 `node scripts/server-trends-regression.cjs` 可在 `qiluo_vue` 目录下检查时段边界、平滑处理和历史合并。
 
 ## 请求、表格与弹窗
 
