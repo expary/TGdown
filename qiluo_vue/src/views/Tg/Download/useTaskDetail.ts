@@ -1,6 +1,6 @@
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { GetTgDownloadTaskDetail } from '@/api/tgdownload'
-import type { TgDownloadRecord, TgDownloadTask } from '@/api/tgdownload'
+import { GetTgDownloadTaskDetail, GetTgTaskResources } from '@/api/tgdownload'
+import type { TgDownloadRecord, TgDownloadTask, TgGroupResources } from '@/api/tgdownload'
 import { taskMode } from '../task-mode'
 
 /**
@@ -14,12 +14,50 @@ export function useTaskDetail() {
   const detailRecords = shallowRef<TgDownloadRecord[]>([])
   const detailRelationFilter = ref<{ type: 'album' | 'reply'; value: string | number } | null>(null)
   const detailError = ref('')
+  const resources = shallowRef<TgGroupResources | null>()
+  const resourcesLoading = ref(false)
+  let resourceGeneration = 0
+  let nextResourceCheck = 0
   let detailGeneration = 0
   let requestPending = false
 
   const detailIsForward = computed(() => taskMode(detailTask.value?.rules) === 'forward')
-  const hasReceipt = (row: Partial<TgDownloadRecord>) => Boolean(row.published_message_ids?.length)
-  const forwardedCount = computed(() => detailRecords.value.filter(hasReceipt).length)
+  const hasReceipt = (row: Partial<TgDownloadRecord>) =>
+    Boolean(row.published_message_ids?.some((id) => id > 0))
+  // Count source records, not the number of messages created for each one.
+  const delivery = computed(() => {
+    const rules = detailTask.value?.rules
+    let confirmed = 0
+    let excluded = 0
+    let videos = 0
+    let previews = 0
+    let failed = 0
+    let uncertain = 0
+    const upload = { total: 0, downloaded: 0, confirmed: 0 }
+    for (const row of detailRecords.value) {
+      if (row.media_type === 'video') {
+        videos++
+        if (row.preview_published) previews++
+      }
+      const coverOnly =
+        rules?.publish_mode === 'cover_reply' &&
+        row.media_type !== 'video' &&
+        row.cover_published &&
+        !row.cover_image_confirmed
+      if (coverOnly) excluded++
+      else if (hasReceipt(row)) confirmed++
+      if (row.forward_via_upload) {
+        upload.total++
+        if (row.status === 'downloaded' || row.status === 'skipped' || hasReceipt(row)) {
+          upload.downloaded++
+        }
+        if (hasReceipt(row)) upload.confirmed++
+      }
+      if (row.publish_in_progress && !hasReceipt(row)) uncertain++
+      else if (!hasReceipt(row) && (row.status === 'failed' || row.error)) failed++
+    }
+    return { confirmed, excluded, videos, previews, failed, uncertain, upload }
+  })
   const albumGroups = computed(() => {
     const groups = new Map<string, TgDownloadRecord[]>()
     for (const record of detailRecords.value) {
@@ -67,6 +105,31 @@ export function useTaskDetail() {
     )
   })
 
+  // Resource lookup can be slow or unavailable. Keep it off the record refresh path.
+  const loadResources = async (task: TgDownloadTask, refresh = false) => {
+    const generation = ++resourceGeneration
+    resourcesLoading.value = true
+    nextResourceCheck = Infinity
+    try {
+      const { data } = await GetTgTaskResources({ task_id: task.task_id, refresh })
+      if (generation === resourceGeneration) resources.value = data ?? null
+    } catch {
+      if (generation === resourceGeneration) resources.value = null
+    } finally {
+      if (generation === resourceGeneration) {
+        resourcesLoading.value = false
+        const info = resources.value
+        const retry =
+          !info || info.source_error || (info.target_error && task.upload_mode !== 'bot')
+        nextResourceCheck = Date.now() + (retry ? 15000 : 60000)
+      }
+    }
+  }
+  const refreshResources = () => {
+    if (detailDialogVisible.value && detailTask.value && !resourcesLoading.value) {
+      return loadResources(detailTask.value, true)
+    }
+  }
   const loadTaskDetail = async (task: TgDownloadTask) => {
     const generation = ++detailGeneration
     requestPending = true
@@ -94,6 +157,8 @@ export function useTaskDetail() {
     detailError.value = ''
     detailDialogVisible.value = true
     detailLoading.value = true
+    resources.value = undefined
+    void loadResources(task)
     return loadTaskDetail(task)
   }
   const refreshTaskDetail = (tasks: TgDownloadTask[]) => {
@@ -104,6 +169,7 @@ export function useTaskDetail() {
       detailDialogVisible.value = false
       return
     }
+    if (Date.now() >= nextResourceCheck) void loadResources(current)
     // 发送过程中，回执的变化未必影响任务计数。空闲监听和已结束的任务则避免重复拉取整表。
     if (
       detailError.value ||
@@ -112,6 +178,8 @@ export function useTaskDetail() {
       current.status !== previous.status ||
       current.target_count !== previous.target_count ||
       current.downloaded_count !== previous.downloaded_count ||
+      current.deduplicated_count !== previous.deduplicated_count ||
+      (current.forwarded_count != null && current.forwarded_count !== delivery.value.confirmed) ||
       current.error !== previous.error
     ) {
       void loadTaskDetail(current)
@@ -135,9 +203,14 @@ export function useTaskDetail() {
   // 转发任务在发送前就会将记录置为 downloaded，只有目标消息 ID 才是成功回执。
   const recordStatus = (row: Partial<TgDownloadRecord>) => {
     if (!detailIsForward.value) return row.status ?? 'pending'
-    if (hasReceipt(row)) return 'forwarded'
+    if (hasReceipt(row)) return row.forward_via_upload ? 'uploaded' : 'forwarded'
     if (row.publish_in_progress) return 'unconfirmed'
-    if (row.status === 'failed' || row.status === 'skipped') return row.status
+    if (row.status === 'failed' || row.error) return 'failed'
+    if (row.forward_via_upload) {
+      if (row.status === 'downloading') return 'downloading'
+      return row.status === 'pending' ? 'pending_download' : 'pending_upload'
+    }
+    if (row.status === 'skipped') return row.status
     return 'pending_forward'
   }
   const filterByAlbum = (groupId: string) => {
@@ -155,6 +228,9 @@ export function useTaskDetail() {
     (visible) => {
       if (visible) return
       detailGeneration += 1
+      resourceGeneration += 1
+      resources.value = undefined
+      resourcesLoading.value = false
       requestPending = false
       detailError.value = ''
       detailLoading.value = false
@@ -171,6 +247,7 @@ export function useTaskDetail() {
     { flush: 'sync' }
   )
   onUnmounted(() => {
+    resourceGeneration += 1
     detailGeneration += 1
   })
 
@@ -182,7 +259,10 @@ export function useTaskDetail() {
     detailRecords,
     detailRelationFilter,
     detailIsForward,
-    forwardedCount,
+    delivery,
+    resources,
+    resourcesLoading,
+    refreshResources,
     albumGroups,
     replyRelations,
     visibleDetailRecords,

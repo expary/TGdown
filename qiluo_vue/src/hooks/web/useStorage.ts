@@ -24,17 +24,10 @@ export const useStorage = (type: 'sessionStorage' | 'localStorage' = 'sessionSto
     window[type].removeItem(key)
   }
 
-  const clear = (excludes?: string[]) => {
-    // 获取排除项
-    const keys = Object.keys(window[type])
-    const defaultExcludes = ['dynamicRouter', 'serverDynamicRouter']
-    const excludesArr = excludes ? [...excludes, ...defaultExcludes] : defaultExcludes
-    const excludesKeys = excludesArr ? keys.filter((key) => !excludesArr.includes(key)) : keys
-    // 排除项不清除
-    excludesKeys.forEach((key) => {
-      window[type].removeItem(key)
-    })
-    // window[type].clear()
+  const clear = (excludes: string[] = []) => {
+    for (const key of Object.keys(window[type])) {
+      if (!excludes.includes(key)) removeStorage(key)
+    }
   }
 
   return {

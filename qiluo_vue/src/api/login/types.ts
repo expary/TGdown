@@ -1,6 +1,5 @@
 export interface UserLoginType {
   username: string
-  password: string
 }
 
 export interface UserType {
@@ -30,7 +29,8 @@ export interface UserInfoType {
   nickname: string
   email: string
   phone: string
-  avatar: string
+  avatar?: string | null
+  roleList?: string[]
 }
 
 export interface CodeData {

@@ -3,9 +3,6 @@ use axum::response::{IntoResponse, Response};
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
-pub struct RespDataString(pub String);
-
 // 空数据类型，用于没有业务数据的响应
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct EmptyData {}

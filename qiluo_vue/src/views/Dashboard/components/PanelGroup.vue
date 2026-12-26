@@ -1,153 +1,82 @@
 <script setup lang="ts">
-import { ElRow, ElCol, ElCard, ElSkeleton } from 'element-plus'
+import { computed } from 'vue'
+import { ElCard, ElCol, ElRow, ElSkeleton } from 'element-plus'
 import { CountTo } from '@/components/CountTo'
 import { useDesign } from '@/hooks/web/useDesign'
 import { useI18n } from '@/hooks/web/useI18n'
-import { ref, reactive } from 'vue'
-import { getCountApi } from '@/api/dashboard/analysis'
-import type { AnalysisTotalTypes } from '@/api/dashboard/analysis/types'
+
+const props = defineProps<{
+  personal?: number
+  bots?: number
+  tasks?: number
+  templates?: number
+  loading: boolean
+}>()
 
 const { t } = useI18n()
-
 const { getPrefixCls } = useDesign()
-
 const prefixCls = getPrefixCls('panel')
 
-const loading = ref(true)
-
-let totalState = reactive<AnalysisTotalTypes>({
-  users: 0,
-  messages: 0,
-  moneys: 0,
-  shoppings: 0
-})
-
-const getCount = async () => {
-  const res = await getCountApi()
-    .catch(() => {})
-    .finally(() => {
-      loading.value = false
-    })
-  totalState = Object.assign(totalState, res?.data || {})
-}
-
-getCount()
+const panels = computed(() => [
+  {
+    label: t('analysis.telegramAccounts'),
+    value: props.personal,
+    icon: 'vi-tdesign:user',
+    color: 'accounts'
+  },
+  {
+    label: t('analysis.botAccounts'),
+    value: props.bots,
+    icon: 'vi-tdesign:robot',
+    color: 'bots'
+  },
+  {
+    label: t('analysis.downloadTasks'),
+    value: props.tasks,
+    icon: 'vi-tdesign:download',
+    color: 'tasks'
+  },
+  {
+    label: t('analysis.downloadTemplates'),
+    value: props.templates,
+    icon: 'vi-tdesign:template',
+    color: 'templates'
+  }
+])
 </script>
 
 <template>
   <ElRow :gutter="20" justify="space-between" :class="prefixCls">
-    <ElCol :xl="6" :lg="6" :md="12" :sm="12" :xs="24">
+    <ElCol v-for="panel in panels" :key="panel.color" :lg="6" :span="12">
       <ElCard shadow="hover" class="mb-20px">
-        <ElSkeleton :loading="loading" animated :rows="2">
-          <template #default>
-            <div :class="`${prefixCls}__item flex justify-between`">
-              <div>
-                <div
-                  :class="`${prefixCls}__item--icon ${prefixCls}__item--peoples p-16px inline-block rounded-6px`"
-                >
-                  <Icon icon="svg-icon:peoples" :size="40" />
-                </div>
-              </div>
-              <div class="flex flex-col justify-between">
-                <div :class="`${prefixCls}__item--text text-16px text-gray-500 text-right`">{{
-                  t('analysis.newUser')
-                }}</div>
-                <CountTo
-                  class="text-20px font-700 text-right"
-                  :start-val="0"
-                  :end-val="102400"
-                  :duration="2600"
-                />
-              </div>
+        <ElSkeleton :loading="loading && panel.value == null" animated :rows="2">
+          <div :class="`${prefixCls}__item flex justify-between`">
+            <div
+              :class="`${prefixCls}__item--icon ${prefixCls}__item--${panel.color} p-16px inline-block rounded-6px`"
+            >
+              <Icon :icon="panel.icon" :size="40" />
             </div>
-          </template>
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-
-    <ElCol :xl="6" :lg="6" :md="12" :sm="12" :xs="24">
-      <ElCard shadow="hover" class="mb-20px">
-        <ElSkeleton :loading="loading" animated :rows="2">
-          <template #default>
-            <div :class="`${prefixCls}__item flex justify-between`">
-              <div>
-                <div
-                  :class="`${prefixCls}__item--icon ${prefixCls}__item--message p-16px inline-block rounded-6px`"
-                >
-                  <Icon icon="svg-icon:message" :size="40" />
-                </div>
+            <div class="flex flex-col justify-between">
+              <div
+                :class="`${prefixCls}__item--text text-16px text-[var(--el-text-color-regular)] text-right`"
+              >
+                {{ panel.label }}
               </div>
-              <div class="flex flex-col justify-between">
-                <div :class="`${prefixCls}__item--text text-16px text-gray-500 text-right`">{{
-                  t('analysis.unreadInformation')
-                }}</div>
-                <CountTo
-                  class="text-20px font-700 text-right"
-                  :start-val="0"
-                  :end-val="81212"
-                  :duration="2600"
-                />
-              </div>
+              <CountTo
+                v-if="panel.value != null"
+                class="text-20px font-700 text-right"
+                :start-val="0"
+                :end-val="panel.value"
+                :duration="650"
+              />
+              <span
+                v-else
+                class="text-right text-20px text-[var(--el-text-color-secondary)]"
+                :aria-label="t('workplace.dataUnavailable')"
+                >—</span
+              >
             </div>
-          </template>
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-
-    <ElCol :xl="6" :lg="6" :md="12" :sm="12" :xs="24">
-      <ElCard shadow="hover" class="mb-20px">
-        <ElSkeleton :loading="loading" animated :rows="2">
-          <template #default>
-            <div :class="`${prefixCls}__item flex justify-between`">
-              <div>
-                <div
-                  :class="`${prefixCls}__item--icon ${prefixCls}__item--money p-16px inline-block rounded-6px`"
-                >
-                  <Icon icon="svg-icon:money" :size="40" />
-                </div>
-              </div>
-              <div class="flex flex-col justify-between">
-                <div :class="`${prefixCls}__item--text text-16px text-gray-500 text-right`">{{
-                  t('analysis.transactionAmount')
-                }}</div>
-                <CountTo
-                  class="text-20px font-700 text-right"
-                  :start-val="0"
-                  :end-val="9280"
-                  :duration="2600"
-                />
-              </div>
-            </div>
-          </template>
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-
-    <ElCol :xl="6" :lg="6" :md="12" :sm="12" :xs="24">
-      <ElCard shadow="hover" class="mb-20px">
-        <ElSkeleton :loading="loading" animated :rows="2">
-          <template #default>
-            <div :class="`${prefixCls}__item flex justify-between`">
-              <div>
-                <div
-                  :class="`${prefixCls}__item--icon ${prefixCls}__item--shopping p-16px inline-block rounded-6px`"
-                >
-                  <Icon icon="svg-icon:shopping" :size="40" />
-                </div>
-              </div>
-              <div class="flex flex-col justify-between">
-                <div :class="`${prefixCls}__item--text text-16px text-gray-500 text-right`">{{
-                  t('analysis.totalShopping')
-                }}</div>
-                <CountTo
-                  class="text-20px font-700 text-right"
-                  :start-val="0"
-                  :end-val="13600"
-                  :duration="2600"
-                />
-              </div>
-            </div>
-          </template>
+          </div>
         </ElSkeleton>
       </ElCard>
     </ElCol>
@@ -158,41 +87,72 @@ getCount()
 @prefix-cls: ~'@{adminNamespace}-panel';
 
 .@{prefix-cls} {
+  @media (max-width: 540px) {
+    :deep(.el-card__body) {
+      padding: 12px;
+    }
+    .@{prefix-cls}__item {
+      position: relative;
+      flex-direction: column;
+      align-items: flex-end;
+      min-height: 66px;
+      &--icon {
+        position: absolute;
+        bottom: 0;
+        left: 0;
+        padding: 2px;
+        :deep(.@{adminNamespace}-icon) {
+          font-size: 24px !important;
+        }
+      }
+      &--text {
+        min-height: 32px;
+        margin-bottom: 10px;
+        line-height: 16px;
+        font-size: 14px;
+      }
+    }
+  }
   &__item {
-    &--peoples {
-      color: #40c9c6;
+    &--accounts {
+      color: #409eff;
     }
 
-    &--message {
-      color: #36a3f7;
+    &--bots {
+      color: #8b5cf6;
     }
 
-    &--money {
-      color: #f4516c;
+    &--tasks {
+      color: #f59e0b;
     }
 
-    &--shopping {
-      color: #34bfa3;
+    &--templates {
+      color: #10b981;
     }
 
     &:hover {
       :deep(.@{adminNamespace}-icon) {
         color: #fff !important;
       }
+
       .@{prefix-cls}__item--icon {
         transition: all 0.38s ease-out;
       }
-      .@{prefix-cls}__item--peoples {
-        background: #40c9c6;
+
+      .@{prefix-cls}__item--accounts {
+        background: #409eff;
       }
-      .@{prefix-cls}__item--message {
-        background: #36a3f7;
+
+      .@{prefix-cls}__item--bots {
+        background: #8b5cf6;
       }
-      .@{prefix-cls}__item--money {
-        background: #f4516c;
+
+      .@{prefix-cls}__item--tasks {
+        background: #f59e0b;
       }
-      .@{prefix-cls}__item--shopping {
-        background: #34bfa3;
+
+      .@{prefix-cls}__item--templates {
+        background: #10b981;
       }
     }
   }

@@ -3,7 +3,6 @@ import type { RouteRecordRaw } from 'vue-router'
 import type { App } from 'vue'
 import { Layout } from '@/utils/routerHelper'
 import { useI18n } from '@/hooks/web/useI18n'
-import { NO_RESET_WHITE_LIST } from '@/constants'
 
 const { t } = useI18n()
 
@@ -86,12 +85,12 @@ const router = createRouter({
   scrollBehavior: () => ({ left: 0, top: 0 })
 })
 
+// Keep every static route, including children such as PersonalCenter, across logins.
+const staticRoutes = new Set(router.getRoutes())
+
 export const resetRouter = (): void => {
   router.getRoutes().forEach((route) => {
-    const { name } = route
-    if (name && !NO_RESET_WHITE_LIST.includes(name as string)) {
-      router.hasRoute(name) && router.removeRoute(name)
-    }
+    if (route.name && !staticRoutes.has(route)) router.removeRoute(route.name)
   })
 }
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, unref } from 'vue'
+import { computed } from 'vue'
 import { ElIcon } from 'element-plus'
 import { propTypes } from '@/utils/propTypes'
 import { useDesign } from '@/hooks/web/useDesign'
@@ -18,12 +18,6 @@ const props = defineProps({
   // icon size
   size: propTypes.number.def(16),
   hoverColor: propTypes.string
-})
-
-const isLocal = computed(() => props.icon.startsWith('svg-icon:'))
-
-const symbolId = computed(() => {
-  return unref(isLocal) ? `#icon-${props.icon.split('svg-icon:')[1]}` : props.icon
 })
 
 // 是否使用在线图标
@@ -46,14 +40,8 @@ const getIconName = computed(() => {
 
 <template>
   <ElIcon :class="prefixCls" :size="size" :color="color">
-    <svg v-if="isLocal" aria-hidden="true">
-      <use :xlink:href="symbolId" />
-    </svg>
-
-    <template v-else>
-      <Icon v-if="isUseOnline" :icon="getIconName" :style="getIconifyStyle" />
-      <div v-else :class="`${icon} iconify`" :style="getIconifyStyle"></div>
-    </template>
+    <Icon v-if="isUseOnline" :icon="getIconName" :style="getIconifyStyle" />
+    <div v-else :class="`${icon} iconify`"></div>
   </ElIcon>
 </template>
 

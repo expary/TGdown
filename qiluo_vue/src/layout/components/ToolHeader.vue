@@ -5,8 +5,10 @@ import { LocaleDropdown } from '@/components/LocaleDropdown'
 import { SizeDropdown } from '@/components/SizeDropdown'
 import { UserInfo } from '@/components/UserInfo'
 import { Screenfull } from '@/components/Screenfull'
+import { ThemeSwitch } from '@/components/ThemeSwitch'
 import { Breadcrumb } from '@/components/Breadcrumb'
 import { useAppStore } from '@/store/modules/app'
+import { getCssVar } from '@/utils'
 import { useDesign } from '@/hooks/web/useDesign'
 
 const { getPrefixCls, variables } = useDesign()
@@ -14,6 +16,11 @@ const { getPrefixCls, variables } = useDesign()
 const prefixCls = getPrefixCls('tool-header')
 
 const appStore = useAppStore()
+
+const syncHeaderTheme = () => {
+  appStore.setHeaderTheme(getCssVar('--el-bg-color'))
+  appStore.setCssVarTheme()
+}
 
 // 面包屑
 const breadcrumb = computed(() => appStore.getBreadcrumb)
@@ -65,6 +72,9 @@ export default defineComponent({
               color="var(--top-header-text-color)"
             ></LocaleDropdown>
           ) : undefined}
+          <div class="custom-hover">
+            <ThemeSwitch onChange={syncHeaderTheme} />
+          </div>
           <UserInfo></UserInfo>
         </div>
       </div>

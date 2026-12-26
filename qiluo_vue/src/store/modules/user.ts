@@ -1,20 +1,22 @@
 import { defineStore } from 'pinia'
 import { store } from '../index'
 import { UserLoginType, UserTokenType, UserInfoType } from '@/api/login/types'
-//import {}
 import { ElMessageBox } from 'element-plus'
 import { useI18n } from '@/hooks/web/useI18n'
 import { useTagsViewStore } from './tagsView'
-import router from '@/router'
+import { usePermissionStore } from './permission'
+import { useLockStore } from './lock'
+import router, { resetRouter } from '@/router'
+import { loginLocation } from '@/router/login'
 import { GetAdminRole } from '@/api/login'
 import { PutRefershToken, GetLoginOut } from '@/api/user'
 interface UserState {
   userToken?: UserTokenType
-  roleRouters?: string[] | AppCustomRouteRecordRaw[]
+  roleRouters?: AppCustomRouteRecordRaw[]
   rememberMe: boolean
   loginInfo?: UserLoginType
   userInfo?: UserInfoType
-  refershtoken: Boolean
+  refershtoken: boolean
 }
 
 export const useUserStore = defineStore('user', {
@@ -48,8 +50,16 @@ export const useUserStore = defineStore('user', {
     getUserInfo(): UserInfoType | undefined {
       return this.userInfo
     },
-    getRoleRouters(): string[] | AppCustomRouteRecordRaw[] | undefined {
-      console.log('getRoleRouters')
+    getUserAvatar(): string | undefined {
+      // Upload and login can both return the server's localhost URL. Use the site's
+      // /static mount for stored avatars, including URLs cached before this fix.
+      const avatar = this.userInfo?.avatar?.trim()
+      return (
+        avatar?.replace(/^(?:https?:\/\/[^/]+)?\/*static\/avatar\//i, '/static/avatar/') ||
+        undefined
+      )
+    },
+    getRoleRouters(): AppCustomRouteRecordRaw[] | undefined {
       return this.roleRouters
     },
     getRememberMe(): boolean {
@@ -63,13 +73,13 @@ export const useUserStore = defineStore('user', {
     setUserToken(userToken?: UserTokenType) {
       this.userToken = userToken
     },
-    setUserInfo(userInfo?: any) {
+    setUserInfo(userInfo?: UserInfoType) {
       this.userInfo = userInfo
     },
     setUserAvatar(avatar: string) {
-      this.userInfo!.avatar = avatar
+      if (this.userInfo) this.userInfo.avatar = avatar
     },
-    setRoleRouters(roleRouters: string[] | AppCustomRouteRecordRaw[]) {
+    setRoleRouters(roleRouters: AppCustomRouteRecordRaw[]) {
       this.roleRouters = roleRouters
     },
     logoutConfirm() {
@@ -81,24 +91,35 @@ export const useUserStore = defineStore('user', {
       })
         .then(async () => {
           const res = await GetLoginOut().catch(() => {})
-          console.log(res)
           if (res) {
             this.reset()
           }
         })
         .catch(() => {})
     },
+    clearSession() {
+      this.$patch({
+        userToken: undefined,
+        userInfo: undefined,
+        roleRouters: [],
+        refershtoken: false
+      })
+      useTagsViewStore().$reset()
+      usePermissionStore().$reset()
+      useLockStore().resetLockInfo()
+      resetRouter()
+    },
     reset() {
-      console.log('reset')
-      const tagsViewStore = useTagsViewStore()
-      tagsViewStore.delAllViews()
-      this.setUserToken(undefined)
-      this.setUserInfo(undefined)
-      this.setRoleRouters([])
-      router.replace('/login')
+      this.clearSession()
+      return router.replace('/login')
     },
     logout() {
-      this.reset()
+      const current = router.currentRoute.value
+      this.clearSession()
+      // During initial navigation the guard still owns the pending destination.
+      if (current.matched.length && current.path !== '/login') {
+        return router.replace(loginLocation(current.fullPath))
+      }
     },
     setRememberMe(rememberMe: boolean) {
       this.rememberMe = rememberMe
@@ -107,43 +128,42 @@ export const useUserStore = defineStore('user', {
       this.loginInfo = loginInfo
     },
     async refersh_router() {
-      console.log('刷新路由')
-
+      const user = this.userInfo
       const res = await GetAdminRole()
-      if (res) {
-        const routers = res.data || []
-        this.setRoleRouters(routers)
-      }
+      if (user && this.userInfo === user) this.setRoleRouters(res.data || [])
     },
     async freshToken() {
-      console.log('刷新Token')
+      const token = this.getToken
       this.refershtoken = true
-      const res = await PutRefershToken()
-      if (res) {
-        this.setUserToken(res.data)
+      try {
+        const res = await PutRefershToken()
+        if (this.getToken === token) this.setUserToken(res.data)
+      } finally {
+        this.refershtoken = false
       }
-      this.refershtoken = false
     }
   },
-  persist: true
+  persist: { omit: ['refershtoken', 'loginInfo.password'] }
 })
 
 export const useUserStoreWithOut = () => {
   return useUserStore(store)
 }
 
+// Read the clock on each navigation, even when the persisted state has not changed.
 export const userToken = () => {
-  const userStore = useUserStore()
-  const now = new Date().getTime() / 1000 //分钟
-  const exp =
-    (userStore.getTokenInfo === undefined ? now : userStore.getTokenInfo!.exp - now) /
-    (24 * 60 * 60) // 天
-  const isExpiredSoon = exp < 1
-  const valid = exp > 0
-  const refershtoken = userStore.refershtoken
+  const userStore = useUserStoreWithOut()
+  const token = userStore.getTokenInfo
+  const remaining = (token?.exp ?? 0) - Date.now() / 1000
+  const valid =
+    !!userStore.getUserInfo &&
+    typeof token?.token === 'string' &&
+    !!token.token.trim() &&
+    Number.isFinite(token.exp) &&
+    remaining > 0
   return {
-    isExpiredSoon,
+    isExpiredSoon: valid && remaining < 86400,
     valid,
-    refershtoken
+    refershtoken: userStore.refershtoken
   }
 }

@@ -21,8 +21,6 @@ interface AppState {
   logo: boolean
   fixedHeader: boolean
   greyMode: boolean
-  dynamicRouter: boolean
-  serverDynamicRouter: boolean
   pageLoading: boolean
   layout: LayoutType
   title: string
@@ -56,8 +54,6 @@ export const useAppStore = defineStore('app', {
       fixedHeader: true, // 固定toolheader
       footer: true, // 显示页脚
       greyMode: false, // 是否开始灰色模式，用于特殊悼念日
-      dynamicRouter: true, // 是否动态路由
-      serverDynamicRouter: true, // 是否服务端渲染动态路由
       fixedMenu: false, // 是否固定菜单
 
       layout: 'classic', // layout布局
@@ -135,12 +131,6 @@ export const useAppStore = defineStore('app', {
     getGreyMode(): boolean {
       return this.greyMode
     },
-    getDynamicRouter(): boolean {
-      return this.dynamicRouter
-    },
-    getServerDynamicRouter(): boolean {
-      return this.serverDynamicRouter
-    },
     getFixedMenu(): boolean {
       return this.fixedMenu
     },
@@ -211,12 +201,6 @@ export const useAppStore = defineStore('app', {
     },
     setGreyMode(greyMode: boolean) {
       this.greyMode = greyMode
-    },
-    setDynamicRouter(dynamicRouter: boolean) {
-      this.dynamicRouter = dynamicRouter
-    },
-    setServerDynamicRouter(serverDynamicRouter: boolean) {
-      this.serverDynamicRouter = serverDynamicRouter
     },
     setFixedMenu(fixedMenu: boolean) {
       this.fixedMenu = fixedMenu

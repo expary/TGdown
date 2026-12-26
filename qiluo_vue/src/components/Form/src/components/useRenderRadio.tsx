@@ -1,6 +1,5 @@
-import { FormSchema, ComponentNameEnum, RadioGroupComponentProps } from '../types'
-import { ElRadio, ElRadioButton } from 'element-plus'
-import { defineComponent } from 'vue'
+import { FormSchema, RadioGroupComponentProps } from '../types'
+import { ElRadio } from 'element-plus'
 
 export const useRenderRadio = () => {
   const renderRadioOptions = (item: FormSchema) => {
@@ -9,18 +8,15 @@ export const useRenderRadio = () => {
     const valueAlias = componentProps?.props?.value || 'value'
     const labelAlias = componentProps?.props?.label || 'label'
     const disabledAlias = componentProps?.props?.disabled || 'disabled'
-    const Com = (
-      item.component === ComponentNameEnum.RADIO_GROUP ? ElRadio : ElRadioButton
-    ) as ReturnType<typeof defineComponent>
     return componentProps?.options?.map((option) => {
       const { ...other } = option
       return (
-        <Com
+        <ElRadio
           {...other}
           disabled={option[disabledAlias || 'disabled']}
           label={option[labelAlias || 'label']}
           value={option[valueAlias || 'value']}
-        ></Com>
+        />
       )
     })
   }

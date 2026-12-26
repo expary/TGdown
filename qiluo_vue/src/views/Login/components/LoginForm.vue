@@ -1,14 +1,14 @@
 <script setup lang="tsx">
-import { reactive, ref, watch, onMounted, unref, computed } from 'vue'
+import { reactive, ref, onMounted, unref, computed } from 'vue'
 import { Form, FormSchema } from '@/components/Form'
 import { useI18n } from '@/hooks/web/useI18n'
-import { ElCheckbox, ElLink, ElInput, ElImage } from 'element-plus'
+import { ElCheckbox, ElInput, ElImage } from 'element-plus'
 import { useForm } from '@/hooks/web/useForm'
 import { PostLogin, GetAdminRole } from '@/api/login'
-import { useAppStore } from '@/store/modules/app'
 import { usePermissionStore } from '@/store/modules/permission'
 import { useRouter } from 'vue-router'
-import type { RouteLocationNormalizedLoaded, RouteRecordRaw } from 'vue-router'
+import { loginRedirect } from '@/router/login'
+import type { RouteRecordRaw } from 'vue-router'
 import { UserLoginParamType, CodeData } from '@/api/login/types'
 import { useValidator } from '@/hooks/web/useValidator'
 import { useUserStore } from '@/store/modules/user'
@@ -17,15 +17,11 @@ import { BaseButton } from '@/components/Button'
 import { role_permission_list } from '@/api/roleapi'
 const { required } = useValidator()
 
-const emit = defineEmits(['to-register'])
-
-const appStore = useAppStore()
-
 const userStore = useUserStore()
 const captchaStore = useCaptchaStore()
 const permissionStore = usePermissionStore()
 
-const { currentRoute, addRoute, push } = useRouter()
+const { currentRoute, addRoute, replace } = useRouter()
 
 const { t } = useI18n()
 
@@ -106,10 +102,14 @@ const schema = reactive<FormSchema[]>([
       slots: {
         default: (formData) => {
           return (
-            <div class="w-[100%] flex">
+            <div class="w-[100%] flex items-center">
               <ElInput v-model={formData.captcha} placeholder={t('login.codePlaceholder')} />
-              <div onClick={getCode}>
-                <ElImage src={captchaData.value?.img || ''} class="ml-10px" />
+              <div class="flex shrink-0 cursor-pointer" onClick={getCode}>
+                <ElImage
+                  src={captchaData.value?.img || ''}
+                  fit="contain"
+                  class="ml-10px w-96px h-40px"
+                />
               </div>
             </div>
           )
@@ -125,16 +125,7 @@ const schema = reactive<FormSchema[]>([
     formItemProps: {
       slots: {
         default: () => {
-          return (
-            <>
-              <div class="flex justify-between items-center w-[100%]">
-                <ElCheckbox v-model={remember.value} label={t('login.remember')} size="small" />
-                <ElLink type="primary" underline={false}>
-                  {t('login.forgetPassword')}
-                </ElLink>
-              </div>
-            </>
-          )
+          return <ElCheckbox v-model={remember.value} label={t('login.remember')} size="small" />
         }
       }
     }
@@ -148,23 +139,9 @@ const schema = reactive<FormSchema[]>([
       slots: {
         default: () => {
           return (
-            <>
-              <div class="w-[100%]">
-                <BaseButton
-                  loading={loading.value}
-                  type="primary"
-                  class="w-[100%]"
-                  onClick={signIn}
-                >
-                  {t('login.login')}
-                </BaseButton>
-              </div>
-              <div class="w-[100%] mt-15px">
-                <BaseButton class="w-[100%]" onClick={toRegister}>
-                  {t('login.register')}
-                </BaseButton>
-              </div>
-            </>
+            <BaseButton loading={loading.value} type="primary" class="w-[100%]" onClick={signIn}>
+              {t('login.login')}
+            </BaseButton>
           )
         }
       }
@@ -177,8 +154,7 @@ const remember = ref(userStore.getRememberMe)
 const initLoginInfo = () => {
   const loginInfo = userStore.getLoginInfo
   if (loginInfo) {
-    const { username, password } = loginInfo
-    setValues({ username, password })
+    setValues({ username: loginInfo.username })
   }
 }
 onMounted(() => {
@@ -191,17 +167,10 @@ const { getFormData, getElFormExpose, setValues } = formMethods
 
 const loading = ref(false)
 
-const redirect = ref<string>('')
-
-watch(
-  () => currentRoute.value,
-  (route: RouteLocationNormalizedLoaded) => {
-    redirect.value = route?.query?.redirect as string
-  },
-  {
-    immediate: true
-  }
-)
+const returnToPage = () => {
+  const redirect = loginRedirect(currentRoute.value.query.redirect)
+  return replace(redirect || permissionStore.addRouters[0]?.path || '/')
+}
 
 // 登录
 const signIn = async () => {
@@ -222,10 +191,7 @@ const signIn = async () => {
         const res = await PostLogin(formData)
         if (res) {
           if (unref(remember)) {
-            userStore.setLoginInfo({
-              username: formData.username,
-              password: formData.password
-            })
+            userStore.setLoginInfo({ username: formData.username })
           } else {
             userStore.setLoginInfo(undefined)
           }
@@ -233,18 +199,10 @@ const signIn = async () => {
 
           userStore.setUserToken(res.data.token)
           userStore.setUserInfo(res.data.userinfo)
-          // 是否使用动态路由
-          if (appStore.getDynamicRouter) {
-            getRole()
-          } else {
-            await permissionStore.generateRoutes('static').catch(() => {})
-            permissionStore.getAddRouters.forEach((route) => {
-              addRoute(route as RouteRecordRaw) // 动态添加可访问路由表
-            })
-            permissionStore.setIsAddRouters(true)
-            push({ path: redirect.value || permissionStore.addRouters[0].path })
-          }
+          await getRole()
         }
+      } catch {
+        // The request interceptor shows the error. Keep the original destination for a retry.
       } finally {
         loading.value = false
       }
@@ -254,30 +212,20 @@ const signIn = async () => {
 
 // 获取角色信息
 const getRole = async () => {
-  //const formData = await getFormData<UserType>()
-
   const res = await GetAdminRole()
   if (res) {
     const routers = res.data || []
 
     userStore.setRoleRouters(routers)
-    appStore.getDynamicRouter && appStore.getServerDynamicRouter
-      ? await permissionStore.generateRoutes('server', routers).catch(() => {})
-      : await permissionStore.generateRoutes('frontEnd', routers).catch(() => {})
-
+    permissionStore.generateRoutes(routers)
     permissionStore.getAddRouters.forEach((route) => {
       addRoute(route as RouteRecordRaw) // 动态添加可访问路由表
     })
     permissionStore.setIsAddRouters(true)
     const permission = await role_permission_list()
     permissionStore.setPermissions(permission.data)
-    push({ path: redirect.value || permissionStore.addRouters[0].path })
+    await returnToPage()
   }
-}
-
-// 去注册页面
-const toRegister = () => {
-  emit('to-register')
 }
 </script>
 
@@ -285,10 +233,10 @@ const toRegister = () => {
   <Form
     :schema="schema"
     :rules="rules"
+    :validate-on-rule-change="false"
     label-position="top"
     hide-required-asterisk
     size="large"
-    class="dark:(border-1 border-[var(--el-border-color)] border-solid)"
     @register="formRegister"
   />
 </template>

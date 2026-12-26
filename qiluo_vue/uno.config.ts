@@ -2,8 +2,8 @@ import { defineConfig, toEscapedSelector as e, presetUno, presetIcons } from 'un
 import { lookupCollection } from '@iconify/json'
 import transformerVariantGroup from '@unocss/transformer-variant-group'
 import { ICON_PREFIX } from './src/constants'
+import { shellIcons } from './src/components/Icon/src/shellIcons'
 
-// IconPicker 的数千个图标同时请求同一图标集。首次读取尚未完成时也复用它。
 const lazyCollection = (name: string) => {
   let pending: ReturnType<typeof lookupCollection> | undefined
   return () => (pending ??= lookupCollection(name))
@@ -11,10 +11,7 @@ const lazyCollection = (name: string) => {
 
 export const createUnoConfig = (onlineIcons = false) =>
   defineConfig({
-    // 登录页只需主题和语言图标。菜单和图标选择器按需引入完整离线图标库。
-    postprocess(util) {
-      if (/^\.vi-(ep|ant-design|tdesign)\\:/.test(util.selector)) util.layer = 'catalog'
-    },
+    safelist: onlineIcons ? [] : [...shellIcons],
     rules: [
       [
         /^overflow-ellipsis$/,

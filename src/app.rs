@@ -1,7 +1,6 @@
 use crate::api::WebApi;
 use crate::config::appconfig::LogLevel;
 use crate::config::APPCOFIG;
-use crate::midle_ware::jwt::UserInfo;
 
 use axum::middleware;
 use axum::response::IntoResponse;
@@ -9,8 +8,6 @@ use axum::{http::StatusCode, Router};
 use axum_server::tls_rustls::RustlsConfig;
 
 use std::env;
-use std::net::SocketAddr;
-use std::str::FromStr;
 use std::time::Duration;
 use tokio::signal;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -28,11 +25,9 @@ use tracing_subscriber::{
 
 use crate::cache::CacheManager;
 use crate::db::DB;
-use crate::midle_ware::{ApiMid, AuthMid, OperateLogMid, RequestLogMid};
-use crate::worker::processor_job;
+use crate::midle_ware::ApiMid;
 
 use crate::model::sys::model::msys_menu::SysMenuModel;
-use crate::service::sys::s_sys_job;
 use crate::service::tg::stg_download;
 
 #[derive(Default)]
@@ -40,42 +35,46 @@ pub struct App;
 
 impl App {
     pub fn app_version() -> String {
-        "QiLuo 2.0".to_string()
+        format!("{} {}", Self::app_name(), env!("CARGO_PKG_VERSION"))
     }
     pub fn app_name() -> &'static str {
-        env!("CARGO_CRATE_NAME")
+        "TGdown"
     }
-    pub async fn db_init(self) -> Self {
-        DB().await;
+    async fn db_init(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let _db = DB().await;
+        #[cfg(feature = "sqlite")]
+        if let Err(error) = crate::db::sqlite::ensure_auth_indexes(_db).await {
+            tracing::warn!(%error, "无法创建登录或角色查询索引");
+        }
         crate::model::tg::schema::ensure_schema()
             .await
-            .expect("Failed to initialize Telegram database schema");
+            .map_err(|e| format!("Failed to initialize Telegram database schema: {e}"))?;
+        CacheManager::init()
+            .await
+            .map_err(|e| format!("Failed to initialize cache manager: {e}"))?;
         if let Err(error) = stg_download::restore_tasks().await {
             tracing::warn!("无法恢复 TG 下载任务: {}", error);
         }
         if let Err(error) = SysMenuModel::normalize_tg_download_menu().await {
             tracing::warn!("无法归一化 TG 下载菜单: {}", error);
         }
-        CacheManager::init()
-            .await
-            .expect("Failed to initialize cache manager");
-        self.worker_init().await
+        Ok(())
     }
-    pub async fn worker_init(self) -> Self {
-        let p = processor_job().await;
-        tokio::spawn(async move {
-            p.run().await;
-        });
-        s_sys_job::update_job().await;
-        self
-    }
-    pub async fn run() {
+
+    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let lconfig = APPCOFIG.logger.clone();
 
-        let file_appender = tracing_appender::rolling::hourly(lconfig.log_dir, lconfig.file_name);
-        let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
-
-        let (std_non_blocking, _guard) = tracing_appender::non_blocking(std::io::stdout());
+        // The default tracing-appender buffer reserves 128,000 slots per writer.
+        let writer = || {
+            tracing_appender::non_blocking::NonBlockingBuilder::default().buffered_lines_limit(1024)
+        };
+        let (std_non_blocking, _guard) = writer().finish(std::io::stdout());
+        let file = (lconfig.enable && lconfig.log_file_cache).then(|| {
+            writer().finish(tracing_appender::rolling::hourly(
+                lconfig.log_dir,
+                lconfig.file_name,
+            ))
+        });
 
         let get_level = match lconfig.level {
             LogLevel::Trace => tracing::Level::TRACE,
@@ -101,16 +100,16 @@ impl App {
                     .event_format(format.clone())
                     .pretty(),
             )
-            .with(
+            .with(file.as_ref().map(|(output, _)| {
                 fmt::Layer::default()
-                    .with_writer(non_blocking)
-                    .event_format(format),
-            );
+                    .with_writer(output.clone())
+                    .event_format(format)
+            }));
 
-        tracing::subscriber::set_global_default(logger).expect("Unable to set global subscriber");
-        let mut app = App;
-        app = app.db_init().await;
-        let _ = app.start().await;
+        tracing::subscriber::set_global_default(logger)?;
+        App.start()
+            .await
+            .inspect_err(|error| tracing::error!(%error, "Server stopped with an error"))
     }
 
     fn routes(&self) -> Router {
@@ -119,88 +118,67 @@ impl App {
         let webdir = ServeDir::new(serverconfig.web_dir);
         Router::new()
             .nest_service("/static", staticdir)
-            .nest("/api", self.set_auth_middleware(WebApi::routers()))
+            .nest("/api", WebApi::routers().layer(middleware::from_fn(ApiMid)))
             .nest("/api", WebApi::white_routers())
             .fallback_service(webdir)
-            .layer(middleware::from_fn(RequestLogMid))
-    }
-
-    pub fn set_auth_middleware(&self, router: Router) -> Router {
-        router
-            .layer(middleware::from_fn(OperateLogMid))
-            .layer(middleware::from_fn(ApiMid))
-            .layer(middleware::from_fn(AuthMid))
-            .layer(middleware::from_extractor::<UserInfo>())
     }
 
     pub async fn start(self) -> Result<(), Box<dyn std::error::Error>> {
         let serverconfig = APPCOFIG.server.clone();
         let addr = format!("{}:{}", serverconfig.binding, serverconfig.port);
 
-        tracing::info!(
-            "Server is running on {}:{}",
-            serverconfig.host,
-            serverconfig.port
-        );
-        let app = self.routes();
-        let app = self.configure_middlewares(app);
-
-        if serverconfig.ssl.enable {
-            self.start_https_server(app, &addr).await
+        // Hold the actual listener throughout initialization so a second instance
+        // cannot start workers on the same address, even during a slow restore.
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .map_err(|e| format!("Failed to bind to address {addr}: {e}"))?;
+        let tls = if serverconfig.ssl.enable {
+            // The client and server dependencies enable both ring and aws-lc-rs.
+            // Rustls cannot infer a default in this build. Honor an existing one.
+            let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let config = RustlsConfig::from_pem_file(serverconfig.ssl.cert, serverconfig.ssl.key)
+                .await
+                .map_err(|e| format!("Failed to load TLS config for {addr}: {e}"))?;
+            Some(config)
         } else {
-            self.start_http_server(app, &addr).await
-        }
-    }
-
-    async fn start_https_server(
-        &self,
-        app: Router,
-        addr: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let serverconfig = APPCOFIG.server.clone();
-        let config = RustlsConfig::from_pem_file(serverconfig.ssl.cert, serverconfig.ssl.key)
-            .await
-            .map_err(|e| format!("Failed to load TLS config: {}", e))?;
-
-        let socket_addr = SocketAddr::from_str(addr)
-            .map_err(|e| format!("Failed to parse socket address: {}", e))?;
-
-        let handle = axum_server::Handle::new();
-
-        tokio::spawn({
-            let handle = handle.clone();
-            async move {
-                App::shutdown_signal().await;
-                handle.graceful_shutdown(Some(Duration::from_secs(30)));
+            None
+        };
+        let serve = async {
+            if let Some(config) = tls {
+                let server = axum_server::from_tcp_rustls(listener.into_std()?, config)?;
+                self.db_init().await?;
+                let app = self.configure_middlewares(self.routes());
+                let handle = axum_server::Handle::new();
+                tokio::spawn({
+                    let handle = handle.clone();
+                    async move {
+                        App::shutdown_signal().await;
+                        handle.graceful_shutdown(Some(Duration::from_secs(30)));
+                    }
+                });
+                info!("Starting HTTPS server on {addr}");
+                server
+                    .handle(handle)
+                    .serve(app.into_make_service())
+                    .await
+                    .map_err(|e| format!("HTTPS server error on {addr}: {e}"))?;
+            } else {
+                self.db_init().await?;
+                let app = self.configure_middlewares(self.routes());
+                info!("Starting HTTP server on {addr}");
+                axum::serve(listener, app.into_make_service())
+                    .with_graceful_shutdown(App::shutdown_signal())
+                    .await
+                    .map_err(|e| format!("HTTP server error on {addr}: {e}"))?;
             }
-        });
 
-        tracing::info!("Starting HTTPS server on {}", addr);
-        axum_server::bind_rustls(socket_addr, config)
-            .handle(handle)
-            .serve(app.into_make_service())
-            .await
-            .map_err(|e| format!("HTTPS server error: {}", e))?;
-
-        Ok(())
-    }
-
-    async fn start_http_server(
-        &self,
-        app: Router,
-        addr: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("Failed to bind to address: {}", e))?;
-
-        tracing::info!("Starting HTTP server on {}", addr);
-        axum::serve(listener, app.into_make_service())
-            .with_graceful_shutdown(App::shutdown_signal())
-            .await
-            .map_err(|e| format!("HTTP server error: {}", e))?;
-
-        Ok(())
+            Ok(())
+        };
+        let trends = crate::service::sys::s_sys_server_info::start_trends();
+        let result = serve.await;
+        crate::service::sys::s_sys_server_info::stop_trends();
+        let _ = trends.await;
+        result
     }
 
     fn configure_cors(&self, serverconfig: &crate::config::appconfig::Server) -> CorsLayer {
@@ -286,9 +264,10 @@ impl App {
         // 超时
         if let Some(timeout_request) = serverconfig.middlewares.timeout_request {
             if timeout_request.enable {
-                app = app.layer(TimeoutLayer::new(Duration::from_millis(
-                    timeout_request.timeout,
-                )));
+                app = app.layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    Duration::from_millis(timeout_request.timeout),
+                ));
                 tracing::info!("[Middleware] Adding timeout layer");
             }
         }
@@ -330,6 +309,7 @@ impl App {
             _ = terminate => {},
         }
 
+        crate::service::sys::s_sys_server_info::stop_trends();
         info!("signal received, starting graceful shutdown");
     }
 }

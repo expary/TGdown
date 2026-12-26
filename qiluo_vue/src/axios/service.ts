@@ -55,9 +55,7 @@ axiosInstance.interceptors.request.use(
     const url = config.url || ''
     config.signal = controller.signal
 
-    // 处理 mock 环境下的 URL
-    const mapKey = import.meta.env.VITE_USE_MOCK === 'true' ? url.replace('/mock', '') : url
-    abortControllerMap.set(mapKey, controller)
+    abortControllerMap.set(url, controller)
 
     return config
   },
@@ -76,8 +74,10 @@ axiosInstance.interceptors.response.use(
     // 2. Token 刷新检查
     const { isExpiredSoon, refershtoken } = userToken()
     if (isExpiredSoon && !refershtoken) {
-      // TODO: 实现 token 刷新逻辑
-      useUserStoreWithOut().freshToken()
+      // A failed refresh is handled by this interceptor and must not reject the original request.
+      void useUserStoreWithOut()
+        .freshToken()
+        .catch(() => {})
     }
 
     // 3. 文件流响应直接返回
@@ -123,7 +123,11 @@ axiosInstance.interceptors.response.use(
       // 特殊处理 401 未授权
       if (status === 401) {
         const userStore = useUserStoreWithOut()
-        userStore.logout()
+        // Ignore a rejected sign-in or a late response from a previous session.
+        const auth = error.config?.headers.Authorization
+        if (userStore.getToken && auth === userStore.getTokenType + ' ' + userStore.getToken) {
+          void userStore.logout()
+        }
         if (!responseData?.message) {
           errorMessage = '登录已过期，请重新登录'
         }

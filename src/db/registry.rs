@@ -346,24 +346,6 @@ impl DbRegistry {
         }
     }
 
-    pub(super) fn is_healthy(&self, idx: usize) -> bool {
-        let now = Instant::now();
-        let mut h = self.health.lock();
-
-        if let Some(opt) = h.down_until.get_mut(idx) {
-            match opt {
-                Some(until) if now >= *until => {
-                    *opt = None;
-                    true
-                }
-                Some(_) => false,
-                None => true,
-            }
-        } else {
-            true
-        }
-    }
-
     // 选择读库：优先健康读库；为空且允许回退 -> 写库；否则 None
     pub(super) fn pick_next_read_idx(&self, exclude: &HashSet<usize>) -> Option<usize> {
         let Some(rw) = &self.rw else {

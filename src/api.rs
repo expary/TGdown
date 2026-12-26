@@ -1,45 +1,32 @@
 pub mod sys_controll;
-pub mod test;
 pub mod tg;
 pub mod web_path;
-use crate::worker::invokefunction::{InvokeFunctionMsg, InvokeFunctionWorker};
-use crate::worker::AppWorker;
-use axum::Router;
-use web_path::WebPath;
+
+use axum::{Extension, Router};
+use std::sync::Arc;
+
 pub struct WebApi;
 
 impl WebApi {
     pub fn routers() -> Router {
-        let mut webpath = WebPath::new();
-
-        webpath = webpath.merge(sys_controll::router_sys());
-        webpath = webpath.merge(tg::router_tg());
-        webpath = webpath.merge(test::router_test());
-
-        webpath = webpath.final_to_path();
-        let expand_path = webpath.get_last_level_paths();
-
-        let invfun = InvokeFunctionMsg {
-            job_id: None,
-            callfun: "updateapi".to_owned(),
-            parmets: serde_json::to_string(&expand_path).unwrap(),
-        };
-        tokio::spawn(async move {
-            let _ = InvokeFunctionWorker::execute_async(invfun).await;
-        });
+        let paths = sys_controll::router_sys()
+            .merge(tg::router_tg())
+            .final_to_path();
         let mut router = Router::new();
-        for p in expand_path {
-            if let Some(method_router) = p.method_router.clone() {
-                router = router.route(&p.final_path, method_router);
+        // Build the permission list from the same routes that were actually mounted.
+        // Old databases may still contain registrations for removed scaffold modules.
+        let mut registered = Vec::new();
+        for path in paths.get_last_level_paths() {
+            if let Some(method) = path.method_router.clone() {
+                router = router.route(&path.final_path, method);
+                registered.push(path.final_path.clone());
             }
         }
-
-        Router::new().merge(router)
+        registered.sort_unstable();
+        router.layer(Extension(Arc::new(registered)))
     }
+
     pub fn white_routers() -> Router {
-        Router::new()
-            .merge(sys_controll::white_sys())
-            .merge(tg::white_tg())
-            .merge(test::white_test())
+        sys_controll::white_sys().merge(tg::white_tg())
     }
 }

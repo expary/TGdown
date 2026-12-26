@@ -20,7 +20,7 @@
 | [普通 worker](../src/worker/common/processor.rs) 请求阻塞取任务，但内存实现空队列立刻返回，单核持续空转。 | [内存队列](../src/cache/memory.rs) 先订阅通知再检查队列，按超时或入队事件唤醒。测试覆盖多消费者、命名空间、优先级和先进先出。 |
 | 同秒定时任务相互覆盖，更新执行时间时未报告变化；开启 `unique_for` 后首次入队反而被跳过。 | 同一分数保存多个成员，重排和删除仅影响对应成员；[入队逻辑](../src/worker/common/unit_of_work.rs) 修正首次、重复、过期的处理。日志改为队列、类型和编号，避免在中文字符中间做字节切片。 |
 | 普通 worker 数不限制 TG 任务。 | [TG 调度器](../src/service/tg/download_scheduler.rs) 覆盖创建、重启恢复、手动继续和周期扫描；每个 ID 至多一个等待项。拿到名额再核对暂停、删除及运行状态。等待期间不占用任务注册表锁。 |
-| 即使只有一个任务，grammers-client 0.12.0 对已知大小且可定位的超过 10 MiB 的文件也会用四路并发下载，已取回的块经无界队列等待写盘。 | 低配模板启用 `tg_sequential_downloads`。[任务和手动下载](../src/service/tg/stg_download.rs) 逐块写入临时文件，等待写操作完成才请求下一块。仍使用原有重试、长度核对和改名流程。未设置该开关时使用[有界分块下载](TELEGRAM_TRANSFERS.md)，最多同时拉取四块。该开关不改变[账号上传](../src/service/tg/account_publish.rs)和 [Bot 上传](../src/service/tg/media_pipeline.rs)的文件流读取方式。 |
+| 即使只有一个任务，grammers-client 0.12.0 对已知大小且可定位的超过 10 MiB 的文件也会用四路并发下载，已取回的块经无界队列等待写盘。 | 低配模板启用 `tg_sequential_downloads`。[任务和手动下载](../src/service/tg/stg_download.rs) 逐块写入临时文件，等待写操作完成才请求下一块。仍使用原有重试、长度核对和改名流程。未设置该开关时使用[有界分块下载](TELEGRAM_TRANSFERS.md)，按文件大小限制单文件并发，超过 10 MiB 时默认最多同时拉取八块。该开关还会将[账号大文件上传](../src/service/tg/account_publish/upload.rs)限制在原有的四路并发以内。[Bot 上传](../src/service/tg/media_pipeline.rs)沿用 HTTP 文件流。 |
 | 历史查找、相册分批和空闲保存重复处理整份记录。 | [下载服务](../src/service/tg/stg_download.rs) 用消息 ID 定位记录，重启时重建索引；只复制有待处理成员的分组并保留相册上下文。已进入监听、没有新消息或游标、无待处理记录且未暂停时直接恢复监听。首轮、恢复、失败、暂停、游标推进和发送确认仍走原保存路径。 |
 | 图片处理、复制及文件校验占用异步运行线程。 | [媒体管线](../src/service/tg/media_pipeline.rs) 将同步重活移到阻塞线程，同一批仍逐项等待；校验缓冲区从栈上 1 MiB 改为堆上 64 KiB。转码、截图、预览都能配置解码、滤镜和编码线程。 |
 | 压缩图片体积小，解码及缩放中间缓冲仍可能很大。 | 低配模板的 `tg_image_memory_mib: 128` 约束图片转换、统一封面和竖屏拼图的单图解码和缩放。测试覆盖小文件解码超限、缩放中间缓冲超限、正常缩图和原件复制。预算不覆盖编码器、额外画布、FFmpeg 或整个服务。 |

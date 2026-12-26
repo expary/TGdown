@@ -1,127 +1,102 @@
 <script setup lang="ts">
-import PanelGroup from './components/PanelGroup.vue'
-import { ElRow, ElCol, ElCard, ElSkeleton } from 'element-plus'
+import { computed } from 'vue'
+import { ElButton, ElCard, ElCol, ElEmpty, ElRow, ElSkeleton } from 'element-plus'
+import type { EChartsOption } from 'echarts'
 import { Echart } from '@/components/Echart'
-import { pieOptions, barOptions, lineOptions } from './echarts-data'
-import { ref, reactive } from 'vue'
-import {
-  getUserAccessSourceApi,
-  getWeeklyUserActivityApi,
-  getMonthlySalesApi
-} from '@/api/dashboard/analysis'
-import { set } from 'lodash-es'
-import { EChartsOption } from 'echarts'
 import { useI18n } from '@/hooks/web/useI18n'
+import { useAppStore } from '@/store/modules/app'
+import { useTgDashboard } from './useTgDashboard'
+import PanelGroup from './components/PanelGroup.vue'
+import ServerTrends from './components/ServerTrends.vue'
+import TaskActivity from './components/TaskActivity.vue'
 
 const { t } = useI18n()
-
-const loading = ref(true)
-
-const pieOptionsData = reactive<EChartsOption>(pieOptions) as EChartsOption
-
-// 用户来源
-const getUserAccessSource = async () => {
-  const res = await getUserAccessSourceApi().catch(() => {})
-  if (res) {
-    set(
-      pieOptionsData,
-      'legend.data',
-      res.data.map((v) => t(v.name))
-    )
-    pieOptionsData!.series![0].data = res.data.map((v) => {
-      return {
-        name: t(v.name),
-        value: v.value
-      }
-    })
-  }
-}
-
-const barOptionsData = reactive<EChartsOption>(barOptions) as EChartsOption
-
-// 周活跃量
-const getWeeklyUserActivity = async () => {
-  const res = await getWeeklyUserActivityApi().catch(() => {})
-  if (res) {
-    set(
-      barOptionsData,
-      'xAxis.data',
-      res.data.map((v) => t(v.name))
-    )
-    set(barOptionsData, 'series', [
-      {
-        name: t('analysis.activeQuantity'),
-        data: res.data.map((v) => v.value),
-        type: 'bar'
-      }
-    ])
-  }
-}
-
-const lineOptionsData = reactive<EChartsOption>(lineOptions) as EChartsOption
-
-// 每月销售总额
-const getMonthlySales = async () => {
-  const res = await getMonthlySalesApi().catch(() => {})
-  if (res) {
-    set(
-      lineOptionsData,
-      'xAxis.data',
-      res.data.map((v) => t(v.name))
-    )
-    set(lineOptionsData, 'series', [
-      {
-        name: t('analysis.estimate'),
-        smooth: true,
-        type: 'line',
-        data: res.data.map((v) => v.estimate),
-        animationDuration: 2800,
-        animationEasing: 'cubicInOut'
-      },
-      {
-        name: t('analysis.actual'),
-        smooth: true,
-        type: 'line',
-        itemStyle: {},
-        data: res.data.map((v) => v.actual),
-        animationDuration: 2800,
-        animationEasing: 'quadraticOut'
-      }
-    ])
-  }
-}
-
-const getAllApi = async () => {
-  await Promise.all([getUserAccessSource(), getWeeklyUserActivity(), getMonthlySales()])
-  loading.value = false
-}
-
-getAllApi()
+const app = useAppStore()
+const {
+  personal,
+  bots,
+  tasks,
+  templates,
+  statusLabel,
+  loading,
+  error,
+  refresh,
+  refreshTasks,
+  tasksUnavailable
+} = useTgDashboard(true)
+const chartText = computed(() => (app.getIsDark ? '#cfd3dc' : '#606266'))
+const accountTypeData = computed(() => {
+  if (!personal.value || !bots.value) return []
+  return [
+    {
+      name: t('analysis.personalAccounts'),
+      value: personal.value.total,
+      itemStyle: { color: '#409eff' }
+    },
+    { name: t('analysis.botAccounts'), value: bots.value.total, itemStyle: { color: '#8b5cf6' } }
+  ].filter((item) => item.value > 0)
+})
+const accountTypeOptions = computed<EChartsOption>(() => ({
+  tooltip: { trigger: 'item', renderMode: 'richText' },
+  legend: { bottom: 0, textStyle: { color: chartText.value } },
+  series: [
+    {
+      name: t('analysis.accountsByType'),
+      type: 'pie',
+      radius: ['44%', '70%'],
+      center: ['50%', '45%'],
+      minShowLabelAngle: 15,
+      label: { position: 'inside', formatter: '{c}', fontSize: 15, color: '#fff' },
+      data: accountTypeData.value
+    }
+  ]
+}))
 </script>
 
 <template>
-  <PanelGroup />
-  <ElRow :gutter="20" justify="space-between">
-    <ElCol :xl="10" :lg="10" :md="24" :sm="24" :xs="24">
-      <ElCard shadow="hover" class="mb-20px">
-        <ElSkeleton :loading="loading" animated>
-          <Echart :options="pieOptionsData" :height="300" />
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-    <ElCol :xl="14" :lg="14" :md="24" :sm="24" :xs="24">
-      <ElCard shadow="hover" class="mb-20px">
-        <ElSkeleton :loading="loading" animated>
-          <Echart :options="barOptionsData" :height="300" />
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-    <ElCol :span="24">
-      <ElCard shadow="hover" class="mb-20px">
-        <ElSkeleton :loading="loading" animated :rows="4">
-          <Echart :options="lineOptionsData" :height="350" />
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-  </ElRow>
+  <div>
+    <PanelGroup
+      :personal="personal?.total"
+      :bots="bots?.total"
+      :tasks="tasks?.length"
+      :templates="templates?.total"
+      :loading="loading"
+    />
+    <div v-if="error" class="mb-16px text-[var(--el-color-danger)]" role="alert">{{ error }}</div>
+    <ElRow :gutter="20">
+      <ElCol :lg="10" :span="24" class="mb-20px">
+        <ElCard shadow="hover">
+          <template #header>
+            <div class="flex items-center justify-between min-h-24px">
+              <span>{{ t('analysis.accountsByType') }}</span>
+              <ElButton link type="primary" :loading="loading" @click="refresh">{{
+                error ? t('analysis.retry') : t('analysis.refreshAll')
+              }}</ElButton>
+            </div>
+          </template>
+          <ElSkeleton :loading="loading && (!personal || !bots)" animated>
+            <Echart v-if="accountTypeData.length" :options="accountTypeOptions" :height="280" />
+            <ElEmpty
+              v-else
+              class="h-280px"
+              :description="
+                personal && bots ? t('analysis.noAccounts') : t('workplace.dataUnavailable')
+              "
+              :image-size="90"
+            />
+          </ElSkeleton>
+        </ElCard>
+      </ElCol>
+      <ElCol :lg="14" :span="24" class="mb-20px">
+        <TaskActivity
+          :tasks="tasks"
+          :loading="loading"
+          :unavailable="tasksUnavailable"
+          :status-label="statusLabel"
+          :refresh="refreshTasks"
+        />
+      </ElCol>
+    </ElRow>
+    <ServerTrends />
+  </div>
 </template>

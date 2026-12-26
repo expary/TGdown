@@ -4,7 +4,7 @@ use crate::common::{error::Result, tera};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_variant::to_variant_name;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::env;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -18,7 +18,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub workers: Workers,
     pub auth: Auth,
-    pub mailer: Option<Mailer>,
     pub snowgenera: SnowGenerator,
     pub system: System,
 }
@@ -327,12 +326,11 @@ impl Server {
     }
 }
 
-/// Background worker configuration
+/// Telegram worker configuration
 /// Example (development):
 /// ```yaml
 /// # config/development.yaml
 /// workers:
-///   num_workers: 1
 ///   tg_max_concurrent_tasks: 1
 ///   tg_monitor_batch_size: 20
 ///   tg_max_backfill_items: 500
@@ -343,11 +341,6 @@ impl Server {
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Workers {
-    /// Custom queue names declaration. Required if you set up a dedicated
-    /// worker against a dedicated queue.
-    pub queues: Option<Vec<String>>,
-    /// The number of workers to start
-    pub num_workers: u16,
     /// Concurrent TG download/publish cycles in this process. Omit for no cap.
     #[serde(default)]
     pub tg_max_concurrent_tasks: Option<std::num::NonZeroU16>,
@@ -456,64 +449,6 @@ pub struct EnableMiddleware {
     pub enable: bool,
 }
 
-/// Mailer configuration
-///
-/// Example (development), to capture mails with something like [mailcrab](https://github.com/tweedegolf/mailcrab):
-/// ```yaml
-/// # config/development.yaml
-/// mailer:
-///   smtp:
-///     enable: true
-///     host: localhost
-///     port: 1025
-///     secure: false
-/// ```
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Mailer {
-    pub smtp: Option<SmtpMailer>,
-
-    #[serde(default)]
-    pub stub: bool,
-}
-
-/// Initializers configuration
-///
-/// Example (development): To configure settings for oauth2 or custom view
-/// engine
-/// ```yaml
-/// # config/development.yaml
-/// initializers:
-///  oauth2:
-///   authorization_code: # Authorization code grant type
-///     - client_identifier: google # Identifier for the `OAuth2` provider.
-///       Replace 'google' with your provider's name if different, must be
-///       unique within the oauth2 config. ... # other fields
-pub type Initializers = BTreeMap<String, serde_json::Value>;
-
-/// SMTP mailer configuration structure.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct SmtpMailer {
-    pub enable: bool,
-    /// SMTP host. for example: localhost, smtp.gmail.com etc.
-    pub host: String,
-    /// SMTP port/
-    pub port: u16,
-    /// Enable TLS
-    pub secure: bool,
-    /// Auth SMTP server
-    pub auth: Option<MailerAuth>,
-    /// Default from sender, e.g. "MyApp <noreply@example.com>"
-    pub from: Option<String>,
-}
-
-/// Authentication details for the mailer
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct MailerAuth {
-    /// User
-    pub user: String,
-    /// Password
-    pub password: String,
-}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CacheConfig {
     pub cache_type: String,
@@ -539,7 +474,6 @@ mod lowmem_tests {
         assert_eq!(routing.default.as_ref(), Some(&db.name));
         assert_eq!(routing.write.as_ref(), Some(&db.name));
         assert!(routing.reads.unwrap_or_default().is_empty());
-        assert_eq!(config.workers.num_workers, 1);
         assert_eq!(config.workers.tg_max_concurrent_tasks.unwrap().get(), 1);
         assert_eq!(config.workers.tg_monitor_batch_size.unwrap().get(), 20);
         assert_eq!(config.workers.tg_max_backfill_items.unwrap().get(), 500);

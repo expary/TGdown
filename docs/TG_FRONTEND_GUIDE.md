@@ -8,7 +8,7 @@
 
 ```bash
 cd qiluo_vue
-pnpm install
+pnpm install --frozen-lockfile
 cp -n .env.example .env.base.local
 pnpm dev
 ```
@@ -23,6 +23,8 @@ pnpm dev
 
 | 使用入口 | 页面 | 相关请求 |
 | --- | --- | --- |
+| 首页 → 分析页、工作台 | [分析页](../qiluo_vue/src/views/Dashboard/Analysis.vue)、[工作台](../qiluo_vue/src/views/Dashboard/Workplace.vue) | [本地 TG 统计](../qiluo_vue/src/api/dashboard/tg.ts) |
+| 首页 → 分析页 → 服务器监控 | [ServerTrends](../qiluo_vue/src/views/Dashboard/components/ServerTrends.vue) | [服务器采样流](../qiluo_vue/src/api/serverinfo/index.ts) |
 | 账号设置 → 应用设置 | [AppConfig](../qiluo_vue/src/views/Tg/AppConfig/AppConfig.vue) | [应用配置](../qiluo_vue/src/api/tgappconfig/index.ts) |
 | 账号设置 → TG 账号 | [TgUser](../qiluo_vue/src/views/Tg/TgUser/TgUser.vue) | [账号](../qiluo_vue/src/api/tgaccount/index.ts)、[登录与群组](../qiluo_vue/src/api/tglogin/index.ts) |
 | 账号设置 → 机器人 | [TgBot](../qiluo_vue/src/views/Tg/TgBot/TgBot.vue) | [Bot 会话](../qiluo_vue/src/api/tgbotchat/index.ts) |
@@ -30,7 +32,27 @@ pnpm dev
 | 媒体下载 → 创建任务、刷新任务 | [Download](../qiluo_vue/src/views/Tg/Download/Download.vue) | [任务与记录](../qiluo_vue/src/api/tgdownload/index.ts) |
 | 媒体下载 → 管理任务模板 | [DownloadTemplates](../qiluo_vue/src/views/Tg/DownloadTemplates/DownloadTemplates.vue) | [模板与关键词词库](../qiluo_vue/src/api/tgdownload/index.ts) |
 
+首页通过现有的 TG 只读接口统计数据。个人账号和机器人分别读取 `/tg/account/list` 第一页的 3 条记录，卡片使用接口返回的 `total`。下载任务取自 `/tg/download/tasks`，模板取自 `/tg/download/templates`。工作台的最近任务每页显示 5 条，模板最多显示 5 个。媒体下载页的消息明细每页显示 10 条。运行中任务包括正在下载、监听和暂停中的任务，排队任务单独计入任务总数。
+
+[首页数据加载逻辑](../qiluo_vue/src/views/Dashboard/useTgDashboard.ts)在进入页面、重新激活或切回浏览器标签时刷新。分析页有运行或排队任务时每 2 秒更新任务，有监听或暂停任务时每 5 秒更新，空闲或请求失败时每 15 秒重试。工作台和分析页共用相同的刷新策略。切走页面或标签不可见时均暂停更新。单个来源失败会保留该来源的上次结果，首次失败显示不可用，可手动重试。在 `qiluo_vue` 目录运行 `node scripts/tg-dashboard-regression.cjs` 可复测。
+
+[前端路由](../qiluo_vue/src/store/modules/permission.ts)从服务端已授权的菜单中仅注册首页和 TG 下载。旧的系统管理、系统监控、测试和工具地址会跳转到可用首页。后端只返回保留的路由和授权，旧库中的其他记录不删除。顶栏的主题开关与登录页共用应用主题状态。
+
 [账号设置](../qiluo_vue/src/views/Tg/AccountSettings/AccountSettings.vue)按当前分栏加载对应面板。切换分栏会更换组件，异步操作需处理组件卸载。下载和模板页沿用 `ContentWrap`、原有工具栏和 Element Plus 弹窗。排查显示问题时先核对当前页面的局部样式和组件属性，避免改动全局样式影响其他业务。
+
+## 服务器监控和历史回看
+
+CPU 占用率读左轴，网络收发和磁盘读写速率共用右轴。点击指标名称可以隐藏或恢复对应曲线，右轴会随可见曲线调整量程。默认开启的「平滑」对相邻数据加权，只影响曲线形状。悬停时显示该时间点的采样值或分钟均值，峰值取自所选时段的原始采样。
+
+[资源圆盘](../qiluo_vue/src/views/Dashboard/components/ResourceGauges.vue)在宽屏上位于曲线右侧，在窄屏上移到图表下方。CPU 圆盘显示占用率和系统报告的核心、线程数。内存和存储显示已用量和总量，悬停可查看可用量。存储按挂载卷汇总，已用量为总量减去服务可用空间，包含系统保留空间。历史回看时圆盘跟随所选时段的最后一条记录，分钟汇总保留该分钟末次采样的容量。
+
+切换 5 分钟、30 分钟、1 小时、6 小时或 24 小时查看趋势。「历史回看」会固定当前画面，拖动时间轴或点击左右箭头可以浏览更早的记录。所选时长覆盖全部记录时，页面会提示「已显示全部记录」。点击「回到实时」可以跟上最新采样。
+
+[后端采样器](../src/service/sys/s_sys_server_info/trends.rs)每 2 秒记录一次整机 CPU、内存、存储、非回环网卡的收发速率和磁盘读写速率。速率根据同一设备两次计数的差值和实际间隔计算。旧记录中缺失的指标或系统无法提供的读数显示为「—」，空闲设备的实测零速率显示为「0 B/s」。
+
+最近 30 分钟可以查看明细，较早的时段按分钟汇总，最多回看 24 小时。每 5 次采样批量写入一次，正常关闭会写入剩余记录。服务进程需要能写入工作目录下的 `data/server-trends/`，容器部署时可持久化该目录。服务重启或采样中断会在曲线上留下间隔。
+
+`GET /api/sys/serverinfo/server_update?trends=true` 沿用服务器监控权限，首次连接和重连会发送历史快照，之后增量更新。旧版服务只能显示最近 5 分钟的实时数据。运行 `node scripts/server-trends-regression.cjs` 可在 `qiluo_vue` 目录下检查时段边界、平滑处理和历史合并。
 
 ## 请求、表格与弹窗
 
@@ -64,11 +86,23 @@ pnpm dev
 1. 已登录时直接打开 `/#/tg-download/download?template_id=<模板ID>`。页面并发读取 TG 账号、Bot 账号、模板和任务。初始化成功后，创建弹窗复用这次读取的账号和模板，按模板配置预选数量和顺序。手动重新打开弹窗会刷新依赖列表。
 2. 来源和上传账号相同时，合并当前弹窗内未完成的群组请求。头像键包含账号、群组 ID、会话类型和头像编号。成功和失败都会移除对应的在途请求；新弹窗不会复用旧弹窗尚未完成的请求。只有当前选择有效时才写回结果。
 3. 任务列表只在浏览器标签可见、下载页处于激活状态时每 5 秒刷新。切到后台或进入 KeepAlive 缓存时停表；返回时立即检查，已有请求在途就跳过，卸载时移除定时器和监听。此处刷新的是页面状态，后端监听新媒体不受影响。“刷新任务”只更新任务列表，账号、模板和任务的错误各自清除。
-4. 原搜索框在本地匹配任务 ID、账号 ID 或名称、群组 ID、会话类型、状态及其中文名称、模板名和当前文件名。详情按消息 ID 索引回复目标、按相册 ID 查找数量。只读详情用 `shallowRef` 整批替换，避免逐条创建响应式对象。关闭详情后清空记录、筛选和关联索引，快速重开时旧响应不得覆盖新任务。
+4. 搜索框在本地匹配任务 ID、账号 ID 或名称、来源群和目标群 ID、会话类型、状态及其中文名称、模板名和当前文件名。详情按消息 ID 索引回复目标、按相册 ID 查找数量。只读详情用 `shallowRef` 整批替换，避免逐条创建响应式对象。关闭详情后清空记录、筛选和关联索引，快速重开时旧响应不得覆盖新任务。
+
+### 任务进度看板
+
+- 打开「转发记录」或「下载记录」后，页面分别请求会话资源和任务明细。来源账号读取来源群或频道，发布账号读取目标群或频道。两张卡片分别汇总该账号可见的照片、视频和文件，包含任务开始前的内容。仅下载任务只展示来源。Bot 无法读取目标历史，统计失败时显示「—」和原因。
+- `GET /api/tg/download/tasks/resources` 接收 `task_id` 和可选的 `refresh=true`。返回 `source_counts`（来源）、`counts`（发布目标，仅下载时为来源）、两侧的会话名称、内容保护、错误原因、目标发言限制、跨账号直接转发能力及查询时间。查询不改变任务状态或监听游标，暂停时也能点「刷新资源」。
+- 两端的 Telegram 请求并行执行，每端最多等待 9 秒。汇总计数全为零或不完整时，分别查询三类媒体的搜索总数。全部确认后才显示 0，估算值标注「约」。成功结果缓存 60 秒，失败结果缓存 15 秒。手动刷新可立即重查，3 秒内的连续手动请求会合并。
+- 转发进度按已收到目标回执的源消息数除以本任务匹配数计算。持续监听时，进度会随新消息变化。空任务不计算百分比。来源和目标的资源总数均不作转发进度的分母。
+- 原样转发优先按消息 ID 发送。来源群、频道或单条消息限制直接转发，目标开启内容保护，或发布账号无法直接引用来源时，来源账号会尝试读取媒体文件，发布账号再将其上传到目标会话。重新上传会保留原文件名和说明文字，但不保留原转发标记。Telegram 拒绝读取文件或目标不允许发布时，任务停止并显示原因。纯文字仅支持直接转发。网络超时或回执不明确不会触发第二次发送。
+- 同一相册使用相同传输方式，完成该组下载、上传并取得回执后，清理任务专属的临时文件，再处理下一组。选择按单条消息分组时逐条处理。记录以 `forward_via_upload` 保存选定的方式，媒体下载和重新上传进度只统计需传输文件的记录。大文件传输中可查看当前文件的字节、速度与剩余时间，文件传完后才会计入已下载条数。
+- 上次任务因来源限制在扫描前停止时，打开「转发记录」并点击「重试」，核对目标后选择「确认继续」。任务会按原有筛选和回溯范围重新扫描。若已有发送记录，在继续前先核对回执，避免重复发送。
+- 下载进度计入已去重的文件，已下载数量单独列出。上传进度按确认回执统计，视频预览独立计数。文件的字节进度达到 100% 后仍可能需要等待 Telegram 确认。
+- 明细每页展示 10 条。翻页、按相册或回复链筛选都不改变任务统计。
 
 ## 首屏与构建
 
-[表单控件映射](../qiluo_vue/src/components/Form/src/helper/componentMap.ts)按需加载编辑器和图标选择器。[UnoCSS 配置](../qiluo_vue/uno.config.ts)复用图标集合的首次读取，并将三套后台离线图标放入 `catalog` 层。菜单和图标选择器显式导入该层。动态菜单图标来自后端，清理未使用资源时不能仅依据页面源码中出现的图标名判断。
+[UnoCSS 配置](../qiluo_vue/uno.config.ts)按源码中使用的图标生成样式。服务端菜单和动态生成的图标由[离线图标清单](../qiluo_vue/src/components/Icon/src/shellIcons.ts)补充。增加菜单或更换图标后请运行 `pnpm check:icons dist`，同时检查浅色和暗色主题。验证脚本会检查入口图标、动态菜单图标及是否意外打包完整图标库。
 
 需要复测离线拆分时，使用 `VITE_USE_ONLINE_ICON=false` 和 `VITE_USE_CSS_SPLIT=true`。检查登录浅色与深色主题、语言图标，再检查登录后的动态菜单。在线图标模式和关闭 CSS 拆分时的资源请求会有所不同。
 

@@ -11,6 +11,7 @@ import {
   ElMessage,
   ElMessageBox,
   ElOption,
+  ElPagination,
   ElSelect,
   ElSegmented,
   ElTable,
@@ -18,6 +19,8 @@ import {
   ElTag
 } from 'element-plus'
 import { ContentWrap } from '@/components/ContentWrap'
+import TaskBoard from './components/TaskBoard.vue'
+import ProgressMeter from './components/ProgressMeter.vue'
 import TransferProgress from './components/TransferProgress.vue'
 import { useTaskDetail } from './useTaskDetail'
 import { modeLabel, rangeLabel, taskMode, usesHistoryCount } from '../task-mode'
@@ -77,7 +80,10 @@ const {
   detailRecords,
   detailRelationFilter,
   detailIsForward,
-  forwardedCount,
+  delivery,
+  resources,
+  resourcesLoading,
+  refreshResources,
   albumGroups,
   replyRelations,
   visibleDetailRecords,
@@ -90,6 +96,22 @@ const {
   publishReceiptLabel,
   recordStatus
 } = useTaskDetail()
+const recordPage = ref(1)
+const pageSize = 10
+const pageRecords = computed(() => {
+  const from = (recordPage.value - 1) * pageSize
+  return visibleDetailRecords.value.slice(from, from + pageSize)
+})
+watch([detailRelationFilter, detailDialogVisible], () => {
+  recordPage.value = 1
+})
+watch(
+  () => visibleDetailRecords.value.length,
+  (total) => {
+    const lastPage = Math.max(1, Math.ceil(total / pageSize))
+    if (recordPage.value > lastPage) recordPage.value = lastPage
+  }
+)
 const avatarCache = new Map<string, string>()
 const pendingGroups = new Map<string, ReturnType<typeof GetTgGroups>>()
 const pendingAvatars = new Map<string, ReturnType<typeof GetTgGroupAvatar>>()
@@ -178,6 +200,7 @@ const filteredTasks = computed(() => {
       task.account_id,
       accountName(task.account_id),
       task.peer_id,
+      task.target_chat_id,
       task.chat_type,
       task.status,
       taskStatusLabels[task.status] || '',
@@ -530,6 +553,14 @@ const deleteTask = async (task: TgDownloadTask) => {
     deletingTask.value = null
   }
 }
+const taskStatus = (task: TgDownloadTask) => {
+  if (task.status === 'running') {
+    if (task.transfer_progress?.phase === 'downloading') return '下载中'
+    if (task.transfer_progress?.phase === 'uploading') return '上传中'
+    if (task.target_count === 0) return '扫描中'
+  }
+  return taskStatusLabels[task.status] || '等待中'
+}
 const toggleTaskPause = async (task: TgDownloadTask) => {
   if (!componentActive || taskActionId.value || task.status === 'pausing') return
   taskActionId.value = task.task_id
@@ -542,7 +573,11 @@ const toggleTaskPause = async (task: TgDownloadTask) => {
         await ElMessageBox.confirm(
           mode === 'download'
             ? '确认重试此下载任务？'
-            : `继续前请先核对${target}。已确认的消息会跳过，未收到回执的消息可能已发出，继续可能导致重复。`,
+            : mode === 'forward' && task.target_count === 0 && task.target_chat_id
+              ? '将扫描来源并发送到 ' +
+                task.target_chat_id +
+                '。无法直接转发的媒体会下载后重新上传，不保留转发标记。确认继续？'
+              : `继续前请先核对${target}。已确认的消息会跳过，未收到回执的消息可能已发出，继续可能导致重复。`,
           '确认继续' + action + '任务',
           { type: 'warning', confirmButtonText: '确认继续', cancelButtonText: '取消' }
         )
@@ -554,12 +589,16 @@ const toggleTaskPause = async (task: TgDownloadTask) => {
     if (task.status === 'paused' || task.status === 'error') {
       await ResumeTgDownloadTask({ task_id: task.task_id })
       if (!componentActive) return
-      ElMessage.success('任务已继续')
+      ElMessage.info('已加入执行队列，可在任务记录中查看进度')
     } else {
       await PauseTgDownloadTask({ task_id: task.task_id })
       if (!componentActive) return
       ElMessage.success(
-        task.status === 'running' ? '已请求暂停，当前消息处理完成后生效' : '任务已暂停'
+        task.status !== 'running'
+          ? '任务已暂停'
+          : task.transfer_progress?.phase === 'downloading'
+            ? '已请求暂停，未完成的下载将清理，继续时重新下载'
+            : '已请求暂停，当前操作结束后生效'
       )
     }
     await loadTasks()
@@ -577,13 +616,16 @@ const recordStatusLabel = (status: string) =>
     downloading: '下载中',
     downloaded: '已下载',
     forwarded: '已转发',
+    uploaded: '已上传',
+    pending_download: '待下载',
+    pending_upload: '待上传',
     pending_forward: '待转发',
     unconfirmed: '待核对',
     skipped: '已跳过',
     failed: '失败'
   })[status] || status
 const recordStatusType = (status: string) =>
-  status === 'downloaded' || status === 'forwarded'
+  status === 'downloaded' || status === 'forwarded' || status === 'uploaded'
     ? 'success'
     : status === 'failed'
       ? 'danger'
@@ -717,15 +759,13 @@ onUnmounted(() => {
         <div class="tg-download__task-main">
           <strong>{{ accountName(task.account_id) }} · {{ task.peer_id }}</strong>
           <span>{{ modeLabel(task.rules) }}</span>
-          <span v-if="isForwardTask(task)">匹配 {{ task.target_count ?? 0 }} 条</span>
-          <template v-else>
-            <span>目标 {{ task.target_count ?? task.limit }} 个</span>
-            <span>已下载 {{ task.downloaded_count ?? 0 }} 个</span>
-            <span v-if="task.deduplicated_count">去重 {{ task.deduplicated_count }} 个</span>
-            <span v-if="task.current_file_name" class="tg-download__task-current"
-              >当前：{{ task.current_file_name }}</span
-            >
-          </template>
+          <span v-if="task.target_chat_id">目标群 {{ task.target_chat_id }}</span>
+          <span v-if="task.deduplicated_count && !isForwardTask(task)"
+            >去重 {{ task.deduplicated_count }} 个</span
+          >
+          <span v-if="task.current_file_name" class="tg-download__task-current"
+            >当前：{{ task.current_file_name }}</span
+          >
           <span v-if="task.template_name">模板：{{ task.template_name }}</span>
           <span>{{ task.order === 'asc' ? '正序（旧 → 新）' : '倒序（新 → 旧）' }}</span>
           <span>{{ task.monitor ? '持续监听' : '仅历史消息' }}</span>
@@ -740,14 +780,28 @@ onUnmounted(() => {
                     : 'info'
             "
           >
-            {{ taskStatusLabels[task.status] || '等待中' }}
+            {{ taskStatus(task) }}
           </ElTag>
           <span v-if="task.error" class="tg-download__task-error">{{ task.error }}</span>
-          <TransferProgress
-            v-if="!isForwardTask(task)"
-            :progress="task.transfer_progress"
+          <ProgressMeter
+            class="tg-download__list-progress"
+            compact
+            :label="
+              isForwardTask(task)
+                ? '已转发'
+                : task.deduplicated_count
+                  ? '下载进度（含去重）'
+                  : '已下载'
+            "
+            :done="
+              isForwardTask(task)
+                ? task.forwarded_count
+                : (task.downloaded_count ?? 0) + (task.deduplicated_count ?? 0)
+            "
+            :total="task.target_count"
             :task-status="task.status"
           />
+          <TransferProgress :progress="task.transfer_progress" :task-status="task.status" />
         </div>
         <div class="tg-download__task-actions"
           ><BaseButton
@@ -964,6 +1018,13 @@ onUnmounted(() => {
             ]"
         /></div>
         <ElAlert
+          v-if="isForwardMode && !forwardsToSource"
+          type="info"
+          :closable="false"
+          class="mb-12px"
+          title="优先直接转发。来源、消息或目标限制转发，或发布账号无法引用来源时，可读取的媒体会下载后重新上传，不保留转发标记。"
+        />
+        <ElAlert
           v-if="forwardsToSource"
           type="warning"
           :closable="false"
@@ -1001,37 +1062,78 @@ onUnmounted(() => {
       v-model="detailDialogVisible"
       :title="detailIsForward ? '转发记录' : '详细下载记录'"
       width="min(1100px, 96vw)"
+      class="tg-download__detail"
+      align-center
       destroy-on-close
     >
-      <ElAlert v-if="detailError" type="error" :closable="false" :title="detailError" />
-      <div class="tg-download__detail-summary">
-        <template v-if="detailIsForward">
-          <span>匹配 {{ detailTask?.target_count ?? detailRecords.length }} 条</span>
-          <span v-if="!detailLoading && !detailError">已转发 {{ forwardedCount }} 条</span>
-        </template>
-        <template v-else>
-          <span>目标 {{ detailTask?.target_count ?? detailTask?.limit ?? 0 }} 个</span>
-          <span>已下载 {{ detailTask?.downloaded_count ?? 0 }} 个</span>
-          <span>去重 {{ detailTask?.deduplicated_count ?? 0 }} 个</span>
-        </template>
-        <span>{{
-          detailTask?.monitor
-            ? detailTask.status === 'monitoring'
-              ? '监听中 · 每 15 秒增量扫描'
-              : '持续监听模式'
-            : '仅历史消息，处理完成后结束'
-        }}</span>
+      <template #header="{ titleId }">
+        <div class="tg-download__heading">
+          <strong :id="titleId">{{ detailIsForward ? '转发记录' : '详细下载记录' }}</strong>
+          <ElTag
+            v-if="detailTask"
+            size="small"
+            :type="
+              detailTask.status === 'error'
+                ? 'danger'
+                : detailTask.status === 'paused'
+                  ? 'warning'
+                  : detailTask.status === 'completed'
+                    ? 'success'
+                    : 'primary'
+            "
+          >
+            {{ taskStatus(detailTask) }}
+          </ElTag>
+          <span v-if="detailTask"
+            >{{ modeLabel(detailTask.rules) }} ·
+            {{ detailTask.monitor ? '持续监听' : '仅历史消息' }}</span
+          >
+          <BaseButton
+            v-if="
+              detailTask &&
+              ['paused', 'error'].includes(detailTask.status) &&
+              !detailError &&
+              !tasksError &&
+              !detailLoading
+            "
+            type="primary"
+            size="small"
+            :loading="taskActionId === detailTask.task_id"
+            @click="toggleTaskPause(detailTask)"
+            >{{ detailTask.status === 'error' ? '重试' : '继续' }}</BaseButton
+          >
+        </div>
+      </template>
+      <ElAlert
+        v-if="detailError || tasksError || detailTask?.error"
+        type="error"
+        :closable="false"
+        :title="detailError || tasksError || detailTask?.error || ''"
+      />
+      <TaskBoard
+        v-if="detailTask"
+        :task="detailTask"
+        :resources="resources"
+        :resources-loading="resourcesLoading"
+        @refresh-resources="refreshResources"
+        :delivery="delivery"
+        :records="detailRecords.length"
+        :ready="!detailLoading && !detailError"
+      />
+      <div class="tg-download__records-heading">
+        <strong>消息明细</strong>
+        <span v-if="!detailLoading && !detailError">
+          共 {{ visibleDetailRecords.length }} 条<template
+            v-if="visibleDetailRecords.length > pageSize"
+          >
+            · 每页 {{ pageSize }} 条</template
+          >
+        </span>
         <span v-if="albumGroups.length"
           >相册 {{ albumGroups.length }} 组 ·
           {{ albumGroups.reduce((sum, group) => sum + group.records.length, 0) }} 项</span
         >
       </div>
-      <TransferProgress
-        v-if="!detailIsForward"
-        :progress="detailTask?.transfer_progress"
-        :task-status="detailTask?.status"
-        class="tg-download__detail-transfer"
-      />
       <div v-if="albumGroups.length" class="tg-download__album-panel">
         <div class="tg-download__relation-heading">相册分组</div>
         <div class="tg-download__album-groups">
@@ -1082,24 +1184,47 @@ onUnmounted(() => {
         >
         <BaseButton size="small" @click="detailRelationFilter = null">显示全部记录</BaseButton>
       </div>
-      <ElTable :data="visibleDetailRecords" border stripe v-loading="detailLoading" max-height="460"
-        ><ElTableColumn prop="message_id" label="消息 ID" width="100" /><ElTableColumn
-          v-if="!detailIsForward"
-          label="文件名"
-          min-width="220"
-          show-overflow-tooltip
+      <ElTable :data="pageRecords" stripe v-loading="detailLoading" class="tg-download__records">
+        <template #empty>
+          <span v-if="!detailLoading">{{
+            detailError
+              ? '记录加载失败'
+              : detailRelationFilter
+                ? '未找到关联记录'
+                : detailTask?.status === 'pending'
+                  ? '已加入队列，等待执行'
+                  : detailTask?.status === 'running'
+                    ? '正在扫描来源消息…'
+                    : detailTask?.status === 'error'
+                      ? '上次执行失败，请查看上方原因后重试'
+                      : detailTask?.status === 'paused'
+                        ? '任务已暂停，暂无匹配记录'
+                        : detailTask?.status === 'monitoring'
+                          ? '正在监听，等待匹配的新消息'
+                          : '暂无匹配记录'
+          }}</span>
+        </template>
+        <ElTableColumn prop="message_id" label="消息 ID" width="96" /><ElTableColumn
+          label="状态"
+          width="100"
+          ><template #default="{ row }"
+            ><ElTag :type="recordStatusType(recordStatus(row))">{{
+              recordStatusLabel(recordStatus(row))
+            }}</ElTag></template
+          ></ElTableColumn
+        ><ElTableColumn v-if="!detailIsForward" label="文件名" min-width="220" show-overflow-tooltip
           ><template #default="{ row }">{{
             displayFileName(row.file_name)
           }}</template></ElTableColumn
-        ><ElTableColumn label="类型" width="90"
+        ><ElTableColumn label="类型" width="76"
           ><template #default="{ row }">{{
             recordMediaTypeLabel(row.media_type)
           }}</template></ElTableColumn
-        ><ElTableColumn label="消息文字" min-width="240" show-overflow-tooltip
+        ><ElTableColumn label="消息文字" min-width="158" show-overflow-tooltip
           ><template #default="{ row }">{{ row.caption?.trim() || '—' }}</template></ElTableColumn
         ><ElTableColumn v-if="!detailIsForward" label="大小" width="100"
           ><template #default="{ row }">{{ formatFileSize(row.size) }}</template></ElTableColumn
-        ><ElTableColumn label="关联" min-width="170" show-overflow-tooltip
+        ><ElTableColumn label="关联" min-width="137" show-overflow-tooltip
           ><template #default="{ row }">
             <div class="tg-download__relation-cell">
               <ElTag
@@ -1127,16 +1252,10 @@ onUnmounted(() => {
               <span v-if="!row.grouped_id && row.reply_to_message_id == null">—</span>
             </div>
           </template></ElTableColumn
-        ><ElTableColumn label="状态" width="100"
-          ><template #default="{ row }"
-            ><ElTag :type="recordStatusType(recordStatus(row))">{{
-              recordStatusLabel(recordStatus(row))
-            }}</ElTag></template
-          ></ElTableColumn
         ><ElTableColumn
           v-if="detailTask?.rules?.publish_mode && detailTask.rules.publish_mode !== 'none'"
           :label="detailIsForward ? '转发回执' : '发布回执'"
-          min-width="155"
+          min-width="112"
           show-overflow-tooltip
           ><template #default="{ row }">{{ publishReceiptLabel(row) }}</template></ElTableColumn
         ><ElTableColumn
@@ -1155,12 +1274,25 @@ onUnmounted(() => {
           ><template #default="{ row }">{{
             row.deduplicated ? '是' : '否'
           }}</template></ElTableColumn
-        ><ElTableColumn prop="date" label="消息时间" width="180" /><ElTableColumn
+        ><ElTableColumn
+          prop="date"
+          label="消息时间"
+          width="175"
+          show-overflow-tooltip /><ElTableColumn
           prop="error"
           label="错误"
-          min-width="180"
+          min-width="104"
           show-overflow-tooltip
       /></ElTable>
+      <ElPagination
+        v-if="visibleDetailRecords.length > pageSize"
+        v-model:current-page="recordPage"
+        :total="visibleDetailRecords.length"
+        :page-size="pageSize"
+        :pager-count="5"
+        layout="prev, pager, next"
+        size="small"
+      />
     </ElDialog>
   </ContentWrap>
 </template>
@@ -1190,6 +1322,8 @@ onUnmounted(() => {
   border-radius: 4px;
 }
 .tg-download__task-main {
+  flex: 1;
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1200,8 +1334,11 @@ onUnmounted(() => {
   color: var(--el-text-color-secondary);
   font-size: 12px;
 }
-.tg-download__detail-transfer {
-  margin-bottom: 16px;
+.tg-download__list-progress,
+.tg-download__task-main > .tg-transfer-progress {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 680px;
 }
 .tg-download__task-actions {
   display: flex;
@@ -1243,12 +1380,88 @@ onUnmounted(() => {
 .tg-download__dialog-order {
   align-items: flex-start;
 }
-.tg-download__detail-summary {
+.tg-download__detail {
+  font-family:
+    system-ui,
+    -apple-system,
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+  max-height: 94vh;
+  max-height: 94dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+}
+.tg-download__detail .el-dialog__header {
+  flex: none;
+  height: auto;
+  padding: 0 36px 14px 0;
+}
+.tg-download__detail .el-dialog__body {
+  padding: 16px 4px 4px !important;
+}
+.tg-download__detail .el-dialog__body {
+  overflow-y: auto;
+  min-height: 0;
+}
+.tg-download__detail .el-alert {
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+.tg-download__heading,
+.tg-download__records-heading {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
-  margin-bottom: 12px;
-  color: var(--el-text-color-secondary);
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+}
+.tg-download__heading strong {
+  font-size: 18px;
+  color: var(--el-text-color-primary);
+}
+.tg-download__records-heading {
+  margin: 14px 0 10px;
+}
+.tg-download__records-heading strong {
+  font-size: 15px;
+  color: var(--el-text-color-primary);
+}
+.tg-download__records {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+}
+.tg-download__records .el-table__empty-block {
+  min-height: 92px;
+}
+.tg-download__detail .el-pagination {
+  margin-top: 10px;
+  justify-content: flex-end;
+}
+.tg-download__album-groups,
+.tg-download__reply-list {
+  max-height: 120px;
+  overflow-y: auto;
+}
+@media (max-width: 760px) {
+  .tg-download__task {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .tg-download__toolbar {
+    flex-wrap: wrap;
+  }
+  .tg-download__search {
+    flex-basis: 100%;
+  }
+  .tg-download__task-actions {
+    flex-wrap: wrap;
+  }
+  .tg-download__detail .el-dialog__body {
+    padding: 12px 0 0 !important;
+  }
 }
 .tg-download__album-panel,
 .tg-download__reply-panel {

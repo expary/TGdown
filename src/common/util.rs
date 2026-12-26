@@ -76,6 +76,24 @@ pub fn normalize_proxy_host(host: &str) -> Result<String> {
     Ok(host.to_string())
 }
 
+// Argon2 uses a large working buffer. Keep one active job per admin server and
+// release its permit in the blocking task even if the client disconnects.
+pub(crate) async fn password_job<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = SLOT
+        .acquire()
+        .await
+        .map_err(|_| "Password service unavailable")?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| Error::internal_error("Password service unavailable"))?
+}
+
 pub fn hash_password(pass: &str) -> Result<String> {
     let arg2 = Argon2::new(
         argon2::Algorithm::Argon2id,

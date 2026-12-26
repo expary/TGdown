@@ -8,4 +8,3 @@ pub mod db;
 pub mod midle_ware;
 pub mod model;
 pub mod service;
-pub mod worker;

@@ -7,7 +7,7 @@
 在 `qiluo_vue` 目录执行。项目声明 Node.js ≥ 18、pnpm ≥ 8.1；本次验证使用 Node.js 22。已有本地配置时保留原文件。
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 cp -n .env.example .env.base.local
 pnpm dev
 ```
@@ -16,9 +16,11 @@ pnpm dev
 
 ## 常用入口
 
+- **TG 首页**的分析页和工作台在登录后通过 `/tg/account/list`、`/tg/download/tasks`、`/tg/download/templates` 读取本地账号、下载任务和模板。分析页按任务状态每 2～15 秒刷新任务，工作台在有活跃任务时每 15 秒刷新。切到后台时停止轮询。也可以点“刷新全部”更新所有数据。右上角的日月开关可切换明暗主题，刷新后保留选择。
 - **账号设置**：应用设置、TG 账号、机器人、代理设置四个分栏，按当前分栏加载。
 - **媒体下载**：原搜索框可以匹配任务或账号 ID、账号名称、群组 ID、状态、模板名和当前文件名。“刷新任务”会立即更新任务列表。
 - **下载模板**：通过“管理任务模板”进入，编辑下载、过滤、处理和发布规则。已登录时可用 `/#/tg-download/download?template_id=<模板ID>` 预选模板，仍需确认创建任务。
+- **侧边栏**只显示当前角色可访问的首页和 TG 下载功能。原系统管理、监控、开发工具和测试入口已移除，旧书签会跳转至当前角色可访问的首页。
 
 菜单取决于当前角色权限。页面缺失时先核对 `/sys/menu/all_router` 返回的路由和组件路径。
 
@@ -36,6 +38,6 @@ pnpm check:icons data/local-check
 
 模拟回归和隔离编译无需连接 Telegram。开发服务不会自动格式化源码；规范检查独立执行。正式构建读取 `pro` 模式配置，输出目录由 `VITE_OUT_DIR` 指定，默认 `dist`。
 
-最后两条命令使用同一个测试目录。启用离线图标和 CSS 拆分时，`check:icons` 检查登录图标是否随入口加载、后台图标是否完整并延后加载。不传目录参数时，检查脚本读取 `dist`。
+最后两条命令使用同一个测试目录。启用离线图标和 CSS 拆分时，`check:icons` 检查登录图标是否随入口加载、实际使用的后台图标是否齐全。不传目录参数时，检查脚本读取 `dist`。
 
 [维护指南](../docs/TG_FRONTEND_GUIDE.md) · [性能与请求对照](../docs/TG_FRONTEND_EXPERIENCE.md) · [验证方法和结果](../docs/TG_FRONTEND_UI_VALIDATION.md) · [历史审查](../docs/TG_FRONTEND_AUDIT.md)

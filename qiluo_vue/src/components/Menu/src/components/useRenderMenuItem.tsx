@@ -5,6 +5,8 @@ import { isUrl } from '@/utils/is'
 import { useRenderMenuTitle } from './useRenderMenuTitle'
 import { pathResolve } from '@/utils/routerHelper'
 import { useDesign } from '@/hooks/web/useDesign'
+import { Icon } from '@/components/Icon'
+import { useI18n } from '@/hooks/web/useI18n'
 
 const { getPrefixCls } = useDesign()
 const prefixCls = getPrefixCls('submenu')
@@ -27,12 +29,20 @@ export const useRenderMenuItem = (menuMode) =>
             (!onlyOneChild?.children || onlyOneChild?.noShowingChildren) &&
             !meta?.alwaysShow
           ) {
+            const item = onlyOneChild?.meta ?? meta
+            const label = useI18n().t(item.title || '')
             return (
               <ElMenuItem
+                aria-label={label}
                 index={onlyOneChild ? pathResolve(fullPath, onlyOneChild.path) : fullPath}
               >
                 {{
-                  default: () => renderMenuTitle(onlyOneChild ? onlyOneChild?.meta : meta)
+                  default: () => item.icon && <Icon icon={item.icon} />,
+                  title: () => (
+                    <span class="v-menu__title overflow-hidden overflow-ellipsis whitespace-nowrap">
+                      {label}
+                    </span>
+                  )
                 }}
               </ElMenuItem>
             )

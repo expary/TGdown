@@ -93,6 +93,7 @@ async fn photo_data_url(client: &Client, photo: &ChatPhoto) -> Option<String> {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct TgProfile {
     pub display_name: String,
+    pub username: String,
     pub phone: Option<String>,
     pub avatar_data_url: Option<String>,
 }
@@ -141,6 +142,7 @@ pub async fn profile(client: &Client) -> Result<(TelegramIdentity, TgProfile)> {
     };
     let identity = identity(&me);
     let profile = TgProfile {
+        username: identity.username.clone(),
         display_name: identity.display_name.clone(),
         phone: identity.phone.clone(),
         avatar_data_url,

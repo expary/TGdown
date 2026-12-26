@@ -4,7 +4,7 @@ server:
   domainname: http://localhost:5001
   # Port on which the server will listen. the server binding is 0.0.0.0:{PORT}
   port: 5001
-  # The UI hostname or IP address that mailers will point to.
+  # Public host for the admin console.
   host: 0.0.0.0
   # The directory where the static files will be served from.
   static_dir: data/static
@@ -19,19 +19,12 @@ server:
     cert: data/ssl/cert.pem
   # Out of the box middleware configuration. to disable middleware you can changed the `enable` field to `false` of comment the middleware block
   middlewares:
-    # Enable Etag cache header middleware
-    etag:
-      enable: true
     # Allows to limit the payload size request. payload that bigger than this file will blocked the request.
     limit_payload:
       # Enable/Disable the middleware.
       enable: true
       # the limit size. can be b,kb,kib,mb,mib,gb,gib
       body_limit: 5mb
-    # Generating a unique request ID and enhancing logging with additional information such as the start and completion of request processing, latency, status code, and other request details.
-    logger:
-      # Enable/Disable the middleware.
-      enable: true
     # when your code is panicked, the request still returns 500 status code.
     catch_panic:
       # Enable/Disable the middleware.
@@ -56,12 +49,8 @@ server:
       # Set the value of the [`Access-Control-Max-Age`][mdn] header in seconds
       max_age: 3600
 
-# Worker Configuration
-workers:
-  queues:
-    - default
-    - mailer
-  num_workers: 2
+# Telegram worker defaults. See config/lowmem.yaml for a single-core host.
+workers: {}
 
 # Database Configuration
 databases:
@@ -81,12 +70,9 @@ logger:
   # Enable pretty backtrace (sets RUST_BACKTRACE=1)
   pretty_backtrace: true
   # Log level, options: trace, debug, info, warn or error.
-  level: trace
+  level: info
   # Define the logging format. options: compact, pretty or json
   format: compact
-  # By default the logger has filtering only logs that came from your code or logs that came from `loco` framework. to see all third party libraries
-  # Uncomment the line below to override to see all third party libraries you can enable this config and override the logger filters.
-  # override_filter: trace
   log_file_cache: true
   log_dir: data/log
   file_name: app_log
@@ -94,31 +80,11 @@ logger:
 cache:
   # Cache type, options: redis, memory
   cache_type: memory
-  namespace: qiluo  
-  pool_size: 12
-  # Queue Configuration
+  namespace: qiluo
+  # Only used by the Redis captcha backend.
+  pool_size: 2
   url: {{ get_env(name="REDIS_URL", default="redis://127.0.0.1") }}
-# Mailer Configuration.
-mailer:
-  # Test mode: when enabled, emails will not be actually sent, only logged
-  stub: false
-  # SMTP mailer configuration.
-  smtp:
-    # Enable/Disable smtp mailer.
-    enable: true
-    # SMTP server host. e.x localhost, smtp.gmail.com
-    host: smtp.163.com
-    # SMTP server port
-    port: 465
-    # Use secure connection (SSL/TLS).
-    secure: true
-    auth:
-      user: xx@163.com
-      password: xxxxxx
-    # Default from sender
-    from: "Rust祺洛系统 <xx@163.com>"
 
-# Authentication Configuration
 auth:
   # JWT authentication
   jwt:

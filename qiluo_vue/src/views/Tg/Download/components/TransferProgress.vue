@@ -69,6 +69,9 @@ const transfer = computed(() => {
       <span v-if="!transfer.queued" class="tg-transfer-progress__amount">{{
         transfer.amount
       }}</span>
+      <strong v-if="!transfer.queued && transfer.totalKnown"
+        >{{ Math.floor(transfer.percentage * 10) / 10 }}%</strong
+      >
       <span v-if="!transfer.queued && !transfer.totalKnown">总量待确认</span>
     </div>
     <template v-if="!transfer.queued">
