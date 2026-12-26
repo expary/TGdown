@@ -772,3 +772,94 @@ async fn rootless_video_retry_after_restart_only_sends_missing_member() {
         handle.abort();
     }
 }
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn real_transcode_is_atomic_and_always_named_for_the_mp4_container() {
+    let dir = TempDir::new();
+    let webm = fixture_video(
+        &dir,
+        "clip.webm",
+        "color=c=blue:s=64x64:r=6:d=1",
+        &["-c:v", "libvpx"],
+    )
+    .await;
+    let mp4 = fixture_video(&dir, "clip.mp4", "color=c=red:s=64x64:r=6:d=1", &[]).await;
+    let mut task = filter_task();
+    task.rules.video_mode = "transcode".into();
+    task.rules.publish_mode = "individual".into();
+    let mut batch = [file_record(&dir, 16, "video")];
+    for (source, template) in [
+        (&webm, ""),
+        (&webm, "clip-{index}.webm"),
+        (&mp4, "clip-{index}"),
+        (&mp4, "clip-{index}.mp4"),
+        (&webm, "{original_filename}"),
+    ] {
+        batch[0].local_path = Some(source.to_string_lossy().into_owned());
+        batch[0].original_file_name = if template == "{original_filename}" {
+            "测试".repeat(60) + ".webm"
+        } else {
+            source.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        task.rules.filename_mode = if template.is_empty() {
+            "original"
+        } else {
+            "template"
+        }
+        .into();
+        task.rules.filename_template = template.into();
+        task.rules.validate_rules().unwrap();
+        let item = prepare_media(&task, &batch).await.unwrap().remove(0);
+        assert!(item.file_name.ends_with(".mp4") && item.file_name.len() <= 255);
+        assert_eq!(
+            item.processed_path.file_name().unwrap().to_str(),
+            Some(item.file_name.as_str())
+        );
+        let probe = Video::probe(&item.processed_path).await.unwrap();
+        assert_eq!((probe.codec, probe.mime), (Some("h264"), "video/mp4"));
+    }
+    let valid = prepare_media(&task, &batch).await.unwrap();
+    record_prepared(&mut batch, &valid, &task.rules).unwrap();
+    let destination = &valid[0].processed_path;
+    let original = std::fs::read(&webm).unwrap();
+    let previous = std::fs::read(destination).unwrap();
+    let entries = || {
+        std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = entries();
+    std::fs::write(&webm, vec![0; original.len()]).unwrap();
+    assert!(prepare_media(&task, &batch).await.is_err());
+    assert_eq!(std::fs::read(destination).unwrap(), previous);
+    {
+        let partial = PendingCopy::new(destination, true).unwrap();
+        std::fs::write(&partial.0, b"incomplete").unwrap();
+    }
+    assert_eq!(std::fs::read(destination).unwrap(), previous);
+    assert_eq!(entries(), before);
+    std::fs::remove_file(destination).unwrap();
+    assert!(prepare_media(&task, &batch).await.is_err());
+    assert!(!destination.exists());
+    std::fs::write(destination, &previous).unwrap();
+    std::fs::copy(&mp4, &webm).unwrap();
+    let replaced = prepare_media(&task, &batch).await.unwrap();
+    assert_eq!(replaced[0].processed_path, *destination);
+    assert_ne!(std::fs::read(destination).unwrap(), previous);
+    std::fs::write(&webm, &original).unwrap();
+    task.rules.filename_mode = "original".into();
+    task.rules.video_mode = "original".into();
+    batch[0].original_file_name = "clip.webm".into();
+    let raw = prepare_media(&task, &batch).await.unwrap();
+    assert_eq!(raw[0].file_name, "clip.webm");
+    assert_eq!(std::fs::read(&raw[0].processed_path).unwrap(), original);
+    task.rules.video_mode = "remux".into();
+    let remux = prepare_media(&task, &batch).await.unwrap();
+    assert_eq!(remux[0].file_name, "clip.webm");
+    assert_ne!(
+        Video::probe(&remux[0].processed_path).await.unwrap().codec,
+        Some("h264")
+    );
+}

@@ -577,7 +577,7 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
         .await
         .map_err(|error| pipeline_error(format!("无法启动 ffmpeg，视频原件已保留: {error}")))?;
     if !output.status.success() {
-        let _ = std::fs::remove_file(destination);
+        // The owner of the temporary output handles cleanup on every exit.
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(pipeline_error(format!(
             "ffmpeg 视频处理失败，视频原件已保留: {}",
@@ -730,6 +730,12 @@ async fn prepare_item(
         let temporary = PendingCopy::new(&destination, video)?;
         if video {
             process_video(&source, &temporary.0, task).await?;
+            if rules.video_mode == "transcode" {
+                let actual = Video::probe(&temporary.0).await?;
+                if actual.extension != "mp4" || actual.codec != Some("h264") {
+                    return Err(pipeline_error("转码输出不是 H.264 MP4，已保留原副本"));
+                }
+            }
         }
         media_io(move || {
             let path = &temporary.0;
@@ -2118,7 +2124,6 @@ fn record_prepared(
     // A restored batch can contain previously cleaned members. Preflight each
     // pending message before the first send and leave completed metadata intact.
     for record in batch {
-        record.publish_in_progress = false;
         if !needs_primary(record, rules)
             && !needs_preview(record, rules)
             && !needs_processing(record, rules)
@@ -2131,7 +2136,9 @@ fn record_prepared(
         record
             .checksum_algorithm
             .clone_from(&item.checksum_algorithm);
-        record.error = None;
+        if rules.publish_mode == "none" && !rules.preview_enabled {
+            record.error = None;
+        }
     }
     Ok(())
 }
