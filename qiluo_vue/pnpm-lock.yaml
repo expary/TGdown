@@ -172,8 +172,8 @@ importers:
         specifier: ^36.0.1
         version: 36.0.1(stylelint@16.26.1)
       stylelint-order:
-        specifier: ^6.0.4
-        version: 6.0.4(stylelint@16.26.1)
+        specifier: ^9.0.0
+        version: 9.0.0(stylelint@16.26.1)
       typescript:
         specifier: 5.4.5
         version: 5.4.5
@@ -3957,7 +3957,7 @@ packages:
       graceful-fs: 4.2.12
       make-dir: 5.1.0
       mime: 1.6.0
-      needle: 3.5.0
+      needle: 3.5.2
       probe-image-size: 7.5.0
       source-map: 0.6.1
     transitivePeerDependencies:
@@ -4213,8 +4213,8 @@ packages:
     dev: true
     optional: true
 
-  /needle@3.5.0:
-    resolution: {integrity: sha512-jaQyPKKk2YokHrEg+vFDYxXIHTCBgiZwSHOoVx/8V3GIBS8/VN6NdVRmg8q1ERtPkMvmOvebsgga4sAj5hls/w==}
+  /needle@3.5.2:
+    resolution: {integrity: sha512-J/5SQ98P+1zuGyoWYQQSm2SXI18RLYAcAogphaKURQsiz3RLjfFKbNP8u2QqQXbGmhSiXL3H6MpOcAHCXFWVew==}
     engines: {node: '>= 4.4.x'}
     hasBin: true
     requiresBuild: true
@@ -4534,8 +4534,8 @@ packages:
       util-deprecate: 1.0.2
     dev: true
 
-  /postcss-sorting@8.0.2(postcss@8.5.35):
-    resolution: {integrity: sha512-M9dkSrmU00t/jK7rF6BZSZauA5MAaBW4i5EnJXspMwt4iqTh/L9j6fgMnbElEOfyRyfLfVbIHj/R52zHzAPe1Q==}
+  /postcss-sorting@11.0.0(postcss@8.5.35):
+    resolution: {integrity: sha512-7+2QRoi+2f1h/KP0ZTHQZiwKG5DDQo504XbnY5YB9nmLdTfQ1DKCIB86Zhm3WHGAT13Q+iYBByz9Lj4eedE5cg==}
     peerDependencies:
       postcss: ^8.4.20
     dependencies:
@@ -4932,13 +4932,14 @@ packages:
       stylelint-config-recommended: 14.0.1(stylelint@16.26.1)
     dev: true
 
-  /stylelint-order@6.0.4(stylelint@16.26.1):
-    resolution: {integrity: sha512-0UuKo4+s1hgQ/uAxlYU4h0o0HS4NiQDud0NAUNI0aa8FJdmYHA5ZZTFHiV5FpmE3071e9pZx5j0QpVJW5zOCUA==}
+  /stylelint-order@9.0.0(stylelint@16.26.1):
+    resolution: {integrity: sha512-zcDFbwWU6yDpjkhsiZiv3T27nLYqleYZJS/pSe0pdwp3lHLeR8eXFjRUHyr0D/iEVkZ4yFSGoAS3nesPeggzTg==}
+    engines: {node: '>=20.19.0'}
     peerDependencies:
-      stylelint: ^14.0.0 || ^15.0.0 || ^16.0.1
+      stylelint: ^16.18.0 || ^17.0.0 || ^18.0.0
     dependencies:
       postcss: 8.5.35
-      postcss-sorting: 8.0.2(postcss@8.5.35)
+      postcss-sorting: 11.0.0(postcss@8.5.35)
       stylelint: 16.26.1(typescript@5.4.5)
     dev: true
 
