@@ -6,8 +6,7 @@ use rand::{
     seq::IndexedRandom,
 };
 use sea_orm::{
-    entity::prelude::DatabaseConnection, ConnectOptions, ConnectionTrait, Database,
-    DatabaseBackend, DbErr,
+    entity::prelude::DatabaseConnection, ConnectOptions, Database, DatabaseBackend, DbErr,
 };
 use std::{
     collections::{HashMap, HashSet},

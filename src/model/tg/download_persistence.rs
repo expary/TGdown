@@ -308,7 +308,7 @@ impl TgDownloadPersistence {
             } else {
                 "INSERT INTO tg_download_task_state (task_id, snapshot_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(task_id) DO UPDATE SET snapshot_json = excluded.snapshot_json, updated_at = CURRENT_TIMESTAMP"
             };
-            db.execute(Statement::from_sql_and_values(
+            db.execute_raw(Statement::from_sql_and_values(
                 backend,
                 sql,
                 [task_id.into(), json.into()],
@@ -334,11 +334,11 @@ impl TgDownloadPersistence {
         // Lock the parent first. A failed insert rolls back both the manifest
         // and its parts, including when shrinking back to a single inline row.
         let tx = db.begin().await?;
-        tx.execute(Statement::from_sql_and_values(backend,
+        tx.execute_raw(Statement::from_sql_and_values(backend,
             "INSERT INTO tg_download_task_state (task_id, snapshot_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON DUPLICATE KEY UPDATE snapshot_json = VALUES(snapshot_json), updated_at = CURRENT_TIMESTAMP",
             [task_id.into(), header.into()],
         )).await?;
-        tx.execute(Statement::from_sql_and_values(
+        tx.execute_raw(Statement::from_sql_and_values(
             backend,
             "DELETE FROM tg_download_task_part WHERE task_id = ? AND (part_num < 0 OR part_num >= ?)",
             [task_id.into(), (parts.len() as i32).into()],
@@ -348,7 +348,7 @@ impl TgDownloadPersistence {
         // missing or damaged chunks must be repaired even on an identical save.
         let mut existing = vec![None; parts.len()];
         if !parts.is_empty() {
-            let rows = tx.query_all(Statement::from_sql_and_values(backend,
+            let rows = tx.query_all_raw(Statement::from_sql_and_values(backend,
                 "SELECT part_num, SHA2(payload, 256) AS digest FROM tg_download_task_part WHERE task_id = ? FOR UPDATE",
                 [task_id.into()],
             )).await?;
@@ -363,7 +363,7 @@ impl TgDownloadPersistence {
             if existing[number].as_ref() == Some(&digest) {
                 continue;
             }
-            tx.execute(Statement::from_sql_and_values(
+            tx.execute_raw(Statement::from_sql_and_values(
                 backend,
                 "INSERT INTO tg_download_task_part (task_id, part_num, payload) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload)",
                 [
@@ -385,7 +385,7 @@ impl TgDownloadPersistence {
             return Ok(header.into_bytes());
         }
         let manifest: SnapshotParts = serde_json::from_str(&header)?;
-        let rows = db.query_all(Statement::from_sql_and_values(DbBackend::MySql,
+        let rows = db.query_all_raw(Statement::from_sql_and_values(DbBackend::MySql,
             "SELECT part_num, payload FROM tg_download_task_part WHERE task_id = ? ORDER BY part_num",
             [task_id.into()],
         )).await?;
@@ -414,7 +414,7 @@ impl TgDownloadPersistence {
     async fn load_on(db: &DatabaseConnection) -> Result<Vec<DownloadSnapshot>> {
         let tx = db.begin().await?;
         let rows = tx
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT task_id, snapshot_json FROM tg_download_task_state ORDER BY updated_at ASC",
             ))
@@ -451,7 +451,7 @@ impl TgDownloadPersistence {
         } else {
             "DELETE FROM tg_download_task_state WHERE task_id = ?"
         };
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             sql,
             [task_id.into()],
@@ -718,7 +718,7 @@ pub(crate) async fn verify_mysql_snapshots(db: &DatabaseConnection) {
                 .unwrap();
         }
         assert!(db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::MySql,
                 "SELECT part_num FROM tg_download_task_part"
             ))
@@ -733,7 +733,7 @@ async fn verify_mysql_receipt_writes(db: &DatabaseConnection) {
     use TgDownloadPersistence as Storage;
     async fn writes(db: &DatabaseConnection) -> Vec<(i32, i32)> {
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::MySql,
                 "SELECT part_num, payload_bytes FROM observed_writes ORDER BY part_num",
             ))

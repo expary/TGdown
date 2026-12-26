@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, ExecResult,
-    IsolationLevel, QueryResult, Statement, TransactionError, TransactionTrait,
+    IsolationLevel, QueryResult, Statement, TransactionError, TransactionOptions, TransactionTrait,
 };
 use std::collections::HashSet;
 
@@ -47,9 +47,9 @@ impl ConnectionTrait for AutoRouter {
         }
     }
 
-    async fn execute(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
         let reg = registry().await;
-        reg.conns[reg.write_idx()].execute(stmt).await
+        reg.conns[reg.write_idx()].execute_raw(stmt).await
     }
 
     async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
@@ -57,16 +57,16 @@ impl ConnectionTrait for AutoRouter {
         reg.conns[reg.write_idx()].execute_unprepared(sql).await
     }
 
-    async fn query_one(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
         let reg = registry().await;
         let sql = stmt_sql(&stmt);
 
         if is_locking_select(&sql) || reg.read_count() == 0 {
-            return reg.conns[reg.write_idx()].query_one(stmt).await;
+            return reg.conns[reg.write_idx()].query_one_raw(stmt).await;
         }
 
         let Some(rw) = &reg.rw else {
-            return reg.conns[reg.default_idx].query_one(stmt).await;
+            return reg.conns[reg.default_idx].query_one_raw(stmt).await;
         };
 
         let mut tried: HashSet<usize> = HashSet::new();
@@ -80,7 +80,7 @@ impl ConnectionTrait for AutoRouter {
             };
             tried.insert(idx);
 
-            match reg.conns[idx].query_one(stmt.clone()).await {
+            match reg.conns[idx].query_one_raw(stmt.clone()).await {
                 Ok(v) => return Ok(v),
                 Err(e) => {
                     if is_connection_like_error(&e) && reg.is_read_idx(idx) {
@@ -96,22 +96,22 @@ impl ConnectionTrait for AutoRouter {
 
         if rw.fallback_to_write {
             tracing::warn!("query_one: all readers failed, fallback to writer");
-            return reg.conns[rw.write_idx].query_one(stmt).await;
+            return reg.conns[rw.write_idx].query_one_raw(stmt).await;
         }
 
         Err(last_err.unwrap_or_else(|| DbErr::Custom("all read attempts failed".into())))
     }
 
-    async fn query_all(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
         let reg = registry().await;
         let sql = stmt_sql(&stmt);
 
         if is_locking_select(&sql) || reg.read_count() == 0 {
-            return reg.conns[reg.write_idx()].query_all(stmt).await;
+            return reg.conns[reg.write_idx()].query_all_raw(stmt).await;
         }
 
         let Some(rw) = &reg.rw else {
-            return reg.conns[reg.default_idx].query_all(stmt).await;
+            return reg.conns[reg.default_idx].query_all_raw(stmt).await;
         };
 
         let mut tried: HashSet<usize> = HashSet::new();
@@ -125,7 +125,7 @@ impl ConnectionTrait for AutoRouter {
             };
             tried.insert(idx);
 
-            match reg.conns[idx].query_all(stmt.clone()).await {
+            match reg.conns[idx].query_all_raw(stmt.clone()).await {
                 Ok(v) => return Ok(v),
                 Err(e) => {
                     if is_connection_like_error(&e) && reg.is_read_idx(idx) {
@@ -141,7 +141,7 @@ impl ConnectionTrait for AutoRouter {
 
         if rw.fallback_to_write {
             tracing::warn!("query_all: all readers failed, fallback to writer");
-            return reg.conns[rw.write_idx].query_all(stmt).await;
+            return reg.conns[rw.write_idx].query_all_raw(stmt).await;
         }
 
         Err(last_err.unwrap_or_else(|| DbErr::Custom("all read attempts failed".into())))
@@ -154,6 +154,8 @@ impl ConnectionTrait for AutoRouter {
 
 #[async_trait]
 impl TransactionTrait for AutoRouter {
+    type Transaction = DatabaseTransaction;
+
     async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
         let reg = registry().await;
         reg.conns[reg.write_idx()].begin().await
@@ -168,6 +170,14 @@ impl TransactionTrait for AutoRouter {
         reg.conns[reg.write_idx()]
             .begin_with_config(isolation_level, access_mode)
             .await
+    }
+
+    async fn begin_with_options(
+        &self,
+        options: TransactionOptions,
+    ) -> Result<Self::Transaction, DbErr> {
+        let reg = registry().await;
+        reg.conns[reg.write_idx()].begin_with_options(options).await
     }
 
     async fn transaction<F, T, E>(&self, txn: F) -> Result<T, TransactionError<E>>
