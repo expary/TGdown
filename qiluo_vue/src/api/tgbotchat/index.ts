@@ -60,6 +60,11 @@ export const GetTgBotAvatar = (params: { id: string }): Promise<IResponse<string
   return request.get({ url: TgBotChatApi.Avatar, params, timeout: 15000 })
 }
 
+export const GetTgBotProfile = (
+  id: string
+): Promise<IResponse<{ display_name: string; username: string; avatar_data_url: string | null }>> =>
+  request.get({ url: TgBotChatApi.Avatar, params: { id, profile: true }, timeout: 15000 })
+
 export const GetTgBotChatAvatar = (params: {
   bot_id: string
   chat_id: string

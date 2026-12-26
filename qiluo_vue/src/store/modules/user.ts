@@ -48,6 +48,15 @@ export const useUserStore = defineStore('user', {
     getUserInfo(): UserInfoType | undefined {
       return this.userInfo
     },
+    getUserAvatar(): string | undefined {
+      // Upload and login can both return the server's localhost URL. Use the site's
+      // /static mount for stored avatars, including URLs cached before this fix.
+      const avatar = this.userInfo?.avatar?.trim()
+      return (
+        avatar?.replace(/^(?:https?:\/\/[^/]+)?\/*static\/avatar\//i, '/static/avatar/') ||
+        undefined
+      )
+    },
     getRoleRouters(): string[] | AppCustomRouteRecordRaw[] | undefined {
       console.log('getRoleRouters')
       return this.roleRouters

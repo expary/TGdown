@@ -28,7 +28,7 @@
     "p": "plop",
     "f": "pnpm lint:format",
     "icon": "esno ./scripts/icon.ts",
-    "check:tg": "node scripts/tg-accounts-regression.cjs && node scripts/tg-download-regression.cjs && node scripts/tg-template-regression.cjs && node scripts/tg-transfer-progress-regression.cjs && node scripts/server-trends-regression.cjs",
+    "check:tg": "node scripts/tg-accounts-regression.cjs && node scripts/tg-download-regression.cjs && node scripts/tg-template-regression.cjs && node scripts/tg-transfer-progress-regression.cjs && node scripts/server-trends-regression.cjs && node scripts/workplace-regression.cjs",
     "check:tg:transfer": "node scripts/tg-transfer-progress-regression.cjs",
     "check:table": "node scripts/table-regression.cjs && node scripts/table-columns-regression.cjs",
     "check:tg:compile": "node scripts/tg-compile-check.mjs",

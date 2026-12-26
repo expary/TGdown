@@ -1,296 +1,323 @@
 <script setup lang="ts">
-import { useTimeAgo } from '@/hooks/web/useTimeAgo'
-import { ElRow, ElCol, ElSkeleton, ElCard, ElDivider, ElLink } from 'element-plus'
+import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElAvatar, ElButton, ElCard, ElCol, ElEmpty, ElRow, ElSkeleton, ElTag } from 'element-plus'
 import { useI18n } from '@/hooks/web/useI18n'
-import { ref, reactive } from 'vue'
-import { CountTo } from '@/components/CountTo'
-import { formatTime } from '@/utils'
-import { Echart } from '@/components/Echart'
-import { EChartsOption } from 'echarts'
-import { radarOption } from './echarts-data'
-import { Highlight } from '@/components/Highlight'
-import {
-  getCountApi,
-  getProjectApi,
-  getDynamicApi,
-  getTeamApi,
-  getRadarApi
-} from '@/api/dashboard/workplace'
-import type { WorkplaceTotal, Project, Dynamic, Team } from '@/api/dashboard/workplace/types'
-import { set } from 'lodash-es'
 import { useUserStore } from '@/store/modules/user'
-const userStore = useUserStore()
-const loading = ref(true)
-
-// 获取统计数
-let totalSate = reactive<WorkplaceTotal>({
-  project: 0,
-  access: 0,
-  todo: 0
-})
-
-const getCount = async () => {
-  const res = await getCountApi().catch(() => {})
-  if (res) {
-    totalSate = Object.assign(totalSate, res.data)
-  }
-}
-
-let projects = reactive<Project[]>([])
-
-// 获取项目数
-const getProject = async () => {
-  const res = await getProjectApi().catch(() => {})
-  if (res) {
-    projects = Object.assign(projects, res.data)
-  }
-}
-
-// 获取动态
-let dynamics = reactive<Dynamic[]>([])
-
-const getDynamic = async () => {
-  const res = await getDynamicApi().catch(() => {})
-  if (res) {
-    dynamics = Object.assign(dynamics, res.data)
-  }
-}
-
-// 获取团队
-let team = reactive<Team[]>([])
-
-const getTeam = async () => {
-  const res = await getTeamApi().catch(() => {})
-  if (res) {
-    team = Object.assign(team, res.data)
-  }
-}
-
-// 获取指数
-let radarOptionData = reactive<EChartsOption>(radarOption) as EChartsOption
-
-const getRadar = async () => {
-  const res = await getRadarApi().catch(() => {})
-  if (res) {
-    set(
-      radarOptionData,
-      'radar.indicator',
-      res.data.map((v) => {
-        return {
-          name: t(v.name),
-          max: v.max
-        }
-      })
-    )
-    set(radarOptionData, 'series', [
-      {
-        name: `xxx${t('workplace.index')}`,
-        type: 'radar',
-        data: [
-          {
-            value: res.data.map((v) => v.personal),
-            name: t('workplace.personal')
-          },
-          {
-            value: res.data.map((v) => v.team),
-            name: t('workplace.team')
-          }
-        ]
-      }
-    ])
-  }
-}
-
-const getAllApi = async () => {
-  await Promise.all([getCount(), getProject(), getDynamic(), getTeam(), getRadar()])
-  loading.value = false
-}
-
-getAllApi()
+import type { getDashboardTemplates } from '@/api/dashboard/tg'
+import PeerIdentity from '@/views/Tg/Download/components/PeerIdentity.vue'
+import RecentTasks from './components/RecentTasks.vue'
+import { useTgDashboard, isActiveTask } from './useTgDashboard'
 
 const { t } = useI18n()
+const router = useRouter()
+const userStore = useUserStore()
+const { personal, bots, tasks, templates, statusLabel, loading, error, refresh, tasksUnavailable } =
+  useTgDashboard(true)
+const updatedAt = ref('')
+watch(tasks, () => {
+  updatedAt.value = new Date().toLocaleTimeString([], { hour12: false })
+})
+const accounts = computed(() => [...(personal.value?.list ?? []), ...(bots.value?.list ?? [])])
+const stats = computed(() => [
+  { label: t('analysis.telegramAccounts'), value: personal.value?.total },
+  { label: t('analysis.botAccounts'), value: bots.value?.total },
+  {
+    label: t('workplace.activeTasks'),
+    value: tasks.value?.filter(isActiveTask).length
+  }
+])
+const accountName = (id: string) => accounts.value.find((account) => account.id === id)?.name || id
+const formatDate = (value: string) => {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
+type DashboardTemplate = Awaited<ReturnType<typeof getDashboardTemplates>>['list'][number]
+const rangeLabel = (item: DashboardTemplate) => {
+  if (item.download_mode === 'monitor') return t('workplace.monitorOnly')
+  if (item.backfill_mode === 'all') return t('workplace.allHistory')
+  if (item.backfill_mode === 'date')
+    return t('workplace.since', { date: item.backfill_date || '—' })
+  return t('workplace.recentCount', { count: item.initial_limit })
+}
+const shortcuts = computed(() =>
+  [
+    {
+      name: 'TgAccountSettings',
+      label: t('workplace.accountSettings'),
+      icon: 'vi-tdesign:setting'
+    },
+    { name: 'TgDownloadMedia', label: t('workplace.openDownloads'), icon: 'vi-tdesign:download' },
+    {
+      name: 'TgDownloadTemplates',
+      label: t('workplace.manageTemplates'),
+      icon: 'vi-tdesign:template'
+    }
+  ].filter((item) => router.hasRoute(item.name))
+)
 </script>
 
 <template>
-  <div>
-    <ElCard shadow="never">
-      <ElSkeleton :loading="loading" animated>
-        <ElRow :gutter="20" justify="space-between">
-          <ElCol :xl="12" :lg="12" :md="12" :sm="24" :xs="24">
-            <div class="flex items-center">
-              <img
-                :src="userStore.getUserInfo?.avatar"
-                alt=""
-                class="w-70px h-70px rounded-[50%] mr-20px"
-              />
-              <div>
-                <div class="text-20px">
-                  {{ t('workplace.goodMorning') }}，{{ userStore.getUserInfo?.username }}，{{
-                    t('workplace.happyDay')
-                  }}
-                </div>
-                <div class="mt-10px text-14px text-gray-500">
-                  {{ t('workplace.toady') }}，20℃ - 32℃！
-                </div>
-              </div>
-            </div>
-          </ElCol>
-          <ElCol :xl="12" :lg="12" :md="12" :sm="24" :xs="24">
-            <div class="flex h-70px items-center justify-end lt-sm:mt-20px">
-              <div class="px-8px text-right">
-                <div class="text-14px text-gray-400 mb-20px">{{ t('workplace.project') }}</div>
-                <CountTo
-                  class="text-20px"
-                  :start-val="0"
-                  :end-val="totalSate.project"
-                  :duration="2600"
-                />
-              </div>
-              <ElDivider direction="vertical" />
-              <div class="px-8px text-right">
-                <div class="text-14px text-gray-400 mb-20px">{{ t('workplace.toDo') }}</div>
-                <CountTo
-                  class="text-20px"
-                  :start-val="0"
-                  :end-val="totalSate.todo"
-                  :duration="2600"
-                />
-              </div>
-              <ElDivider direction="vertical" border-style="dashed" />
-              <div class="px-8px text-right">
-                <div class="text-14px text-gray-400 mb-20px">{{ t('workplace.access') }}</div>
-                <CountTo
-                  class="text-20px"
-                  :start-val="0"
-                  :end-val="totalSate.access"
-                  :duration="2600"
-                />
-              </div>
-            </div>
-          </ElCol>
-        </ElRow>
-      </ElSkeleton>
+  <div class="workplace">
+    <ElCard shadow="never" class="mb-20px">
+      <div class="summary">
+        <div class="flex items-center gap-16px min-w-0">
+          <ElAvatar :src="userStore.getUserAvatar" :size="56" class="avatar shrink-0">
+            <Icon icon="vi-tdesign:user" :size="28" />
+          </ElAvatar>
+          <div class="min-w-0">
+            <div class="truncate text-20px font-600">{{
+              t('workplace.greeting', { name: userStore.getUserInfo?.username })
+            }}</div>
+            <div class="mt-6px secondary">{{ t('workplace.telegramOverview') }}</div>
+          </div>
+        </div>
+        <div class="stats">
+          <div v-for="stat in stats" :key="stat.label">
+            <div class="secondary">{{ stat.label }}</div>
+            <strong
+              class="block mt-6px text-20px"
+              :aria-label="stat.value == null ? t('workplace.dataUnavailable') : undefined"
+              >{{ stat.value?.toLocaleString() ?? '—' }}</strong
+            >
+          </div>
+        </div>
+      </div>
     </ElCard>
-  </div>
-
-  <ElRow class="mt-20px" :gutter="20" justify="space-between">
-    <ElCol :xl="16" :lg="16" :md="24" :sm="24" :xs="24" class="mb-20px">
-      <ElCard shadow="never">
-        <template #header>
-          <div class="flex justify-between">
-            <span>{{ t('workplace.project') }}</span>
-            <ElLink type="primary" :underline="false">{{ t('workplace.more') }}</ElLink>
-          </div>
-        </template>
-        <ElSkeleton :loading="loading" animated>
-          <ElRow>
-            <ElCol
-              v-for="(item, index) in projects"
-              :key="`card-${index}`"
-              :xl="8"
-              :lg="8"
-              :md="12"
-              :sm="24"
-              :xs="24"
+    <div v-if="error" class="mb-16px text-[var(--el-color-danger)]" role="alert">{{ error }}</div>
+    <ElRow :gutter="20">
+      <ElCol :lg="16" :span="24" class="mb-20px">
+        <ElCard shadow="never">
+          <template #header>
+            <div class="heading recent-heading">
+              <span class="task-heading">
+                {{ t('workplace.recentTasks') }}
+                <span v-if="tasks" class="task-count">{{ tasks.length.toLocaleString() }}</span>
+              </span>
+              <span v-if="updatedAt" class="task-update" :class="{ stale: tasksUnavailable }">
+                {{
+                  t(tasksUnavailable ? 'workplace.lastUpdate' : 'workplace.autoUpdate', {
+                    time: updatedAt
+                  })
+                }}
+              </span>
+              <ElButton link type="primary" :loading="loading" @click="refresh">{{
+                error ? t('analysis.retry') : t('analysis.refreshAll')
+              }}</ElButton>
+            </div>
+          </template>
+          <ElSkeleton :loading="loading && !tasks" animated>
+            <RecentTasks
+              v-if="tasks?.length"
+              :tasks="tasks"
+              :account-name="accountName"
+              :status-label="statusLabel"
+              :unavailable="tasksUnavailable"
+            />
+            <ElEmpty
+              v-else
+              :description="tasks ? t('analysis.noTasks') : t('workplace.dataUnavailable')"
+              :image-size="84"
             >
-              <ElCard shadow="hover">
-                <div class="flex items-center">
-                  <Icon :icon="item.icon" :size="25" class="mr-10px" />
-                  <span class="text-16px">{{ item.name }}</span>
+              <ElButton
+                v-if="tasks && router.hasRoute('TgDownloadMedia')"
+                link
+                type="primary"
+                @click="router.push({ name: 'TgDownloadMedia' })"
+                >{{ t('workplace.openDownloads') }}</ElButton
+              >
+            </ElEmpty>
+          </ElSkeleton>
+        </ElCard>
+        <ElCard shadow="never" class="mt-20px">
+          <template #header>
+            <div class="heading">
+              <span>{{ t('workplace.accountOverview') }}</span>
+              <ElButton
+                v-if="router.hasRoute('TgAccountSettings')"
+                link
+                type="primary"
+                @click="router.push({ name: 'TgAccountSettings' })"
+                >{{ t('workplace.accountSettings') }}</ElButton
+              >
+            </div>
+          </template>
+          <ElSkeleton :loading="loading && !personal && !bots" animated>
+            <ElRow v-if="accounts.length" :gutter="20">
+              <ElCol v-for="account in accounts" :key="account.id" :lg="12" :span="24">
+                <div class="item">
+                  <PeerIdentity :peer="account" overview>
+                    <span class="secondary account-caption"
+                      >{{
+                        account.account_type === 'bot'
+                          ? t('analysis.botAccounts')
+                          : t('analysis.telegramAccounts')
+                      }}<template v-if="account.account_type === 'tg'">
+                        ·
+                        {{
+                          account.last_login_at
+                            ? formatDate(account.last_login_at)
+                            : t('workplace.noLogin')
+                        }}</template
+                      ></span
+                    >
+                  </PeerIdentity>
+                  <ElTag v-if="account.status === '0'" type="success">{{
+                    t('workplace.enabled')
+                  }}</ElTag>
+                  <ElTag v-else-if="account.status === '2'" type="warning">{{
+                    t('workplace.unverified')
+                  }}</ElTag>
+                  <ElTag v-else type="info">{{ t('workplace.disabled') }}</ElTag>
                 </div>
-                <div class="mt-15px text-14px text-gray-400">{{ t(item.message) }}</div>
-                <div class="mt-20px text-12px text-gray-400 flex justify-between">
-                  <span>{{ item.personal }}</span>
-                  <span>{{ formatTime(item.time, 'yyyy-MM-dd') }}</span>
-                </div>
-              </ElCard>
-            </ElCol>
-          </ElRow>
-        </ElSkeleton>
-      </ElCard>
-
-      <ElCard shadow="never" class="mt-20px">
-        <template #header>
-          <div class="flex justify-between">
-            <span>{{ t('workplace.dynamic') }}</span>
-            <ElLink type="primary" :underline="false">{{ t('workplace.more') }}</ElLink>
+              </ElCol>
+            </ElRow>
+            <ElEmpty
+              v-else
+              :description="
+                personal && bots ? t('workplace.noAccounts') : t('workplace.dataUnavailable')
+              "
+              :image-size="80"
+            />
+          </ElSkeleton>
+        </ElCard>
+      </ElCol>
+      <ElCol :lg="8" :span="24" class="mb-20px">
+        <ElCard v-if="shortcuts.length" shadow="never" class="mb-20px">
+          <template #header>{{ t('workplace.shortcutOperation') }}</template>
+          <div class="flex flex-col gap-10px">
+            <ElButton
+              v-for="shortcut in shortcuts"
+              :key="shortcut.name"
+              class="!ml-0 !justify-start"
+              @click="router.push({ name: shortcut.name })"
+            >
+              <Icon :icon="shortcut.icon" class="mr-8px" />{{ shortcut.label }}
+            </ElButton>
           </div>
-        </template>
-        <ElSkeleton :loading="loading" animated>
-          <div v-for="(item, index) in dynamics" :key="`dynamics-${index}`">
-            <div class="flex items-center">
-              <img
-                src="@/assets/imgs/avatar.jpg"
-                alt=""
-                class="w-35px h-35px rounded-[50%] mr-20px"
-              />
-              <div>
-                <div class="text-14px">
-                  <Highlight :keys="item.keys.map((v) => t(v))">
-                    {{ t('workplace.pushCode') }}
-                  </Highlight>
-                </div>
-                <div class="mt-15px text-12px text-gray-400">
-                  {{ useTimeAgo(item.time) }}
-                </div>
+        </ElCard>
+        <ElCard shadow="never">
+          <template #header>
+            <div class="heading">
+              <span>{{ t('analysis.downloadTemplates') }}</span>
+              <ElButton
+                v-if="router.hasRoute('TgDownloadTemplates')"
+                link
+                type="primary"
+                @click="router.push({ name: 'TgDownloadTemplates' })"
+                >{{ t('workplace.manageTemplates') }}</ElButton
+              >
+            </div>
+          </template>
+          <ElSkeleton :loading="loading && !templates" animated>
+            <div v-if="templates?.list.length">
+              <div v-for="item in templates.list" :key="item.id" class="item">
+                <span class="truncate" :title="item.name">{{ item.name }}</span>
+                <span class="secondary shrink-0">{{ rangeLabel(item) }}</span>
               </div>
             </div>
-            <ElDivider />
-          </div>
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-    <ElCol :xl="8" :lg="8" :md="24" :sm="24" :xs="24" class="mb-20px">
-      <ElCard shadow="never">
-        <template #header>
-          <span>{{ t('workplace.shortcutOperation') }}</span>
-        </template>
-        <ElSkeleton :loading="loading" animated>
-          <ElRow>
-            <ElCol
-              v-for="item in 9"
-              :key="`card-${item}`"
-              :xl="12"
-              :lg="12"
-              :md="12"
-              :sm="24"
-              :xs="24"
-              class="mb-10px"
-            >
-              <ElLink type="default" :underline="false">
-                {{ t('workplace.operation') }}{{ item }}
-              </ElLink>
-            </ElCol>
-          </ElRow>
-        </ElSkeleton>
-      </ElCard>
-
-      <ElCard shadow="never" class="mt-20px">
-        <template #header>
-          <span>xx{{ t('workplace.index') }}</span>
-        </template>
-        <ElSkeleton :loading="loading" animated>
-          <Echart :options="radarOptionData" :height="400" />
-        </ElSkeleton>
-      </ElCard>
-
-      <ElCard shadow="never" class="mt-20px">
-        <template #header>
-          <span>{{ t('workplace.team') }}</span>
-        </template>
-        <ElSkeleton :loading="loading" animated>
-          <ElRow>
-            <ElCol v-for="item in team" :key="`team-${item.name}`" :span="12" class="mb-20px">
-              <div class="flex items-center">
-                <Icon :icon="item.icon" class="mr-10px" />
-                <ElLink type="default" :underline="false">
-                  {{ item.name }}
-                </ElLink>
-              </div>
-            </ElCol>
-          </ElRow>
-        </ElSkeleton>
-      </ElCard>
-    </ElCol>
-  </ElRow>
+            <ElEmpty
+              v-else
+              :description="templates ? t('workplace.noTemplates') : t('workplace.dataUnavailable')"
+              :image-size="80"
+            />
+          </ElSkeleton>
+        </ElCard>
+      </ElCol>
+    </ElRow>
+  </div>
 </template>
+
+<style scoped lang="less">
+.heading.recent-heading {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+@media (max-width: 430px) {
+  .task-update {
+    order: 1;
+    width: 100%;
+  }
+}
+.task-heading {
+  margin-right: auto;
+}
+.task-count,
+.task-update {
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-regular);
+}
+.task-count {
+  margin-left: 5px;
+}
+.task-update::before {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 6px 2px 0;
+  content: '';
+  background: var(--el-color-success);
+  border-radius: 50%;
+}
+.task-update.stale::before {
+  background: var(--el-color-warning);
+}
+.avatar {
+  color: var(--el-color-primary);
+  background-color: var(--el-color-primary-light-9);
+}
+.summary,
+.item,
+.heading {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+.summary {
+  flex-wrap: wrap;
+  gap: 20px;
+}
+.secondary {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+.account-caption {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.item > .el-tag {
+  flex: none;
+}
+.item {
+  padding: 9px 0;
+  font-size: 14px;
+}
+.stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  text-align: center;
+  > div {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 0 16px;
+    overflow-wrap: anywhere;
+  }
+  > div + div {
+    border-left: 1px solid var(--el-border-color-light);
+  }
+}
+@media (max-width: 991px) {
+  .stats {
+    width: 100%;
+    > div {
+      padding: 0 4px;
+    }
+  }
+}
+</style>
