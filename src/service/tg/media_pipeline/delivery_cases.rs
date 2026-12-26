@@ -726,3 +726,47 @@ fn extension_correction_preserves_template_episode_numbers_and_filename_bounds()
     let corrected = photo::with_extension(&"第十集".repeat(90), "mp4");
     assert!(corrected.ends_with(".mp4") && corrected.len() <= 255);
 }
+
+#[tokio::test]
+async fn rootless_video_retry_after_restart_only_sends_missing_member() {
+    use crate::service::tg::stg_download::tests::restored_album;
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.upload_mode = "bot".into();
+    task.upload_mode = "bot".into();
+    task.rules.publish_mode = "cover_reply".into();
+    task.rules.cover_source = "none".into();
+    task.rules.video_send_mode = "document".into();
+    task.rules.validate_rules().unwrap();
+    for restart in [false, true] {
+        let mut batch = vec![
+            file_record(&dir, 16, "video"),
+            file_record(&dir, 17, "video"),
+        ];
+        let (publisher, requests, handle) =
+            mock_publisher(vec![reply(501), reply(0), reply(502)]).await;
+        let media = prepare_media(&task, &batch).await.unwrap();
+        let journal = Checkpoints::default();
+        publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+            .await
+            .unwrap_err();
+        assert_eq!(batch[0].published_message_ids, [501]);
+        assert!(batch[1].published_message_ids.is_empty());
+        if restart {
+            batch = restored_album(&task, &batch);
+        }
+        assert!(batch
+            .iter()
+            .all(|r| r.without_cover && !r.cover_published && r.publish_root_message_id.is_none()));
+        let media = prepare_media(&task, &batch).await.unwrap();
+        assert!(
+            publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+                .await
+                .unwrap()
+        );
+        assert_eq!(batch[0].published_message_ids, [501]);
+        assert_eq!(batch[1].published_message_ids, [502]);
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        handle.abort();
+    }
+}

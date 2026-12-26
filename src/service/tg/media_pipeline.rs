@@ -1735,6 +1735,11 @@ async fn publish_primary(
                     "没有可用的封面或标题，未发布非视频媒体，已保留原件",
                 ));
             }
+            if mode == "cover_reply" && covers.is_empty() && title.is_empty() {
+                for record in &mut *batch {
+                    record.without_cover = true;
+                }
+            }
             let mut done = sent;
             for cover in &mut covers[sent..] {
                 preflight(cover, rules, bot).await?;

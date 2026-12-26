@@ -254,7 +254,7 @@ fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
     task.rules.upload_mode = task.upload_mode.clone();
     let mut records = Arc::unwrap_or_clone(snapshot.records);
     if task.rules.group_mode != "message" {
-        reconcile_cover_reply_records(&task.rules.publish_mode, &mut records);
+        reconcile_cover_reply_records(&task.rules, &mut records);
     }
     for record in &mut records {
         if record.status == "downloading" {
@@ -393,10 +393,29 @@ fn restored_task_status<'a>(status: &'a str, publish_mode: &str) -> &'a str {
     }
 }
 
-fn reconcile_cover_reply_records(publish_mode: &str, records: &mut [TgDownloadRecord]) {
-    if publish_mode != "cover_reply" {
+fn reconcile_cover_reply_records(rules: &TgTemplateRules, records: &mut [TgDownloadRecord]) {
+    if rules.publish_mode != "cover_reply" {
         return;
     }
+    // Older snapshots have no explicit branch marker. Infer a rootless send
+    // only when the entire group is video and neither cover nor title was possible.
+    let legacy_no_cover = rules.cover_source == "none" && rules.caption_replacements.is_empty();
+    let possible_root = records
+        .iter()
+        .filter(|r| {
+            let caption = if rules.caption_mode == "template" {
+                &rules.caption_template
+            } else {
+                &r.caption
+            };
+            r.media_type != "video"
+                || r.cover_published
+                || r.publish_root_message_id.is_some()
+                || r.cover_frames_sent > 0
+                || (!r.without_cover && !(legacy_no_cover && caption.trim().is_empty()))
+        })
+        .filter_map(|r| r.grouped_id)
+        .collect::<HashSet<_>>();
     let completed_groups = records
         .iter()
         .filter(|record| {
@@ -408,7 +427,8 @@ fn reconcile_cover_reply_records(publish_mode: &str, records: &mut [TgDownloadRe
         .collect::<HashSet<_>>();
     for record in records {
         let group_id = record.grouped_id;
-        if group_id.is_some_and(|id| completed_groups.contains(&id)) {
+        if group_id.is_some_and(|id| completed_groups.contains(&id) && possible_root.contains(&id))
+        {
             record.cover_published = true;
         }
     }
@@ -2141,6 +2161,7 @@ fn stage_downloads(
                 published_message_ids: Vec::new(),
                 publish_root_message_id: None,
                 cover_published: false,
+                without_cover: false,
                 cover_image_confirmed: false,
                 cover_frames_sent: 0,
                 publish_in_progress: false,
@@ -2854,6 +2875,41 @@ pub(super) mod tests {
         );
     }
 
+    pub(crate) fn restored_album(
+        task: &TgDownloadTask,
+        records: &[TgDownloadRecord],
+    ) -> Vec<TgDownloadRecord> {
+        let mut state = running_state();
+        state.task = task.clone();
+        state.records = Arc::new(records.to_vec());
+        let snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&state.snapshot()).unwrap()).unwrap();
+        Arc::unwrap_or_clone(super::restore_snapshot(snapshot).records)
+    }
+
+    #[test]
+    fn legacy_rootless_video_requires_clear_evidence() {
+        let mut task = filter_task();
+        task.rules.publish_mode = "cover_reply".into();
+        task.rules.cover_source = "none".into();
+        let mut rows = vec![
+            download_record(16, Some(7), "video", vec![501]),
+            download_record(17, Some(7), "video", vec![]),
+        ];
+        assert!(restored_album(&task, &rows)
+            .iter()
+            .all(|r| !r.cover_published));
+        rows[0].caption = "real title".into();
+        assert!(restored_album(&task, &rows)
+            .iter()
+            .all(|r| r.cover_published));
+        rows[0].caption.clear();
+        rows[1].cover_published = true;
+        assert!(restored_album(&task, &rows)
+            .iter()
+            .all(|r| r.cover_published));
+    }
+
     #[test]
     fn cover_reply_restore_marks_legacy_album_photos_when_video_was_sent() {
         let mut records = vec![
@@ -2863,7 +2919,13 @@ pub(super) mod tests {
             download_record(4, Some(43), "image", vec![]),
         ];
 
-        reconcile_cover_reply_records("cover_reply", &mut records);
+        reconcile_cover_reply_records(
+            &super::TgTemplateRules {
+                publish_mode: "cover_reply".into(),
+                ..Default::default()
+            },
+            &mut records,
+        );
 
         assert!(records[0].cover_published);
         assert!(records[1].cover_published);
@@ -2879,7 +2941,13 @@ pub(super) mod tests {
             download_record(21, Some(61), "image", vec![]),
         ];
 
-        reconcile_cover_reply_records("cover_reply", &mut records);
+        reconcile_cover_reply_records(
+            &super::TgTemplateRules {
+                publish_mode: "cover_reply".into(),
+                ..Default::default()
+            },
+            &mut records,
+        );
 
         assert!(records.iter().all(|record| !record.cover_published));
         assert!(records
@@ -2893,7 +2961,13 @@ pub(super) mod tests {
             download_record(30, Some(71), "image", vec![]),
             download_record(31, Some(71), "video", vec![]),
         ];
-        reconcile_cover_reply_records("cover_reply", &mut records);
+        reconcile_cover_reply_records(
+            &super::TgTemplateRules {
+                publish_mode: "cover_reply".into(),
+                ..Default::default()
+            },
+            &mut records,
+        );
 
         assert!(!records[0].cover_published);
         assert!(!records[1].cover_published);
@@ -2910,7 +2984,13 @@ pub(super) mod tests {
             download_record(13, Some(52), "image", vec![]),
         ];
 
-        reconcile_cover_reply_records("cover_reply", &mut records);
+        reconcile_cover_reply_records(
+            &super::TgTemplateRules {
+                publish_mode: "cover_reply".into(),
+                ..Default::default()
+            },
+            &mut records,
+        );
 
         assert!(!records[0].cover_published);
         assert!(!records[1].cover_published);
@@ -2938,6 +3018,7 @@ pub(super) mod tests {
             published_message_ids,
             publish_root_message_id: None,
             cover_published: false,
+            without_cover: false,
             cover_image_confirmed: false,
             cover_frames_sent: 0,
             publish_in_progress: false,

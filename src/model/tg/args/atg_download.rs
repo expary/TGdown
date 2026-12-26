@@ -183,6 +183,9 @@ pub struct TgDownloadRecord {
     pub publish_root_message_id: Option<i32>,
     #[serde(default)]
     pub cover_published: bool,
+    /// The publisher deliberately sent video without a cover or text root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_cover: bool,
     /// Legacy snapshots associated every non-video with the cover root. Only
     /// an explicit per-image receipt proves that this file was uploaded.
     #[serde(default)]
