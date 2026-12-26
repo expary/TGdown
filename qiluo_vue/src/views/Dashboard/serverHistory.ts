@@ -13,6 +13,9 @@ export type TrendHistory = {
 const validRate = (n: unknown) =>
   n === null || (typeof n === 'number' && Number.isFinite(n) && n >= 0)
 const validCpu = (n: number) => Number.isFinite(n) && n >= 0 && n <= 100
+// Both fields are absent when the dashboard connects to a pre-I/O server.
+const validDisk = (read?: number | null, write?: number | null) =>
+  (read === undefined && write === undefined) || (validRate(read) && validRate(write))
 function validSeries(points: Interval[], minutes: boolean, now: number): boolean {
   return (
     Array.isArray(points) &&
@@ -28,8 +31,12 @@ function validSeries(points: Interval[], minutes: boolean, now: number): boolean
         validCpu(p.cpu) &&
         validRate(p.received) &&
         validRate(p.sent) &&
+        validDisk(p.disk_read, p.disk_write) &&
         (!minutes ||
-          (validCpu(p.peak_cpu!) && validRate(p.peak_received) && validRate(p.peak_sent)))
+          (validCpu(p.peak_cpu!) &&
+            validRate(p.peak_received) &&
+            validRate(p.peak_sent) &&
+            validDisk(p.peak_disk_read, p.peak_disk_write)))
     )
   )
 }

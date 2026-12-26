@@ -6,6 +6,7 @@ import { ServerInfoApi, useSSE } from '@/api/serverinfo'
 import { Echart } from '@/components/Echart'
 import { useI18n } from '@/hooks/web/useI18n'
 import { useAppStore } from '@/store/modules/app'
+import ResourceGauges from './ResourceGauges.vue'
 import { formatSpeed, metricSeries, smoothPoints, type Metric } from '../serverMetrics'
 import {
   createHistory,
@@ -24,7 +25,7 @@ const archive = shallowRef<TrendHistory>()
 const until = ref<number>()
 const range = ref<TimeRange>(5)
 const smooth = ref(true)
-const visible = ref({ cpu: true, received: true, sent: true })
+const visible = ref({ cpu: true, received: true, sent: true, disk_read: true, disk_write: true })
 const { status, retry } = useSSE(ServerInfoApi.trends, (raw, first) => {
   const snapshot = read(raw, first)
   if (!snapshot) return false
@@ -48,6 +49,14 @@ const view = computed(() => selected.value && trendWindow(selected.value, range.
 const hasData = computed(() => !!view.value?.data.length)
 const canBrowse = computed(() => !!(view.value?.latest && selected.value?.minutes.length))
 const active = computed(() => status.value === 'online' && !!view.value?.current)
+const currentSample = computed(() =>
+  archive.value || active.value ? view.value?.current : undefined
+)
+const withResources = computed(() => {
+  const history = selected.value
+  const last = history?.recent.at(-1) ?? history?.minutes.at(-1)
+  return !!last && 'disk_read' in last
+})
 const message = computed(() => {
   if (status.value === 'denied') return t('denied')
   if (status.value === 'offline') return t('offline')
@@ -77,7 +86,11 @@ function move(direction: number) {
   )
 }
 function toggle(key: Metric) {
-  if (visible.value[key] && Object.values(visible.value).filter(Boolean).length === 1) return
+  if (
+    visible.value[key] &&
+    !lines.value.some((line) => line.key !== key && visible.value[line.key] && line.peak != null)
+  )
+    return
   visible.value[key] = !visible.value[key]
 }
 function duration(minutes: number) {
@@ -106,18 +119,37 @@ const period = computed(() => {
 function metric(key: Metric, color: string) {
   const window = view.value
   const { points, peak } = metricSeries(window?.data ?? [], key, window?.start)
-  const current = archive.value || active.value ? window?.current?.[key] : undefined
+  const current = currentSample.value?.[key]
   const format = key === 'cpu' ? percent : formatSpeed
   const path = smooth.value ? smoothPoints(points) : points
   return { key, label: t(key), color, format, points, path, peak, current }
 }
-const lines = computed(() => [
-  metric('cpu', app.getIsDark ? '#b392ff' : '#8151de'),
-  metric('received', app.getIsDark ? '#51aaff' : '#1680e0'),
-  metric('sent', app.getIsDark ? '#21c6a0' : '#069579')
-])
+const lines = computed(() => {
+  const dark = app.getIsDark
+  const result = [
+    metric('cpu', dark ? '#b392ff' : '#8151de'),
+    metric('received', dark ? '#51aaff' : '#1680e0'),
+    metric('sent', dark ? '#21c6a0' : '#069579')
+  ]
+  if (withResources.value) {
+    result.push(
+      metric('disk_read', dark ? '#ffc365' : '#cf8208'),
+      metric('disk_write', dark ? '#ff8297' : '#e04e6b')
+    )
+  }
+  return result
+})
+// When moving to a period with missing counters keep at least one usable series.
+watch(lines, (values) => {
+  if (hasData.value && !values.some((line) => visible.value[line.key] && line.peak != null)) {
+    visible.value.cpu = true
+  }
+})
 const noNetwork = computed(
-  () => hasData.value && lines.value.slice(1).every((line) => line.peak == null)
+  () => hasData.value && lines.value.slice(1, 3).every((line) => line.peak == null)
+)
+const noDisk = computed(
+  () => withResources.value && lines.value.slice(3).every((line) => line.peak == null)
 )
 const options = computed<EChartsOption>(() => {
   const color = app.getIsDark ? '#aeb4bf' : '#687283'
@@ -133,8 +165,8 @@ const options = computed<EChartsOption>(() => {
     )
   const scale = speedScale(peak)
   const timeline = view.value!
-  const compactClock = (time: number) =>
-    timeline.end - timeline.start > 15 * 60000 ? clock(time).slice(0, 5) : clock(time)
+  const minuteTicks = !timeline.raw || timeline.end - timeline.start >= 5 * 60000
+  const compactClock = (time: number) => (minuteTicks ? clock(time).slice(0, 5) : clock(time))
   return {
     animation: false,
     grid: { top: 12, left: 0, right: 2, bottom: 2, containLabel: true },
@@ -151,7 +183,7 @@ const options = computed<EChartsOption>(() => {
       type: 'time',
       min: timeline.start,
       max: timeline.end,
-      minInterval: timeline.raw ? 1000 : 60000,
+      minInterval: minuteTicks ? 60000 : 1000,
       splitNumber: 7,
       axisTick: { show: false },
       axisLine: { lineStyle: { color: border } },
@@ -179,7 +211,7 @@ const options = computed<EChartsOption>(() => {
           formatter: scale.format,
           fontSize: 11,
           margin: 12,
-          show: !noNetwork.value && (visible.value.received || visible.value.sent)
+          show: lines.value.slice(1).some((line) => visible.value[line.key] && line.peak != null)
         },
         splitLine: { show: false }
       }
@@ -305,31 +337,39 @@ const options = computed<EChartsOption>(() => {
           </button>
         </div>
       </div>
-      <template v-if="hasData">
-        <div class="trend-values">
-          <button
-            v-for="line in lines"
-            :key="line.key"
-            type="button"
-            class="trend-value"
-            :aria-pressed="visible[line.key]"
-            :title="t('toggle', { metric: line.label })"
-            :style="{ '--series-color': line.color }"
-            @click="toggle(line.key)"
-          >
-            <span class="metric-name"><i aria-hidden="true"></i>{{ line.label }}</span>
-            <span class="metric-current"
-              ><small v-if="archive">{{ t('endValue') }}</small>
-              <strong>{{ line.current == null ? '—' : line.format(line.current) }}</strong>
-            </span>
-            <span class="metric-peak"
-              >{{ t('peak') }} {{ line.peak == null ? '—' : line.format(line.peak) }}</span
+      <div v-if="hasData" class="trend-body" :class="{ 'has-resources': withResources }">
+        <div class="trend-main">
+          <div class="trend-values">
+            <button
+              v-for="line in lines"
+              :key="line.key"
+              type="button"
+              class="trend-value"
+              :data-metric="line.key"
+              :aria-pressed="visible[line.key]"
+              :disabled="line.peak == null"
+              :title="t('toggle', { metric: line.label })"
+              :style="{ '--series-color': line.color }"
+              @click="toggle(line.key)"
             >
-          </button>
+              <span class="metric-name"><i aria-hidden="true"></i>{{ line.label }}</span>
+              <span class="metric-current"
+                ><small v-if="archive">{{ t('endValue') }}</small>
+                <strong>{{ line.current == null ? '—' : line.format(line.current) }}</strong>
+              </span>
+              <span class="metric-peak"
+                >{{ t('peak') }} {{ line.peak == null ? '—' : line.format(line.peak) }}</span
+              >
+            </button>
+          </div>
+          <div v-if="noNetwork || noDisk" class="trend-meta trend-missing">
+            <span v-if="noNetwork">{{ t('noNetwork') }}</span>
+            <span v-if="noDisk">{{ t('noDisk') }}</span>
+          </div>
+          <Echart :key="lines.length" class="trend-chart" :options="options" :height="178" />
         </div>
-        <span v-if="noNetwork" class="trend-meta">{{ t('noNetwork') }}</span>
-        <Echart class="trend-chart" :options="options" :height="178" />
-      </template>
+        <ResourceGauges v-if="withResources" :sample="currentSample" :cpu-color="lines[0].color" />
+      </div>
       <div v-else class="trend-empty" role="status">
         {{ message }}
         <button v-if="status === 'offline'" type="button" class="trend-retry" @click="retry">{{
@@ -343,10 +383,13 @@ const options = computed<EChartsOption>(() => {
 <style scoped>
 .server-trends {
   --text: var(--el-text-color-regular);
-  --muted: var(--el-text-color-secondary);
+  --muted: #687283;
   --accent: var(--el-color-primary);
   font-family: var(--el-font-family);
   container-type: inline-size;
+}
+:global(.dark .server-trends) {
+  --muted: #aeb4bf;
 }
 .server-trends :deep(.el-card__body) {
   padding: 16px 20px;
@@ -517,11 +560,39 @@ h3 {
   border: 1px solid var(--el-border-color);
   border-radius: 5px;
 }
+.trend-body {
+  margin-top: 18px;
+}
+.trend-body.has-resources {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(215px, 23%, 278px);
+  gap: 22px;
+}
+.trend-main {
+  min-width: 0;
+}
+.trend-missing {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
 .trend-values {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 17px 0 9px;
+  margin-bottom: 9px;
   font-variant-numeric: tabular-nums;
+}
+.has-resources .trend-values {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.has-resources .trend-value {
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 5px;
+}
+.has-resources .metric-current {
+  flex-wrap: wrap;
+  justify-content: center;
 }
 .trend-value {
   justify-content: center;
@@ -567,6 +638,20 @@ h3 {
   justify-content: center;
   gap: 12px;
 }
+@container (max-width: 1120px) {
+  .has-resources .metric-current strong {
+    font-size: 16px;
+  }
+  .has-resources .metric-peak {
+    font-size: 11px;
+  }
+}
+@container (max-width: 900px) {
+  .trend-body.has-resources {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+}
 @container (max-width: 980px) {
   .metric-peak {
     width: 100%;
@@ -597,6 +682,31 @@ h3 {
   .metric-current {
     flex-wrap: wrap;
     justify-content: center;
+  }
+}
+@container (max-width: 720px) {
+  .has-resources .metric-current strong {
+    font-size: 15px;
+  }
+  .has-resources .metric-current small {
+    display: none;
+  }
+}
+@container (max-width: 555px) {
+  .has-resources .trend-values {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 12px;
+  }
+  .has-resources .trend-value:first-child {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    gap: 4px 10px;
+  }
+  .has-resources .trend-value:first-child .metric-peak {
+    width: auto;
+  }
+  .has-resources .trend-value:nth-child(even) {
+    border-left: none;
   }
 }
 @container (max-width: 465px) {

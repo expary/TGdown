@@ -9,7 +9,14 @@ type Snapshot = {
   measuredAt?: number
   started?: number
 }
-export type Metric = 'received' | 'sent' | 'cpu'
+export type Metric = 'received' | 'sent' | 'cpu' | 'disk_read' | 'disk_write'
+export type Capacity = { used: number; total: number }
+export type Resources = {
+  cores: number | null
+  threads: number
+  memory: Capacity | null
+  storage: Capacity | null
+}
 type ChartPoint = [number, number | null]
 export type Interval = {
   from: number
@@ -17,9 +24,14 @@ export type Interval = {
   cpu: number
   received: number | null
   sent: number | null
+  disk_read?: number | null
+  disk_write?: number | null
+  resources?: Resources | null
   peak_cpu?: number
   peak_received?: number | null
   peak_sent?: number | null
+  peak_disk_read?: number | null
+  peak_disk_write?: number | null
 }
 
 function readSnapshot(raw: string, at: number): Snapshot | undefined {
@@ -98,7 +110,7 @@ export function metricSeries(history: Interval[], key: Metric, from?: number) {
   let peak: number | null = null
   const cutoff = from ?? (history.at(-1)?.to ?? 0) - windowMs
   for (const item of history) {
-    const value = item[key]
+    const value = item[key] ?? null
     const high = item[`peak_${key}`] ?? value
     if (high !== null) peak = Math.max(peak ?? 0, high)
     // Values describe the interval ending at 'to'. Break the line across pauses.
@@ -143,4 +155,26 @@ export function formatSpeed(bytes: number) {
     index++
   }
   return Number(bytes.toFixed(index && bytes < 100 ? 1 : 0)) + ' ' + units[index]
+}
+
+// Use one binary unit for both numbers so the fraction agrees with the ring.
+export function capacityReading(value?: Capacity | null) {
+  if (
+    !value ||
+    !Number.isFinite(value.total) ||
+    !Number.isFinite(value.used) ||
+    value.total <= 0 ||
+    value.used < 0 ||
+    value.used > value.total
+  )
+    return null
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+  let index = 0
+  while (index < units.length - 1 && value.total >= 1024 ** (index + 1)) index++
+  const size = (bytes: number) => Number((bytes / 1024 ** index).toFixed(1))
+  return {
+    percent: (value.used / value.total) * 100,
+    text: size(value.used) + ' / ' + size(value.total) + ' ' + units[index],
+    available: size(value.total - value.used) + ' ' + units[index]
+  }
 }

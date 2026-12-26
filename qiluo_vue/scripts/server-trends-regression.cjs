@@ -125,3 +125,84 @@ test('zero and high transfer rates have four evenly spaced divisions with one un
     assert.equal(new Set(ticks.map((t) => t.split(' ')[1])).size, 1)
   }
 })
+
+test('disk rates, real peaks and capacity snapshots follow the selected interval', () => {
+  const read = createHistory()
+  const resources = {
+    cores: 4,
+    threads: 8,
+    memory: { used: 2 ** 30, total: 8 * 2 ** 30 },
+    storage: { used: 64 * 2 ** 30, total: 128 * 2 ** 30 }
+  }
+  const live = { ...sample(now), resources, disk_read: 0, disk_write: 512 }
+  const previous = {
+    ...bucket(now - minute),
+    disk_read: 100,
+    disk_write: 12,
+    peak_disk_read: 900,
+    peak_disk_write: 77,
+    resources: { ...resources, threads: 4 }
+  }
+  const current = {
+    ...bucket(now),
+    disk_read: 200,
+    disk_write: 255,
+    peak_disk_read: 800,
+    peak_disk_write: 1024,
+    resources
+  }
+  const history = read(frame(now, [live], [previous, current]), true)
+  const hour = trendWindow(history, 60)
+  assert.equal(metricSeries(hour.data, 'disk_read').peak, 900)
+  assert.equal(metricSeries(hour.data, 'disk_write').peak, 1024)
+  assert.equal(hour.current.disk_read, 0)
+  assert.equal(hour.current.resources.threads, 8)
+  const update = { ...live, from: now, to: now + 2000, resources: { ...resources, threads: 16 } }
+  const latest = read(frame(now + 2000, [update], [], false), false)
+  assert.equal(trendWindow(latest, 5).current.resources.threads, 16)
+  assert.equal(trendWindow(history, 5, now).current.resources.threads, 8)
+})
+
+test('old archives and missing disk counters leave gaps and never fabricate zero-rate samples', () => {
+  const legacy = sample(now - 4000)
+  const unavailable = { ...sample(now - 2000), disk_read: null, disk_write: null }
+  const idle = { ...sample(now), disk_read: 0, disk_write: 0 }
+  const read = createHistory()
+  const old = read(frame(now, [legacy, unavailable], []), true)
+  assert.equal(metricSeries(old.recent, 'disk_read').peak, null)
+  const series = metricSeries([legacy, unavailable, idle], 'disk_write')
+  assert.equal(series.current, 0)
+  assert.equal(series.peak, 0)
+  assert.deepEqual(
+    series.points.map(([, value]) => value),
+    [null, null, null, 0]
+  )
+  assert.equal(read(frame(now, [{ ...idle, disk_read: -1 }], []), false), undefined)
+  assert.equal(read(frame(now, [{ ...idle, disk_write: 'bad' }], []), false), undefined)
+  assert.equal(
+    read(frame(now, [], [{ ...bucket(now), peak_disk_read: -1, peak_disk_write: 123 }]), false),
+    undefined
+  )
+})
+
+test('ring labels use consistent units and ignore invalid or missing capacity', () => {
+  const gib = 1024 ** 3
+  assert.deepEqual(metrics.capacityReading({ used: 1.5 * gib, total: 8 * gib }), {
+    percent: 18.75,
+    text: '1.5 / 8 GiB',
+    available: '6.5 GiB'
+  })
+  assert.equal(metrics.capacityReading({ used: 0, total: 100 }).percent, 0)
+  assert.equal(metrics.capacityReading({ used: 20, total: 20 }).percent, 100)
+  for (const invalid of [
+    null,
+    undefined,
+    {},
+    { used: 0, total: 0 },
+    { used: 11, total: 10 },
+    { used: -1, total: 8 },
+    { used: 4, total: Infinity }
+  ]) {
+    assert.equal(metrics.capacityReading(invalid), null)
+  }
+})

@@ -1,5 +1,5 @@
-//! A single machine sampler feeds all dashboards. Only times and aggregate
-//! CPU and network rates are retained, never hostnames or interface names.
+//! One machine sampler feeds all dashboards. Only timings and aggregate
+//! measurements are retained, never paths, device names or network identifiers.
 use super::SAMPLE_PERIOD;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::{self, Stream};
@@ -13,7 +13,7 @@ use std::{
     sync::{LazyLock, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use sysinfo::{Networks, System};
+use sysinfo::{DiskRefreshKind, Disks, MemoryRefreshKind, Networks, System};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -38,13 +38,58 @@ struct Point {
     cpu: f32,
     received: Option<u64>,
     sent: Option<u64>,
+    // Older on-disk samples predate disk counters and capacity readings.
+    #[serde(default)]
+    disk_read: Option<u64>,
+    #[serde(default)]
+    disk_write: Option<u64>,
+    #[serde(default)]
+    resources: Option<Resources>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+struct Capacity {
+    used: u64,
+    total: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+struct Resources {
+    cores: Option<usize>,
+    threads: usize,
+    memory: Option<Capacity>,
+    storage: Option<Capacity>,
 }
 
 type Counters = HashMap<String, (u64, u64)>;
 struct Reading {
     at: u64,
     clock: Instant,
-    counters: Counters,
+    networks: Counters,
+    disks: Counters,
+    resources: Option<Resources>,
+}
+
+// Match devices before adding deltas. Hot-plug and reset counters must never
+// turn a device's entire lifetime traffic into a single spike.
+fn byte_rates(previous: &Counters, current: &Counters, elapsed: f64) -> (Option<u64>, Option<u64>) {
+    let mut delta = None;
+    for (name, &(rx, tx)) in current {
+        let Some(&(old_rx, old_tx)) = previous.get(name) else {
+            continue;
+        };
+        if rx < old_rx || tx < old_tx {
+            continue;
+        }
+        let (received, sent) = delta.get_or_insert((0u64, 0u64));
+        *received = received.saturating_add(rx - old_rx);
+        *sent = sent.saturating_add(tx - old_tx);
+    }
+    let per_second = |bytes: u64| (bytes as f64 / elapsed).round() as u64;
+    (
+        delta.map(|(rx, _)| per_second(rx)),
+        delta.map(|(_, tx)| per_second(tx)),
+    )
 }
 
 fn rates(previous: &Reading, current: &Reading, cpu: f32) -> Option<Point> {
@@ -56,26 +101,81 @@ fn rates(previous: &Reading, current: &Reading, cpu: f32) -> Option<Point> {
     if !(500..=MAX_GAP).contains(&wall) || !(0.5..=10.0).contains(&elapsed) || !cpu.is_finite() {
         return None;
     }
-    let mut delta = None;
-    for (name, &(rx, tx)) in &current.counters {
-        let Some(&(old_rx, old_tx)) = previous.counters.get(name) else {
-            continue;
-        };
-        if rx < old_rx || tx < old_tx {
-            continue;
-        }
-        let (received, sent) = delta.get_or_insert((0u64, 0u64));
-        *received = received.saturating_add(rx - old_rx);
-        *sent = sent.saturating_add(tx - old_tx);
-    }
-    let per_second = |bytes: u64| (bytes as f64 / elapsed).round() as u64;
+    let (received, sent) = byte_rates(&previous.networks, &current.networks, elapsed);
+    let (disk_read, disk_write) = byte_rates(&previous.disks, &current.disks, elapsed);
     Some(Point {
         from: previous.at,
         to: current.at,
         cpu: cpu.clamp(0., 100.),
-        received: delta.map(|(rx, _)| per_second(rx)),
-        sent: delta.map(|(_, tx)| per_second(tx)),
+        received,
+        sent,
+        disk_read,
+        disk_write,
+        resources: current.resources,
     })
+}
+
+#[derive(Default)]
+struct Volumes {
+    counters: Counters,
+    storage: Option<Capacity>,
+}
+
+impl Volumes {
+    fn add(&mut self, id: String, total: u64, available: u64, io: (u64, u64)) {
+        if total == 0 || available > total || self.counters.contains_key(&id) {
+            return;
+        }
+        let storage = self.storage.get_or_insert(Capacity { used: 0, total: 0 });
+        storage.total = storage.total.saturating_add(total);
+        storage.used = storage.used.saturating_add(total - available);
+        self.counters.insert(id, io);
+    }
+
+    fn sample() -> Self {
+        // Re-enumerate mounted volumes so that an unavailable device cannot
+        // leave cached counters or storage sizes behind after an unmount.
+        let disks = Disks::new_with_refreshed_list_specifics(
+            DiskRefreshKind::nothing().with_storage().with_io_usage(),
+        );
+        let mut volumes = Self::default();
+        for disk in disks.list() {
+            #[cfg(target_os = "linux")]
+            {
+                let name = disk.name().to_string_lossy();
+                if !(name.starts_with("/dev/") || disk.mount_point() == Path::new("/"))
+                    || ["/dev/loop", "/dev/ram", "/dev/zram"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                {
+                    continue;
+                }
+            }
+            // Count bind mounts only once. Windows volume labels may be empty
+            // or shared across drives, so use the mount path there.
+            #[cfg(unix)]
+            let id = {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(disk.mount_point())
+                    .map(|m| m.dev().to_string())
+                    .unwrap_or_else(|_| disk.name().to_string_lossy().into_owned())
+            };
+            #[cfg(not(unix))]
+            let id = disk.mount_point().to_string_lossy().into_owned();
+            let io = disk.usage();
+            volumes.add(
+                id,
+                disk.total_space(),
+                disk.available_space(),
+                (io.total_read_bytes, io.total_written_bytes),
+            );
+        }
+        // On unsupported filesystems sysinfo returns zero for both lifetime
+        // counters. Report a gap, not a fabricated zero rate. Idle mounted
+        // devices with nonzero lifetime counters still report 0 B/s.
+        volumes.counters.retain(|_, pair| *pair != (0, 0));
+        volumes
+    }
 }
 
 fn external(name: &str) -> bool {
@@ -95,17 +195,32 @@ struct Meter {
 
 impl Meter {
     fn measure(&mut self) -> Option<Point> {
+        static CORES: LazyLock<Option<usize>> = LazyLock::new(System::physical_core_count);
         self.system.refresh_cpu_usage();
+        self.system
+            .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
         self.networks.refresh(true);
+        let Volumes { counters, storage } = Volumes::sample();
+        let total = self.system.total_memory();
         let next = Reading {
             at: now_ms(),
             clock: Instant::now(),
-            counters: self
+            networks: self
                 .networks
                 .iter()
                 .filter(|(name, _)| external(name))
                 .map(|(name, n)| (name.clone(), (n.total_received(), n.total_transmitted())))
                 .collect(),
+            disks: counters,
+            resources: Some(Resources {
+                cores: *CORES,
+                threads: self.system.cpus().len(),
+                memory: (total > 0).then(|| Capacity {
+                    total,
+                    used: self.system.used_memory().min(total),
+                }),
+                storage,
+            }),
         };
         let point = self
             .previous
@@ -123,18 +238,18 @@ struct Minute {
     peak_cpu: f32,
     peak_received: Option<u64>,
     peak_sent: Option<u64>,
+    peak_disk_read: Option<u64>,
+    peak_disk_write: Option<u64>,
     // Keep unrounded totals until the final division, even for very low rates.
     #[serde(skip)]
-    byte_ms: (u128, u128),
+    byte_ms: [u128; 4],
 }
 
 impl Minute {
-    fn totals(p: Point) -> (u128, u128) {
+    fn totals(p: Point) -> [u128; 4] {
         let ms = (p.to - p.from) as u128;
-        (
-            p.received.unwrap_or_default() as u128 * ms,
-            p.sent.unwrap_or_default() as u128 * ms,
-        )
+        [p.received, p.sent, p.disk_read, p.disk_write]
+            .map(|rate| rate.unwrap_or_default() as u128 * ms)
     }
 
     fn new(p: Point) -> Self {
@@ -143,6 +258,8 @@ impl Minute {
             peak_cpu: p.cpu,
             peak_received: p.received,
             peak_sent: p.sent,
+            peak_disk_read: p.disk_read,
+            peak_disk_write: p.disk_write,
             byte_ms: Self::totals(p),
         }
     }
@@ -150,16 +267,22 @@ impl Minute {
         let ms = (p.to - self.mean.from) as u128;
         let weight = (p.to - p.from) as f32 / ms as f32;
         self.mean.cpu += (p.cpu - self.mean.cpu) * weight;
-        let (rx, tx) = Self::totals(p);
-        self.byte_ms.0 += rx;
-        self.byte_ms.1 += tx;
-        let rate = |total: u128| ((total + ms / 2) / ms) as u64;
-        self.mean.received = p.received.map(|_| rate(self.byte_ms.0));
-        self.mean.sent = p.sent.map(|_| rate(self.byte_ms.1));
+        for (sum, part) in self.byte_ms.iter_mut().zip(Self::totals(p)) {
+            *sum += part;
+        }
+        let [rx, tx, read, write] = self.byte_ms.map(|total| ((total + ms / 2) / ms) as u64);
+        self.mean.received = p.received.map(|_| rx);
+        self.mean.sent = p.sent.map(|_| tx);
+        self.mean.disk_read = p.disk_read.map(|_| read);
+        self.mean.disk_write = p.disk_write.map(|_| write);
+        // Capacity is a snapshot at the end of the bucket, not a rate.
+        self.mean.resources = p.resources;
         self.mean.to = p.to;
         self.peak_cpu = self.peak_cpu.max(p.cpu);
         self.peak_received = self.peak_received.max(p.received);
         self.peak_sent = self.peak_sent.max(p.sent);
+        self.peak_disk_read = self.peak_disk_read.max(p.disk_read);
+        self.peak_disk_write = self.peak_disk_write.max(p.disk_write);
     }
 }
 
@@ -192,6 +315,7 @@ impl History {
             m.mean.to == point.from
                 && m.mean.from / MINUTE == point.from / MINUTE
                 && m.mean.received.is_some() == point.received.is_some()
+                && m.mean.disk_read.is_some() == point.disk_read.is_some()
         }) {
             last.extend(point);
         } else {
@@ -287,6 +411,7 @@ fn restore(dir: &Path, now: u64) -> History {
                 && (500..=MAX_GAP).contains(&p.to.saturating_sub(p.from))
                 && (0.0..=100.).contains(&p.cpu)
                 && p.received.is_some() == p.sent.is_some()
+                && p.disk_read.is_some() == p.disk_write.is_some()
             {
                 history.add(p);
             }
@@ -436,6 +561,9 @@ mod tests {
             cpu,
             received: rate,
             sent: rate.map(|v| 2 * v),
+            disk_read: None,
+            disk_write: None,
+            resources: None,
         }
     }
 
@@ -449,25 +577,112 @@ mod tests {
         let a = Reading {
             at: 5000,
             clock,
-            counters: HashMap::from([("eth0".into(), (100, 30)), ("wifi".into(), (10, 20))]),
+            networks: HashMap::from([("eth0".into(), (100, 30)), ("wifi".into(), (10, 20))]),
+            disks: HashMap::from([("a".into(), (100, 800)), ("b".into(), (20, 10))]),
+            resources: None,
         };
         let mut b = Reading {
             at: 7010,
             clock: clock + Duration::from_secs(2),
-            counters: HashMap::from([
+            networks: HashMap::from([
                 ("eth0".into(), (1100, 50)),
                 ("wifi".into(), (0, 10000)),
                 ("new".into(), (1000000, 1000000)),
             ]),
+            disks: HashMap::from([
+                ("a".into(), (200, 1300)),
+                ("b".into(), (10, 2000)),
+                ("c".into(), (4000, 8000)),
+            ]),
+            resources: None,
         };
         let p = rates(&a, &b, 108.).unwrap();
         assert_eq!((p.cpu, p.received, p.sent), (100., Some(500), Some(10)));
-        b.counters.remove("eth0");
+        assert_eq!((p.disk_read, p.disk_write), (Some(50), Some(250)));
+        b.disks.remove("a");
+        let missing = rates(&a, &b, 20.).unwrap();
+        assert_eq!((missing.disk_read, missing.disk_write), (None, None));
+        assert_eq!(missing.received, Some(500));
+        b.networks.remove("eth0");
         assert_eq!(rates(&a, &b, 20.).unwrap().received, None);
         b.at = a.at + MAX_GAP + 1;
         assert!(rates(&a, &b, 20.).is_none());
         b.at = a.at - 1;
         assert!(rates(&a, &b, 20.).is_none());
+    }
+
+    #[test]
+    fn mounted_volumes_deduplicate_and_report_idle_and_active_rates() {
+        let mut volumes = Volumes::default();
+        volumes.add("one".into(), 100, 22, (20, 32));
+        volumes.add("one".into(), 100, 22, (1000, 2000));
+        volumes.add("two".into(), 1000, 650, (70, 10));
+        volumes.add("unavailable".into(), 0, 0, (30, 40));
+        volumes.add("bad".into(), 2, 10, (1, 2));
+        assert_eq!(
+            volumes.storage,
+            Some(Capacity {
+                used: 428,
+                total: 1100
+            })
+        );
+        let before = volumes.counters;
+        assert_eq!(before.len(), 2);
+        assert_eq!(byte_rates(&before, &before, 2.), (Some(0), Some(0)));
+        let after = HashMap::from([("one".into(), (100, 72)), ("two".into(), (90, 30))]);
+        assert_eq!(byte_rates(&before, &after, 2.5), (Some(40), Some(24)));
+    }
+
+    #[test]
+    fn new_and_legacy_samples_keep_io_peaks_and_last_capacity_separate() {
+        let old: Point =
+            serde_json::from_str(r#"{"from":0,"to":2000,"cpu":10,"received":4,"sent":5}"#).unwrap();
+        assert_eq!(
+            (old.disk_read, old.disk_write, old.resources),
+            (None, None, None)
+        );
+        let mut h = History::default();
+        h.add(old);
+        let resources = Resources {
+            cores: Some(2),
+            threads: 4,
+            memory: Some(Capacity {
+                used: 510,
+                total: 900,
+            }),
+            storage: Some(Capacity {
+                used: 1500,
+                total: 4000,
+            }),
+        };
+        h.add(Point {
+            disk_read: Some(10),
+            disk_write: Some(0),
+            ..point(2000, 10., Some(4))
+        });
+        h.add(Point {
+            to: 8000,
+            disk_read: Some(1),
+            disk_write: Some(60),
+            resources: Some(resources),
+            ..point(4000, 10., Some(4))
+        });
+        h.add(point(8000, 10., Some(4)));
+        assert_eq!(h.minutes.len(), 3);
+        let bucket = h.minutes[1];
+        assert_eq!(
+            (bucket.mean.disk_read, bucket.mean.disk_write),
+            (Some(4), Some(40))
+        );
+        assert_eq!(
+            (bucket.peak_disk_read, bucket.peak_disk_write),
+            (Some(10), Some(60))
+        );
+        assert_eq!(bucket.mean.resources, Some(resources));
+        let frame = serde_json::to_value(h.frame(None)).unwrap();
+        assert_eq!(frame["minutes"][1]["peak_disk_write"], 60);
+        assert_eq!(frame["recent"][2]["resources"]["memory"]["used"], 510);
+        assert!(frame["minutes"][2]["disk_write"].is_null());
     }
 
     #[test]
