@@ -32,9 +32,10 @@ impl TgDownloadTemplateModel {
             }
             DbBackend::MySql => "SELECT IS_NULLABLE AS is_nullable, DATA_TYPE AS data_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'tg_download_template' AND column_name = 'rules_json'",
             DbBackend::Postgres => "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'tg_download_template' AND column_name = 'rules_json'",
+            _ => return Err(Error::Message("该数据库不支持下载模板结构检查".into())),
         };
         let column = db
-            .query_one(sea_orm::Statement::from_string(backend, sql.to_owned()))
+            .query_one_raw(sea_orm::Statement::from_string(backend, sql.to_owned()))
             .await?;
         if column.is_none() {
             db.execute_unprepared(add_rules_column_sql(backend)).await?;
@@ -337,7 +338,7 @@ mod schema_tests {
             .sqlx_logging(false);
         let db = Database::connect(options).await.unwrap();
         let name: String = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::MySql,
                 "SELECT DATABASE() AS name",
             ))
@@ -351,7 +352,7 @@ mod schema_tests {
             "a disposable test database is required"
         );
         let count: i64 = db
-            .query_one(Statement::from_string(DbBackend::MySql,
+            .query_one_raw(Statement::from_string(DbBackend::MySql,
                 "SELECT CAST(COUNT(*) AS SIGNED) AS total FROM information_schema.tables WHERE table_schema = DATABASE()"))
             .await.unwrap().unwrap().try_get("", "total").unwrap();
         assert_eq!(count, 0, "the test database must be empty");
@@ -416,7 +417,7 @@ mod schema_tests {
             .unwrap();
         TgDownloadTemplateModel::ensure_table_on(&db).await.unwrap();
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::MySql,
                 "SELECT rules_json FROM tg_download_template WHERE id = 1",
             ))
@@ -441,7 +442,7 @@ mod schema_tests {
         .unwrap();
         TgDownloadTemplateModel::ensure_table_on(&db).await.unwrap();
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::MySql,
                 "SELECT rules_json FROM tg_download_template WHERE id = 1",
             ))
@@ -452,7 +453,7 @@ mod schema_tests {
             row.try_get::<String>("", "rules_json").unwrap(),
             r#"{"version":1}"#
         );
-        let row = db.query_one(Statement::from_string(DbBackend::MySql,
+        let row = db.query_one_raw(Statement::from_string(DbBackend::MySql,
             "SELECT IS_NULLABLE AS nullable FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'tg_download_template' AND column_name = 'rules_json'"))
             .await.unwrap().unwrap();
         assert_eq!(row.try_get::<String>("", "nullable").unwrap(), "NO");
@@ -465,7 +466,7 @@ mod schema_tests {
         TgDownloadTemplateModel::ensure_table_on(&db).await.unwrap();
         let large = serde_json::json!({"caption_template":"图🌠".repeat(12000)}).to_string();
         assert!(large.len() > 65535);
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             DbBackend::MySql,
             "UPDATE tg_download_template SET rules_json = ? WHERE id = 1",
             [large.clone().into()],
@@ -488,7 +489,7 @@ mod schema_tests {
             .await.unwrap();
         TgKeywordLibraryModel::ensure_table_on(&db).await.unwrap();
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::MySql,
                 "SELECT * FROM tg_download_keyword_library ORDER BY id",
             ))

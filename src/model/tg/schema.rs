@@ -131,7 +131,7 @@ pub(crate) async fn ensure_mysql_datetime_columns(
             | "tg_download_template"
             | "tg_download_keyword_library"
     ));
-    let columns = db.query_all(Statement::from_sql_and_values(
+    let columns = db.query_all_raw(Statement::from_sql_and_values(
         DbBackend::MySql,
         "SELECT COLUMN_NAME AS name, COLUMN_TYPE AS column_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND data_type = 'timestamp'",
         [table.into()],
