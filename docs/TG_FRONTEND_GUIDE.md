@@ -24,6 +24,7 @@ pnpm dev
 | 使用入口 | 页面 | 相关请求 |
 | --- | --- | --- |
 | 首页 → 分析页、工作台 | [分析页](../qiluo_vue/src/views/Dashboard/Analysis.vue)、[工作台](../qiluo_vue/src/views/Dashboard/Workplace.vue) | [本地 TG 统计](../qiluo_vue/src/api/dashboard/tg.ts) |
+| 首页 → 分析页 → 服务器监控 | [ServerTrends](../qiluo_vue/src/views/Dashboard/components/ServerTrends.vue) | [服务器采样流](../qiluo_vue/src/api/serverinfo/index.ts) |
 | 账号设置 → 应用设置 | [AppConfig](../qiluo_vue/src/views/Tg/AppConfig/AppConfig.vue) | [应用配置](../qiluo_vue/src/api/tgappconfig/index.ts) |
 | 账号设置 → TG 账号 | [TgUser](../qiluo_vue/src/views/Tg/TgUser/TgUser.vue) | [账号](../qiluo_vue/src/api/tgaccount/index.ts)、[登录与群组](../qiluo_vue/src/api/tglogin/index.ts) |
 | 账号设置 → 机器人 | [TgBot](../qiluo_vue/src/views/Tg/TgBot/TgBot.vue) | [Bot 会话](../qiluo_vue/src/api/tgbotchat/index.ts) |
@@ -33,11 +34,25 @@ pnpm dev
 
 首页通过现有的 TG 只读接口统计数据。个人账号和机器人分别读取 `/tg/account/list` 第一页的 3 条记录，卡片使用接口返回的 `total`。下载任务取自 `/tg/download/tasks`，模板取自 `/tg/download/templates`。工作台最多展示最近 6 个任务和 5 个模板。运行中任务包括正在下载、监听和暂停中的任务，排队任务单独计入任务总数。
 
-[首页数据加载逻辑](../qiluo_vue/src/views/Dashboard/useTgDashboard.ts)在进入页面、重新激活或切回浏览器标签时刷新。分析页有运行或排队任务时每 2 秒更新任务，有监听或暂停任务时每 5 秒更新，空闲或请求失败时每 15 秒重试。工作台有运行、排队或监听任务时每 15 秒刷新任务，失败后停止轮询。切走页面或标签不可见时均暂停更新。单个来源失败会保留该来源的上次结果，首次失败显示不可用，可手动重试。在 `qiluo_vue` 目录运行 `node scripts/tg-dashboard-regression.cjs` 可复测。
+[首页数据加载逻辑](../qiluo_vue/src/views/Dashboard/useTgDashboard.ts)在进入页面、重新激活或切回浏览器标签时刷新。分析页有运行或排队任务时每 2 秒更新任务，有监听或暂停任务时每 5 秒更新，空闲或请求失败时每 15 秒重试。工作台和分析页共用相同的刷新策略。切走页面或标签不可见时均暂停更新。单个来源失败会保留该来源的上次结果，首次失败显示不可用，可手动重试。在 `qiluo_vue` 目录运行 `node scripts/tg-dashboard-regression.cjs` 可复测。
 
 [前端路由](../qiluo_vue/src/store/modules/permission.ts)从服务端已授权的菜单中仅注册首页和 TG 下载。旧的系统管理、系统监控、测试和工具地址会跳转到可用首页。后端只返回保留的路由和授权，旧库中的其他记录不删除。顶栏的主题开关与登录页共用应用主题状态。
 
 [账号设置](../qiluo_vue/src/views/Tg/AccountSettings/AccountSettings.vue)按当前分栏加载对应面板。切换分栏会更换组件，异步操作需处理组件卸载。下载和模板页沿用 `ContentWrap`、原有工具栏和 Element Plus 弹窗。排查显示问题时先核对当前页面的局部样式和组件属性，避免改动全局样式影响其他业务。
+
+## 服务器监控和历史回看
+
+CPU 占用率读左轴，网络收发和磁盘读写速率共用右轴。点击指标名称可以隐藏或恢复对应曲线，右轴会随可见曲线调整量程。默认开启的「平滑」对相邻数据加权，只影响曲线形状。悬停时显示该时间点的采样值或分钟均值，峰值取自所选时段的原始采样。
+
+[资源圆盘](../qiluo_vue/src/views/Dashboard/components/ResourceGauges.vue)在宽屏上位于曲线右侧，在窄屏上移到图表下方。CPU 圆盘显示占用率和系统报告的核心、线程数。内存和存储显示已用量和总量，悬停可查看可用量。存储按挂载卷汇总，已用量为总量减去服务可用空间，包含系统保留空间。历史回看时圆盘跟随所选时段的最后一条记录，分钟汇总保留该分钟末次采样的容量。
+
+切换 5 分钟、30 分钟、1 小时、6 小时或 24 小时查看趋势。「历史回看」会固定当前画面，拖动时间轴或点击左右箭头可以浏览更早的记录。所选时长覆盖全部记录时，页面会提示「已显示全部记录」。点击「回到实时」可以跟上最新采样。
+
+[后端采样器](../src/service/sys/s_sys_server_info/trends.rs)每 2 秒记录一次整机 CPU、内存、存储、非回环网卡的收发速率和磁盘读写速率。速率根据同一设备两次计数的差值和实际间隔计算。旧记录中缺失的指标或系统无法提供的读数显示为「—」，空闲设备的实测零速率显示为「0 B/s」。
+
+最近 30 分钟可以查看明细，较早的时段按分钟汇总，最多回看 24 小时。每 5 次采样批量写入一次，正常关闭会写入剩余记录。服务进程需要能写入工作目录下的 `data/server-trends/`，容器部署时可持久化该目录。服务重启或采样中断会在曲线上留下间隔。
+
+`GET /api/sys/serverinfo/server_update?trends=true` 沿用服务器监控权限，首次连接和重连会发送历史快照，之后增量更新。旧版服务只能显示最近 5 分钟的实时数据。运行 `node scripts/server-trends-regression.cjs` 可在 `qiluo_vue` 目录下检查时段边界、平滑处理和历史合并。
 
 ## 请求、表格与弹窗
 

@@ -1,16 +1,23 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElAvatar, ElButton, ElCard, ElCol, ElEmpty, ElRow, ElSkeleton, ElTag } from 'element-plus'
 import { useI18n } from '@/hooks/web/useI18n'
 import { useUserStore } from '@/store/modules/user'
 import type { getDashboardTemplates } from '@/api/dashboard/tg'
+import PeerIdentity from '@/views/Tg/Download/components/PeerIdentity.vue'
+import RecentTasks from './components/RecentTasks.vue'
 import { useTgDashboard, isActiveTask } from './useTgDashboard'
 
 const { t } = useI18n()
 const router = useRouter()
 const userStore = useUserStore()
-const { personal, bots, tasks, templates, statusLabel, loading, error, refresh } = useTgDashboard()
+const { personal, bots, tasks, templates, statusLabel, loading, error, refresh, tasksUnavailable } =
+  useTgDashboard(true)
+const updatedAt = ref('')
+watch(tasks, () => {
+  updatedAt.value = new Date().toLocaleTimeString([], { hour12: false })
+})
 const accounts = computed(() => [...(personal.value?.list ?? []), ...(bots.value?.list ?? [])])
 const stats = computed(() => [
   { label: t('analysis.telegramAccounts'), value: personal.value?.total },
@@ -21,32 +28,10 @@ const stats = computed(() => [
   }
 ])
 const accountName = (id: string) => accounts.value.find((account) => account.id === id)?.name || id
-const taskStatusType = (status: string) => {
-  if (status === 'error') return 'danger'
-  if (status === 'completed' || status === 'monitoring') return 'success'
-  if (status === 'running') return 'primary'
-  if (status === 'pausing') return 'warning'
-  return 'info'
-}
 const formatDate = (value: string) => {
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
-const recentTasks = computed(() =>
-  tasks.value?.slice(0, 6).map((task) => {
-    const title = [accountName(task.account_id), task.peer_id, task.template_name]
-      .filter(Boolean)
-      .join(' · ')
-    const details = [formatDate(task.created_at)]
-    if (task.downloaded_count != null) {
-      const counts = task.target_count
-        ? [task.downloaded_count, task.target_count]
-        : [task.downloaded_count]
-      details.push(t('workplace.downloaded') + ' ' + counts.join(' / '))
-    }
-    return { id: task.task_id, title, details: details.join(' · '), status: task.status }
-  })
-)
 type DashboardTemplate = Awaited<ReturnType<typeof getDashboardTemplates>>['list'][number]
 const rangeLabel = (item: DashboardTemplate) => {
   if (item.download_mode === 'monitor') return t('workplace.monitorOnly')
@@ -104,23 +89,31 @@ const shortcuts = computed(() =>
       <ElCol :lg="16" :span="24" class="mb-20px">
         <ElCard shadow="never">
           <template #header>
-            <div class="heading">
-              <span>{{ t('workplace.recentTasks') }}</span>
+            <div class="heading recent-heading">
+              <span class="task-heading">
+                {{ t('workplace.recentTasks') }}
+                <span v-if="tasks" class="task-count">{{ tasks.length.toLocaleString() }}</span>
+              </span>
+              <span v-if="updatedAt" class="task-update" :class="{ stale: tasksUnavailable }">
+                {{
+                  t(tasksUnavailable ? 'workplace.lastUpdate' : 'workplace.autoUpdate', {
+                    time: updatedAt
+                  })
+                }}
+              </span>
               <ElButton link type="primary" :loading="loading" @click="refresh">{{
                 error ? t('analysis.retry') : t('analysis.refreshAll')
               }}</ElButton>
             </div>
           </template>
           <ElSkeleton :loading="loading && !tasks" animated>
-            <div v-if="recentTasks?.length">
-              <div v-for="task in recentTasks" :key="task.id" class="item">
-                <div class="min-w-0">
-                  <div class="truncate font-600" :title="task.title">{{ task.title }}</div>
-                  <div class="secondary mt-5px">{{ task.details }}</div>
-                </div>
-                <ElTag :type="taskStatusType(task.status)">{{ statusLabel(task.status) }}</ElTag>
-              </div>
-            </div>
+            <RecentTasks
+              v-if="tasks?.length"
+              :tasks="tasks"
+              :account-name="accountName"
+              :status-label="statusLabel"
+              :unavailable="tasksUnavailable"
+            />
             <ElEmpty
               v-else
               :description="tasks ? t('analysis.noTasks') : t('workplace.dataUnavailable')"
@@ -153,9 +146,8 @@ const shortcuts = computed(() =>
             <ElRow v-if="accounts.length" :gutter="20">
               <ElCol v-for="account in accounts" :key="account.id" :lg="12" :span="24">
                 <div class="item">
-                  <div class="min-w-0">
-                    <div class="truncate font-600">{{ account.name }}</div>
-                    <div class="secondary mt-5px"
+                  <PeerIdentity :peer="account" overview>
+                    <span class="secondary account-caption"
                       >{{
                         account.account_type === 'bot'
                           ? t('analysis.botAccounts')
@@ -167,9 +159,9 @@ const shortcuts = computed(() =>
                             ? formatDate(account.last_login_at)
                             : t('workplace.noLogin')
                         }}</template
-                      ></div
+                      ></span
                     >
-                  </div>
+                  </PeerIdentity>
                   <ElTag v-if="account.status === '0'" type="success">{{
                     t('workplace.enabled')
                   }}</ElTag>
@@ -237,6 +229,41 @@ const shortcuts = computed(() =>
 </template>
 
 <style scoped lang="less">
+.heading.recent-heading {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+@media (max-width: 430px) {
+  .task-update {
+    order: 1;
+    width: 100%;
+  }
+}
+.task-heading {
+  margin-right: auto;
+}
+.task-count,
+.task-update {
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-regular);
+}
+.task-count {
+  margin-left: 5px;
+}
+.task-update::before {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 6px 2px 0;
+  content: '';
+  background: var(--el-color-success);
+  border-radius: 50%;
+}
+.task-update.stale::before {
+  background: var(--el-color-warning);
+}
 .avatar {
   color: var(--el-color-primary);
   background-color: var(--el-color-primary-light-9);
@@ -256,6 +283,15 @@ const shortcuts = computed(() =>
 .secondary {
   font-size: 13px;
   color: var(--el-text-color-regular);
+}
+.account-caption {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.item > .el-tag {
+  flex: none;
 }
 .item {
   padding: 9px 0;

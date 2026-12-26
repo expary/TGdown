@@ -41,6 +41,7 @@ export interface TgChatItem {
 }
 
 export interface TgProfile {
+  username?: string
   display_name?: string
   phone?: string | null
   avatar_data_url: string | null

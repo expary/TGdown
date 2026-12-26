@@ -143,35 +143,42 @@ impl App {
         } else {
             None
         };
-        if let Some(config) = tls {
-            let server = axum_server::from_tcp_rustls(listener.into_std()?, config)?;
-            self.db_init().await?;
-            let app = self.configure_middlewares(self.routes());
-            let handle = axum_server::Handle::new();
-            tokio::spawn({
-                let handle = handle.clone();
-                async move {
-                    App::shutdown_signal().await;
-                    handle.graceful_shutdown(Some(Duration::from_secs(30)));
-                }
-            });
-            info!("Starting HTTPS server on {addr}");
-            server
-                .handle(handle)
-                .serve(app.into_make_service())
-                .await
-                .map_err(|e| format!("HTTPS server error on {addr}: {e}"))?;
-        } else {
-            self.db_init().await?;
-            let app = self.configure_middlewares(self.routes());
-            info!("Starting HTTP server on {addr}");
-            axum::serve(listener, app.into_make_service())
-                .with_graceful_shutdown(App::shutdown_signal())
-                .await
-                .map_err(|e| format!("HTTP server error on {addr}: {e}"))?;
-        }
+        let serve = async {
+            if let Some(config) = tls {
+                let server = axum_server::from_tcp_rustls(listener.into_std()?, config)?;
+                self.db_init().await?;
+                let app = self.configure_middlewares(self.routes());
+                let handle = axum_server::Handle::new();
+                tokio::spawn({
+                    let handle = handle.clone();
+                    async move {
+                        App::shutdown_signal().await;
+                        handle.graceful_shutdown(Some(Duration::from_secs(30)));
+                    }
+                });
+                info!("Starting HTTPS server on {addr}");
+                server
+                    .handle(handle)
+                    .serve(app.into_make_service())
+                    .await
+                    .map_err(|e| format!("HTTPS server error on {addr}: {e}"))?;
+            } else {
+                self.db_init().await?;
+                let app = self.configure_middlewares(self.routes());
+                info!("Starting HTTP server on {addr}");
+                axum::serve(listener, app.into_make_service())
+                    .with_graceful_shutdown(App::shutdown_signal())
+                    .await
+                    .map_err(|e| format!("HTTP server error on {addr}: {e}"))?;
+            }
 
-        Ok(())
+            Ok(())
+        };
+        let trends = crate::service::sys::s_sys_server_info::start_trends();
+        let result = serve.await;
+        crate::service::sys::s_sys_server_info::stop_trends();
+        let _ = trends.await;
+        result
     }
 
     fn configure_cors(&self, serverconfig: &crate::config::appconfig::Server) -> CorsLayer {
@@ -302,6 +309,7 @@ impl App {
             _ = terminate => {},
         }
 
+        crate::service::sys::s_sys_server_info::stop_trends();
         info!("signal received, starting graceful shutdown");
     }
 }

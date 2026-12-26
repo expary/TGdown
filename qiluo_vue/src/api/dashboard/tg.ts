@@ -12,13 +12,16 @@ export async function getDashboardAccounts(account_type: AccountType) {
   if (!Number.isSafeInteger(data.total) || data.total < 0) throw new Error('Invalid account total')
   return {
     total: data.total,
-    list: requireList(data.list).map(({ id, name, display_name, status, last_login_at }) => ({
-      id,
-      name: display_name || name,
-      account_type,
-      status,
-      last_login_at
-    }))
+    list: requireList(data.list).map(
+      ({ id, name, display_name, status, last_login_at, session_path }) => ({
+        id,
+        name: display_name || name,
+        hasLogin: Boolean(last_login_at || session_path),
+        account_type,
+        status,
+        last_login_at
+      })
+    )
   }
 }
 
@@ -27,11 +30,16 @@ export async function getDashboardTasks() {
   return requireList(data.list).map((task) => {
     const mode = task.rules?.publish_mode
     const forward = mode === 'forward'
-    const forwarded = 'forwarded_count' in task ? task.forwarded_count : undefined
     return {
       task_id: task.task_id,
       account_id: task.account_id,
       peer_id: task.peer_id,
+      destination:
+        mode === 'none' && task.rules?.preview_enabled
+          ? task.rules.preview_target_chat_id
+          : mode && mode !== 'none'
+            ? task.target_chat_id
+            : undefined,
       template_name: task.template_name,
       created_at: task.created_at,
       status: task.status,
@@ -40,7 +48,7 @@ export async function getDashboardTasks() {
       deduplicated_count: task.deduplicated_count,
       current_file_name: forward ? null : task.current_file_name,
       transfer_progress: task.transfer_progress,
-      forwarded_count: typeof forwarded === 'number' ? forwarded : undefined,
+      forwarded_count: task.forwarded_count,
       forward,
       sendsMessages: Boolean(task.rules?.preview_enabled || (mode && mode !== 'none'))
     }

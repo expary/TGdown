@@ -4,7 +4,8 @@ import { PATH_URL } from '@/axios/service'
 import { useUserStoreWithOut } from '@/store/modules/user'
 
 export enum ServerInfoApi {
-  server_update = '/sys/serverinfo/server_update'
+  server_update = '/sys/serverinfo/server_update',
+  trends = '/sys/serverinfo/server_update?trends=true'
 }
 
 type StreamStatus = 'connecting' | 'online' | 'offline' | 'denied'
@@ -26,7 +27,8 @@ export const useSSE = (url: string, onSample?: (data: string, first: boolean) =>
 
   function unavailable(code?: number) {
     close()
-    if (code === 401 || code === 403) {
+    // The application's API permission middleware also returns 404 on denial.
+    if (code === 401 || code === 403 || code === 404) {
       status.value = 'denied'
       return
     }

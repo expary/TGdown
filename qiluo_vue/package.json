@@ -16,7 +16,7 @@
     "lint:check": "eslint --ext .js,.ts,.tsx,.vue ./src",
     "lint:format": "prettier --write --log-level warn \"src/**/*.{js,ts,json,tsx,css,less,vue,html,md}\"",
     "lint:style": "stylelint --fix \"**/*.{vue,less,postcss,css,scss}\" --cache --cache-location node_modules/.cache/stylelint/",
-    "check:tg": "node scripts/tg-dashboard-regression.cjs && node scripts/tg-accounts-regression.cjs && node scripts/tg-download-regression.cjs && node scripts/tg-template-regression.cjs && node scripts/tg-transfer-progress-regression.cjs",
+    "check:tg": "node scripts/tg-dashboard-regression.cjs && node scripts/tg-accounts-regression.cjs && node scripts/tg-download-regression.cjs && node scripts/tg-template-regression.cjs && node scripts/tg-transfer-progress-regression.cjs && node scripts/server-trends-regression.cjs && node scripts/workplace-regression.cjs",
     "check:tg:transfer": "node scripts/tg-transfer-progress-regression.cjs",
     "check:table": "node scripts/table-regression.cjs && node scripts/table-columns-regression.cjs",
     "check:tg:compile": "node scripts/tg-compile-check.mjs",

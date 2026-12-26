@@ -1,8 +1,11 @@
 use crate::model::sys::args::aserve_info::*;
 use axum::response::sse::{Event, Sse};
-use futures::stream::{self, Stream};
+use axum::{
+    extract::Query,
+    response::{IntoResponse, Response},
+};
+use futures::stream;
 use once_cell::sync::Lazy;
-use std::result::Result;
 use std::sync::Arc;
 use std::time::Instant;
 use std::{convert::Infallible, time::Duration};
@@ -12,8 +15,16 @@ use tokio_stream::StreamExt as _;
 
 const SAMPLE_PERIOD: Duration = Duration::from_secs(2);
 
-// Only refresh while an SSE client polls. Keep the counters between samples
-// so CPU and network deltas span actual monitoring intervals.
+mod trends;
+pub use trends::{start_trends, stop_trends};
+
+#[derive(serde::Deserialize)]
+pub struct ServerQuery {
+    #[serde(default)]
+    trends: bool,
+}
+
+// The legacy detail stream reads process, disk and memory data only on demand.
 #[derive(Default)]
 struct Sampler {
     system: System,
@@ -41,18 +52,24 @@ async fn sample(source: Arc<Mutex<Sampler>>) -> String {
     .unwrap_or_else(|_| "0".to_owned())
 }
 
-pub async fn server_event() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+pub async fn server_event(Query(query): Query<ServerQuery>) -> Response {
+    // Use the same server-monitor permission for live data and historical data.
+    if query.trends {
+        return trends::events().into_response();
+    }
     let stream = stream::unfold((), |()| async {
         let data = sample(Arc::clone(&SAMPLER)).await;
-        Some((Ok(Event::default().data(data)), ()))
+        Some((Ok::<_, Infallible>(Event::default().data(data)), ()))
     })
     .throttle(SAMPLE_PERIOD);
 
-    Sse::new(stream).keep_alive(
-        axum::response::sse::KeepAlive::new()
-            .interval(Duration::from_secs(2))
-            .text("keep-alive-text"),
-    )
+    Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new()
+                .interval(Duration::from_secs(2))
+                .text("keep-alive-text"),
+        )
+        .into_response()
 }
 
 fn get_oper_sys_info(sys: &mut System, networks: &mut Networks) -> SysInfo {
@@ -132,10 +149,7 @@ fn get_oper_sys_info(sys: &mut System, networks: &mut Networks) -> SysInfo {
         used_swap: sys.used_swap(),
     };
     SysInfo {
-        sampled_at_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64,
+        sampled_at_ms: trends::now_ms(),
         server,
         cpu,
         memory,

@@ -1576,6 +1576,20 @@ async fn download_impl(
     }))
 }
 
+fn listed_task(task: TgDownloadTask, records: &[TgDownloadRecord]) -> ListedDownloadTask {
+    // Forward-only matches can be marked downloaded before Telegram confirms delivery.
+    let forwarded_count = (task.rules.publish_mode == "forward").then(|| {
+        records
+            .iter()
+            .filter(|record| record.published_message_ids.iter().any(|id| *id > 0))
+            .count()
+    });
+    ListedDownloadTask {
+        task,
+        forwarded_count,
+    }
+}
+
 pub async fn list_tasks() -> impl IntoResponse {
     let snapshots = DOWNLOAD_TASKS
         .lock()
@@ -1583,22 +1597,12 @@ pub async fn list_tasks() -> impl IntoResponse {
         .values()
         .map(|state| (state.task.clone(), state.records.clone()))
         .collect::<Vec<_>>();
-    // Forward-only tasks mark matched messages as downloaded before sending.
-    // Only confirmed receipts count towards the dashboard's forwarding progress.
+    // Read immutable record snapshots without holding up the download workers.
     let mut list = snapshots
         .into_iter()
         .map(|(mut task, records)| {
             task.transfer_progress = transfer::progress(task.task_id);
-            let forwarded_count = (task.rules.publish_mode == "forward").then(|| {
-                records
-                    .iter()
-                    .filter(|item| item.published_message_ids.iter().any(|id| *id > 0))
-                    .count()
-            });
-            ListedDownloadTask {
-                task,
-                forwarded_count,
-            }
+            listed_task(task, &records)
         })
         .collect::<Vec<_>>();
     list.sort_by(|left, right| right.task.created_at.cmp(&left.task.created_at));
@@ -2856,6 +2860,25 @@ pub(super) mod tests {
             transfer_progress: None,
             created_at: "now".into(),
         }
+    }
+
+    #[test]
+    fn task_list_counts_confirmed_forwarded_records_once() {
+        let mut task = filter_task();
+        task.downloaded_count = 3;
+        let records = [
+            download_record(1, None, "photo", vec![11, 12]),
+            download_record(2, None, "photo", vec![0, -1]),
+            download_record(3, None, "photo", vec![]),
+        ];
+        let local = serde_json::to_value(super::listed_task(task.clone(), &records)).unwrap();
+        assert_eq!(local["downloaded_count"], 3);
+        assert!(local.get("forwarded_count").is_none());
+        task.rules.publish_mode = "forward".into();
+        let forward = serde_json::to_value(super::listed_task(task, &records)).unwrap();
+        assert_eq!(forward["forwarded_count"], 1);
+        assert_eq!(forward["task_id"], "1");
+        assert!(forward.get("records").is_none());
     }
 
     pub(super) fn media_item(message_id: i32, caption: &str) -> TgMediaItem {
