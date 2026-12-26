@@ -7,13 +7,13 @@ use grammers_client::{media::Downloadable, Client};
 use grammers_mtsender::InvocationError;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc, Mutex, Weak,
 };
 use std::task::{Context, Poll};
@@ -153,10 +153,55 @@ struct Operation {
     task_id: i64,
     direction: TransferDirection,
     total: Option<u64>,
-    bytes: AtomicU64,
-    resumed: AtomicU64,
-    started: AtomicBool,
-    start: Mutex<Option<Instant>>,
+    meter: Mutex<ByteMeter>,
+}
+
+const RATE_WINDOW: Duration = Duration::from_secs(5);
+const BUCKET: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct ByteMeter {
+    bytes: u64,
+    start: Option<Instant>,
+    recent: VecDeque<(Instant, u64)>,
+}
+
+impl ByteMeter {
+    // At most twenty buckets per active file, independent of duration or
+    // read chunk size. Resume offsets never enter the speed numerator.
+    fn add(&mut self, now: Instant, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        while self
+            .recent
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= RATE_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        match self.recent.back_mut() {
+            Some((t, n)) if now.saturating_duration_since(*t) < BUCKET => {
+                *n = n.saturating_add(bytes)
+            }
+            _ => self.recent.push_back((now, bytes)),
+        }
+    }
+
+    fn recent_bytes(&self, now: Instant) -> u64 {
+        self.recent
+            .iter()
+            .filter(|(t, _)| now.saturating_duration_since(*t) < RATE_WINDOW)
+            .map(|(_, n)| *n)
+            .sum()
+    }
+}
+
+impl Operation {
+    fn meter(&self) -> std::sync::MutexGuard<'_, ByteMeter> {
+        self.meter.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
@@ -180,10 +225,7 @@ impl TransferScope {
             task_id,
             direction,
             total,
-            bytes: AtomicU64::new(0),
-            resumed: AtomicU64::new(0),
-            started: AtomicBool::new(false),
-            start: Mutex::new(None),
+            meter: Mutex::default(),
         });
         OPERATIONS
             .lock()
@@ -193,12 +235,7 @@ impl TransferScope {
     }
 
     pub fn start(&self) {
-        *self
-            .operation
-            .start
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
-        self.operation.started.store(true, Ordering::Relaxed);
+        self.operation.meter().start = Some(Instant::now());
     }
 
     pub fn handle(&self) -> ProgressHandle {
@@ -219,14 +256,18 @@ impl Drop for TransferScope {
 
 impl ProgressHandle {
     pub fn add(&self, bytes: u64) {
-        self.operation.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.operation.meter().add(Instant::now(), bytes);
     }
     pub fn reset(&self) {
         self.resume(0);
     }
     fn resume(&self, bytes: u64) {
-        self.operation.bytes.store(bytes, Ordering::Relaxed);
-        self.operation.resumed.store(bytes, Ordering::Relaxed);
+        let mut meter = self.operation.meter();
+        meter.bytes = bytes;
+        meter.recent.clear();
+        if meter.start.is_some() {
+            meter.start = Some(Instant::now());
+        }
     }
 }
 
@@ -237,6 +278,10 @@ pub fn current_scope(direction: TransferDirection, total: Option<u64>) -> Option
 }
 
 pub fn progress(task_id: i64) -> Option<TgTransferProgress> {
+    progress_at(task_id, Instant::now())
+}
+
+fn progress_at(task_id: i64, now: Instant) -> Option<TgTransferProgress> {
     let mut operations = OPERATIONS.lock().unwrap_or_else(|error| error.into_inner());
     operations.retain(|_, value| value.strong_count() > 0);
     let active = operations
@@ -244,39 +289,33 @@ pub fn progress(task_id: i64) -> Option<TgTransferProgress> {
         .filter_map(Weak::upgrade)
         .filter(|operation| operation.task_id == task_id)
         .collect::<Vec<_>>();
+    drop(operations);
     if active.is_empty() {
         return None;
     }
     let mut bytes = 0u64;
     let mut total = Some(0u64);
-    let mut speed = 0f64;
+    let mut recent = 0u64;
+    let mut span = Duration::from_millis(100);
     let mut active_files = 0;
     let mut uploading = false;
     for operation in &active {
-        let count = operation.bytes.load(Ordering::Relaxed);
-        bytes = bytes.saturating_add(count);
+        let meter = operation.meter();
+        bytes = bytes.saturating_add(meter.bytes);
         total = total.zip(operation.total).map(|(a, b)| a.saturating_add(b));
-        if operation.started.load(Ordering::Relaxed) {
+        if let Some(start) = meter.start {
             active_files += 1;
             uploading |= operation.direction == TransferDirection::Upload;
-            // An album retains earlier members until Telegram returns all
-            // message IDs. Their bytes count, but their past rates do not.
-            if operation.direction == TransferDirection::Upload
-                && operation.total.is_some_and(|total| count >= total)
-            {
+            // Keep a finished album member in the byte counters until its
+            // receipt arrives, without adding its old rate to the next file.
+            if operation.total.is_some_and(|total| meter.bytes >= total) {
                 continue;
             }
-            if let Some(start) = *operation
-                .start
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-            {
-                speed += count.saturating_sub(operation.resumed.load(Ordering::Relaxed)) as f64
-                    / start.elapsed().as_secs_f64().max(0.1);
-            }
+            span = span.max(now.saturating_duration_since(start).min(RATE_WINDOW));
+            recent = recent.saturating_add(meter.recent_bytes(now));
         }
     }
-    let bytes_per_second = speed as u64;
+    let bytes_per_second = (recent as f64 / span.as_secs_f64()) as u64;
     Some(TgTransferProgress {
         phase: if active_files == 0 {
             "queued"
@@ -942,6 +981,31 @@ mod tests {
         .unwrap();
         assert_eq!(*indices.lock().unwrap(), vec![0, 1]);
         assert_eq!(tokio::fs::read(path).await.unwrap(), vec![2; size as usize]);
+    }
+
+    #[test]
+    fn same_window_handles_concurrent_reads_resumed_bytes_and_stalls() {
+        let id = -15688;
+        let now = Instant::now();
+        let mb = 1024 * 1024;
+        let first = TransferScope::new(id, TransferDirection::Download, Some(30 * mb));
+        first.handle().resume(10 * mb);
+        let second = TransferScope::new(id, TransferDirection::Download, Some(25 * mb));
+        for scope in [&first, &second] {
+            let mut meter = scope.operation.meter();
+            meter.start = Some(now - Duration::from_secs(10));
+            for t in (0..10).rev() {
+                meter.add(now - Duration::from_secs(t), mb);
+            }
+        }
+        let status = progress_at(id, now).unwrap();
+        assert_eq!(status.transferred_bytes, 30 * mb);
+        assert_eq!(status.bytes_per_second, 2 * mb);
+        assert_eq!(status.eta_seconds, Some(13));
+        let stalled = progress_at(id, now + RATE_WINDOW).unwrap();
+        assert_eq!(stalled.bytes_per_second, 0);
+        assert_eq!(stalled.eta_seconds, None);
+        assert_eq!(stalled.transferred_bytes, status.transferred_bytes);
     }
 
     #[test]
