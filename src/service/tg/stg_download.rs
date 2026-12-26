@@ -28,7 +28,9 @@ use validator::Validate;
 
 mod forward;
 mod resources;
+mod video_cover;
 pub use resources::task_resources;
+pub(super) use video_cover::video_cover_path;
 
 struct DownloadTaskState {
     resources: Arc<resources::ResourceCache>,
@@ -567,7 +569,11 @@ fn owned_paths(task: &TgDownloadTask, record: &TgDownloadRecord) -> impl Iterato
         .as_ref()
         .map(PathBuf::from)
         .filter(|p| p.parent() == Some(processed_dir.as_path()));
-    original.into_iter().chain(processed)
+    let cover = original
+        .as_ref()
+        .filter(|_| record.media_type == "video" && record.source_media.is_some())
+        .map(|path| video_cover_path(path, task.task_id, record.message_id));
+    original.into_iter().chain(processed).chain(cover)
 }
 
 async fn cleanup_batch(
@@ -1468,6 +1474,24 @@ async fn download_impl(
             .await
             .map_err(|error| Error::Message(format!("保存媒体失败: {error}")))?;
         transfer::finish_download(&tmp).await;
+    }
+    if let Some((task, record)) = scheduled {
+        if media_type == "video"
+            && record.source_media.is_some()
+            && task.rules.publish_mode != "none"
+            && task.rules.video_send_mode == "video"
+            && is_running(task.task_id).await
+        {
+            video_cover::cache(
+                &client,
+                &media,
+                &path,
+                task.task_id,
+                arg.message_id,
+                arg.account_id,
+            )
+            .await;
+        }
     }
     Ok(Some(TgMediaItem {
         direct_forward_restricted: false,
@@ -4170,6 +4194,31 @@ pub(super) mod tests {
         for path in processed.ancestors().skip(1).take(9) {
             let _ = std::fs::remove_dir(path);
         }
+    }
+
+    #[test]
+    fn only_a_task_owned_video_has_a_deletable_cover() {
+        let task = filter_task();
+        let mut record = download_record(104, None, "video", vec![401]);
+        record.source_media = Some(super::TgMediaIdentity::Document(26));
+        let base = super::source_directory(task.account_id, task.peer_id, Some(task.task_id));
+        let source = super::record_path(&base, &record);
+        record.local_path = Some(source.to_string_lossy().into_owned());
+        let cover = super::video_cover_path(&source, task.task_id, record.message_id);
+        assert_ne!(
+            cover,
+            super::video_cover_path(&source, task.task_id + 1, record.message_id)
+        );
+        assert_ne!(
+            cover,
+            super::video_cover_path(&source, task.task_id, record.message_id + 1)
+        );
+        assert_eq!(
+            super::owned_paths(&task, &record).collect::<Vec<_>>(),
+            [source, cover]
+        );
+        record.local_path = Some("/shared/104.bin".into());
+        assert!(super::owned_paths(&task, &record).next().is_none());
     }
 
     #[tokio::test]

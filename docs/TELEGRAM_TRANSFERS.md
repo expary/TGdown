@@ -50,6 +50,19 @@
 - 正常模式按模板重试次数处理分块读取时的临时网络错误和服务端错误。收到 Telegram 的 FloodWait 等待指令后，同一文件的所有新读取都等到指定时间再继续，已返回的分块仍可正常写入。未知大小文件顺序读取，不做额外分块重试。内存媒体及未知大小媒体写入前会清除可能冲突的旧恢复记录。
 - 低内存模式使用独立临时文件，失败后从头读取。它只重试特定临时网络错误和 5xx RPC 错误，退避期间检查暂停请求。两种模式都不会在传输层自动重发消息。
 
+## 视频、图片与封面
+
+账号和 Bot API 在本地重新上传视频时共用同一套探测逻辑。发送前需要可用的 FFmpeg 和 ffprobe。Telegram 在服务端直接转发的消息不经过本地处理。
+
+- 按实际视频轨道读取编码、时长、像素宽高比和旋转信息，排除附图和缩略图轨道。先换算显示宽度，再根据旋转角度确定横竖屏。无法取得有效宽高和时长时保留文件并报错。原样发送不会为了调整显示信息而重新编码。
+- 手动选择转码时，主轨道使用 H.264 和 yuv420p，音轨使用 AAC，MP4 索引移到文件开头。原样发送只对符合兼容性检查且索引在媒体数据前的 MP4 声明流式播放。Bot 遇到非 MP4 容器按文件发送。
+- 视频的独立封面优先使用下载时取得的消息封面，其次是文件内嵌的 JPEG 或 PNG，再从该视频取帧。旧下载没有独立封面缓存时使用后两种来源。封面等比缩放，需要时补边。模板中的「封面回复」仍按模板生成独立消息，视频自身的封面不会增加消息条数。
+- 上传时区分视频封面和缩略图。账号通过 `messages.uploadMedia` 取得封面照片引用，在单发和相册发送时保留每个视频自己的封面。Bot 相册为每一项分别指定上传字段。两条路径都生成长边不超过 320 像素、少于 200,000 字节的 JPEG 缩略图。这个限制来自 Bot API 文档，账号上传也采用同一保守值。Telegram 仍可能自行生成缩略图。
+- 图片转换和固定画布处理会先应用 EXIF 方向。带透明通道的图片转换为 JPEG 时铺白底。原图和文件模式保留原始图像数据。GIF、动态 WebP 和 APNG 跳过静态转换，按文件发送。照片模式还检查大小、宽高和比例，超限时按文件发送，重新计算相册分组并保持原序。
+- 有效回执会按顺序保存。视频返回的比例不符、类型异常或缺少独立封面时记录告警。告警不会触发重发，回执中缺少字段也不能单独证明客户端的显示效果。
+
+参考 [Telegram 视频封面](https://core.telegram.org/api/files#video-covers)、[账号视频属性](https://core.telegram.org/constructor/documentAttributeVideo)、[上传的文档](https://core.telegram.org/constructor/inputMediaUploadedDocument)、[Bot 视频](https://core.telegram.org/bots/api#inputmediavideo)、[Bot 照片](https://core.telegram.org/bots/api#sendphoto) 和 [FFmpeg 旋转与转码](https://ffmpeg.org/ffmpeg.html)。
+
 ## 发布与清理
 
 - 图片和视频可以组成可视媒体相册，文档单独成组。按实际发送类型连续分组，每组最多 10 项，保留原有顺序。
@@ -79,6 +92,7 @@
 
 ~~~sh
 cargo test --locked --lib
+cargo test --locked --lib service::tg::media_pipeline::delivery_tests::real_ -- --ignored --test-threads=1
 cargo build --locked --bin qiluo
 (cd qiluo_vue && pnpm check:tg && pnpm check:tg:compile && pnpm build:pro)
 python3 tests/tg_sqlite_restart.py target/debug/qiluo qiluo_vue/dist

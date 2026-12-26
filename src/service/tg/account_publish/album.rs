@@ -2,17 +2,20 @@
 //! This module never sends a message or retries a publish operation.
 
 use super::{
-    account_error, effective_send_mode, probe_video_metadata, upload_item_file,
-    upload_video_thumbnail, video_mime_type, AccountUploadItem, ItemUpload, TransferScope,
-    PART_BYTES,
+    account_error, effective_send_mode, upload_item_file, AccountUploadItem, ItemUpload,
+    TransferScope, Video, PART_BYTES,
 };
 use crate::common::error::Result;
-use grammers_client::{media::InputVideo, Client};
+use crate::service::tg::media_pipeline::video::Posters;
+use grammers_client::{
+    media::{InputVideo, Media, Uploaded},
+    Client,
+};
 use grammers_mtsender::InvocationError;
 use grammers_session::types::PeerRef;
 use grammers_tl_types::{
     self as tl,
-    enums::{InputFile, InputMedia},
+    enums::{InputFile, InputMedia, InputPhoto},
     functions::upload,
 };
 use std::{fs::Metadata, io::SeekFrom, path::Path};
@@ -29,44 +32,99 @@ pub(super) async fn prepare(
     item: &AccountUploadItem,
     send_mode: &str,
 ) -> Result<(InputMedia, Option<TransferScope>)> {
+    let kind = (
+        item.media_type.as_str(),
+        effective_send_mode(item, send_mode),
+    );
+    // Complete local validation and frame selection before sending file parts.
+    let video = if kind == ("video", "video") {
+        let info = item
+            .video
+            .as_ref()
+            .ok_or_else(|| account_error("缺少视频信息，未发送文件"))?;
+        let posters = info
+            .posters(Path::new(&item.path), item.source_cover.as_deref())
+            .await?;
+        Some((info, posters))
+    } else {
+        None
+    };
     let ItemUpload {
         uploaded,
         scope,
         mut file,
         metadata,
     } = upload_item_file(client, item).await?;
-    let input = match (
-        item.media_type.as_str(),
-        effective_send_mode(item, send_mode),
-    ) {
-        ("image", "photo") => tl::types::InputMediaUploadedPhoto {
-            file: uploaded.raw,
-            spoiler: false,
-            stickers: None,
-            ttl_seconds: None,
-            live_photo: false,
-            video: None,
-        }
-        .into(),
-        ("video", "video") => {
-            let (duration, width, height) = probe_video_metadata(Path::new(&item.path)).await?;
-            let thumb = upload_video_thumbnail(client, item).await?;
-            InputVideo::new(uploaded)
-                .mime_type(video_mime_type(&item.file_name))
-                .thumb(thumb)
-                .duration(duration)
-                .size(width, height)
-                .supports_streaming(true)
-                .into()
-        }
-        _ => document(uploaded.raw, &item.file_name),
+    let input = if let Some((info, posters)) = video {
+        let (thumb, cover) = upload_posters(client, peer, &posters).await?;
+        video_input(uploaded, info, thumb, cover)
+    } else if kind == ("image", "photo") {
+        photo_input(uploaded.raw)
+    } else {
+        document(uploaded.raw, &item.file_name)
     };
     let reference = confirm(&AlbumPeer { client, peer }, &input, &mut file, &metadata).await?;
     Ok((reference, scope))
 }
 
-// Match the document defaults of the grammers album builder. upload_media
-// accepts a TL input, whereas the higher-level builder keeps its input private.
+fn photo_input(file: InputFile) -> InputMedia {
+    tl::types::InputMediaUploadedPhoto {
+        file,
+        spoiler: false,
+        stickers: None,
+        ttl_seconds: None,
+        live_photo: false,
+        video: None,
+    }
+    .into()
+}
+
+fn video_input(file: Uploaded, info: &Video, thumb: Uploaded, cover: InputPhoto) -> InputMedia {
+    InputVideo::new(file)
+        .mime_type(info.mime)
+        .thumb(Some(thumb))
+        .video_cover(Some(cover))
+        .duration(info.duration)
+        .size(info.width as i32, info.height as i32)
+        .nosound(info.silent)
+        .nosound_video(true)
+        .supports_streaming(info.streaming)
+        .video_codec(info.codec)
+        .into()
+}
+
+async fn upload_jpeg(client: &Client, mut jpeg: &[u8], name: &str) -> Result<Uploaded> {
+    let size = jpeg.len();
+    client
+        .upload_stream(&mut jpeg, size, name.to_owned())
+        .await
+        .map_err(account_error)
+}
+
+async fn upload_posters(
+    client: &Client,
+    peer: PeerRef,
+    posters: &Posters,
+) -> Result<(Uploaded, InputPhoto)> {
+    // UploadMedia creates a reference, not a message. The full cover is an
+    // InputPhoto, the small thumbnail is a distinct, one-use InputFile.
+    let upload = upload_jpeg(client, &posters.cover, "cover.jpg").await?;
+    let photo = client
+        .upload_media(peer, photo_input(upload.raw))
+        .await
+        .map_err(account_error)?;
+    let Some(Media::Photo(photo)) = photo else {
+        return Err(account_error("Telegram 未返回该视频的封面照片"));
+    };
+    let cover = photo.to_raw_input_photo();
+    if !matches!(cover, InputPhoto::Photo(_)) {
+        return Err(account_error("Telegram 返回了空视频封面"));
+    }
+    let thumb = upload_jpeg(client, &posters.thumbnail, "thumb.jpg").await?;
+    Ok((thumb, cover))
+}
+
+// Keep explicit document uploads as files even when they have a photo or video MIME.
 fn document(file: InputFile, name: &str) -> InputMedia {
     let file_name = if name.is_empty() { "a" } else { name }.to_owned();
     tl::types::InputMediaUploadedDocument {
@@ -77,7 +135,7 @@ fn document(file: InputFile, name: &str) -> InputMedia {
         file,
         attributes: vec![tl::types::DocumentAttributeFilename { file_name }.into()],
         nosound_video: false,
-        force_file: false,
+        force_file: true,
         spoiler: false,
         thumb: None,
         stickers: None,
@@ -146,7 +204,17 @@ async fn confirm(
     let mut repaired = Vec::new();
     loop {
         let err = match storage.resolve(input).await {
-            Ok(Some(reference)) if matches_reference(input, &reference) => return Ok(reference),
+            Ok(Some(mut reference)) if matches_reference(input, &reference) => {
+                // grammers 0.12 Document::to_raw_input_media resets both fields.
+                // Preserve each specific cover across the UploadMedia boundary.
+                if let (InputMedia::UploadedDocument(source), InputMedia::Document(doc)) =
+                    (input, &mut reference)
+                {
+                    doc.video_cover = source.video_cover.clone();
+                    doc.video_timestamp = source.video_timestamp;
+                }
+                return Ok(reference);
+            }
             Ok(_) => return Err(account_error("Telegram 未返回匹配的相册媒体引用")),
             Err(InvocationError::Rpc(err))
                 if err.code == 400 && err.name == "FILE_PART_MISSING" =>
@@ -487,5 +555,69 @@ mod tests {
             .await
             .is_err());
         assert!(storage.saved.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn distinct_covers_survive_upload_media_and_missing_part_repair() {
+        use tl::enums::DocumentAttribute;
+        let info = Video::parse(&serde_json::json!({
+            "streams":[{"index":0,"codec_type":"video","width":1280,"height":720,
+                "side_data_list":[{"rotation":90}],"codec_name":"h264","pix_fmt":"yuv420p","duration":"2.625"}],
+            "format":{"format_name":"mov,mp4","tags":{"major_brand":"isom"}}
+        })).unwrap();
+        for id in [61, 62] {
+            let cover: InputPhoto = tl::types::InputPhoto {
+                id,
+                access_hash: 4,
+                file_reference: vec![id as u8],
+            }
+            .into();
+            let media = video_input(
+                Uploaded { raw: small(2) },
+                &info,
+                Uploaded { raw: small(1) },
+                cover.clone(),
+            );
+            let InputMedia::UploadedDocument(raw) = &media else {
+                panic!("expected uploaded video")
+            };
+            assert!(!raw.force_file && raw.nosound_video);
+            assert_eq!(raw.mime_type, "video/mp4");
+            assert_eq!(raw.thumb, Some(small(1)));
+            assert_eq!(raw.video_cover.as_ref(), Some(&cover));
+            let [DocumentAttribute::Filename(_), DocumentAttribute::Video(attrs)] =
+                raw.attributes.as_slice()
+            else {
+                panic!("unexpected document type")
+            };
+            assert_eq!((attrs.w, attrs.h), (720, 1280));
+            assert_eq!(attrs.duration, 2.625);
+            assert!(attrs.nosound && attrs.supports_streaming && !attrs.round_message);
+            assert_eq!(attrs.video_codec.as_deref(), Some("h264"));
+            let (mut file, original) = test_file(PART_BYTES + 7).await;
+            let storage = Storage::missing(&[1]);
+            let reference = confirm(&storage, &media, &mut file, &original)
+                .await
+                .unwrap();
+            let InputMedia::Document(doc) = reference else {
+                panic!("expected video reference")
+            };
+            assert_eq!(doc.video_cover, Some(cover));
+            assert_eq!(storage.saved.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    fn document_mode_does_not_reclassify_images_or_video() {
+        for name in ["photo.jpg", "original.mp4"] {
+            let InputMedia::UploadedDocument(data) = document(small(1), name) else {
+                panic!("expected document")
+            };
+            assert!(data.force_file);
+            assert!(data.thumb.is_none() && data.video_cover.is_none());
+            assert!(
+                matches!(data.attributes.as_slice(),[tl::enums::DocumentAttribute::Filename(attr)] if attr.file_name==name)
+            );
+        }
     }
 }

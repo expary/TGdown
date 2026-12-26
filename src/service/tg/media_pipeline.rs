@@ -11,7 +11,7 @@ use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_proxy::TgProxyModel;
 use crate::service::tg::account_publish::{self as account_publish, AccountUploadItem};
 use crate::service::tg::transfer;
-use image::{imageops::FilterType, ImageFormat, ImageReader};
+use image::{imageops::FilterType, ImageDecoder, ImageFormat, ImageReader};
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
 use sha2::{Digest as ShaDigest, Sha256};
@@ -21,6 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
+
+mod photo;
+pub(super) mod video;
+use video::Video;
 
 const CLOUD_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const LOCAL_UPLOAD_LIMIT: u64 = 2_000 * 1024 * 1024;
@@ -72,6 +76,8 @@ pub(super) fn needs_processing(record: &TgDownloadRecord, rules: &TgTemplateRule
 struct PreparedMedia {
     message_id: i32,
     processed_path: PathBuf,
+    source_cover: Option<PathBuf>,
+    video: Option<Video>,
     file_name: String,
     media_type: String,
     caption: String,
@@ -310,7 +316,25 @@ fn decode_image(source: &Path, label: &str, budget: Option<u64>) -> Result<image
         limits.max_alloc = Some(bytes);
         reader.limits(limits);
     }
-    reader.decode().map_err(|error| match (&error, budget) {
+    // Apply EXIF before sizing or rendering a canvas. JPEG output will not
+    // carry the input EXIF tag. Preserve ImageReader's allocation guard.
+    (|| -> image::ImageResult<_> {
+        let mut limits = image::Limits::default();
+        if let Some(bytes) = budget {
+            limits.max_alloc = Some(bytes);
+        }
+        let mut decoder = reader.into_decoder()?;
+        limits.reserve(decoder.total_bytes())?;
+        decoder.set_limits(limits.clone())?;
+        let orientation = decoder.orientation()?;
+        if matches!(orientation.to_exif(), 5..=8) {
+            limits.reserve(decoder.total_bytes())?;
+        }
+        let mut decoded = image::DynamicImage::from_decoder(decoder)?;
+        decoded.apply_orientation(orientation);
+        Ok(decoded)
+    })()
+    .map_err(|error| match (&error, budget) {
         (image::ImageError::Limits(_), Some(bytes)) => pipeline_error(format!(
             "{label}解码超过 {} MiB 预算: {}",
             bytes >> 20,
@@ -374,7 +398,7 @@ fn convert_image(
         _ => return Err(pipeline_error("图片格式不受支持")),
     };
     if format == ImageFormat::Jpeg {
-        let rgb = image.into_rgb8();
+        let rgb = photo::opaque_rgb(image);
         let mut output = std::fs::File::create(destination)?;
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality.clamp(1, 100))
             .encode_image(&image::DynamicImage::ImageRgb8(rgb))
@@ -410,7 +434,7 @@ fn normalize_cover(source: &Path, destination: &Path, layout: &str) -> Result<()
         .min(canvas_height as f64 / image.height() as f64);
     let width = ((image.width() as f64 * scale).round() as u32).max(1);
     let height = ((image.height() as f64 * scale).round() as u32).max(1);
-    let resized = resize_image(image, width, height, budget)?.into_rgb8();
+    let resized = photo::opaque_rgb(resize_image(image, width, height, budget)?);
     let mut canvas =
         image::RgbImage::from_pixel(canvas_width, canvas_height, image::Rgb([24, 24, 24]));
     image::imageops::overlay(
@@ -461,7 +485,7 @@ fn normalize_portrait_collage(sources: &[PathBuf], destination: &Path, layout: &
             .max(canvas_height as f64 / image.height() as f64);
         let width = ((image.width() as f64 * scale).ceil() as u32).max(cell_width);
         let height = ((image.height() as f64 * scale).ceil() as u32).max(canvas_height);
-        let resized = resize_image(image, width, height, budget)?.into_rgb8();
+        let resized = photo::opaque_rgb(resize_image(image, width, height, budget)?);
         let x = ((width - cell_width) / 2) as i64;
         let y = ((height - canvas_height) / 2) as i64;
         let cropped =
@@ -478,6 +502,7 @@ fn normalize_portrait_collage(sources: &[PathBuf], destination: &Path, layout: &
 
 fn ffmpeg_input(
     source: &Path,
+    seek: f64,
     threads: Option<std::num::NonZeroU8>,
     nice: Option<&Path>,
 ) -> Command {
@@ -495,18 +520,31 @@ fn ffmpeg_input(
         let count = format!("{n}");
         command.args(["-filter_threads", &count, "-threads", &count]);
     }
-    command.arg("-i").arg(source);
+    if seek > 0.0 {
+        command.args(["-ss", &format!("{seek:.6}")]);
+    }
+    command
+        .args(["-protocol_whitelist", "file,pipe", "-i"])
+        .arg(source);
     if let Some(n) = threads {
         command.arg("-threads").arg(format!("{n}"));
     }
     command
 }
 
+fn ffprobe() -> Command {
+    Command::new("ffprobe")
+}
+
 fn ffmpeg(source: &Path) -> Command {
+    ffmpeg_seek(source, 0.0)
+}
+
+fn ffmpeg_seek(source: &Path, seek: f64) -> Command {
     let workers = &crate::config::APPCOFIG.workers;
     let nice = (cfg!(target_os = "linux") && workers.tg_ffmpeg_low_priority)
         .then(|| Path::new("/usr/bin/nice"));
-    ffmpeg_input(source, workers.tg_ffmpeg_threads, nice)
+    ffmpeg_input(source, seek, workers.tg_ffmpeg_threads, nice)
 }
 
 async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask) -> Result<()> {
@@ -522,17 +560,47 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
     if mode == "remux" {
         command.args(["-map", "0", "-c", "copy"]);
     } else {
-        command.args(["-map", "0", "-c:v", "libx264", "-preset", "medium"]);
-        command.arg("-crf");
+        let info = Video::probe(source).await?;
+        command.args([
+            "-map",
+            &info.mapping(),
+            "-map",
+            "0:a?",
+            "-c:v:0",
+            "libx264",
+            "-preset:v:0",
+            "medium",
+        ]);
+        command.arg("-crf:v:0");
         command.arg(task.rules.video_crf.clamp(0, 51).to_string());
-        if task.rules.video_width > 0 {
-            let filter = format!("scale='min({},iw)':-2", task.rules.video_width);
-            command.args(["-vf", filter.as_str()]);
+        command.args([
+            "-filter:v:0",
+            &info.encode_filter(task.rules.video_width),
+            "-c:a",
+            "aac",
+        ]);
+        // Keep a compatible attached JPEG/PNG as artwork, never as the
+        // playback track or as a second album item.
+        if let Some(mapping) = info.artwork_mapping() {
+            command.args([
+                "-map",
+                &mapping,
+                "-c:v:1",
+                "copy",
+                "-disposition:v:1",
+                "attached_pic",
+            ]);
         }
-        command.args(["-c:a", "aac"]);
+    }
+    if destination
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+    {
+        command.args(["-movflags", "+faststart"]);
     }
     let output = command
         .arg(destination)
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| pipeline_error(format!("无法启动 ffmpeg，视频原件已保留: {error}")))?;
@@ -601,6 +669,16 @@ fn rewrite_checksum_marker(path: &Path, message_id: i32) -> Result<()> {
     Ok(())
 }
 
+fn source_cover(task_id: i64, record: &TgDownloadRecord) -> Option<PathBuf> {
+    let path = Path::new(record.local_path.as_deref()?);
+    (record.media_type == "video" && record.source_media.is_some())
+        .then(|| super::stg_download::video_cover_path(path, task_id, record.message_id))
+        .filter(|path| {
+            path.symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+}
+
 async fn prepare_media(
     task: &TgDownloadTask,
     records: &[TgDownloadRecord],
@@ -622,11 +700,23 @@ async fn prepare_media(
         }
         let source = super::stg_download::verified_source(task, record)?;
         let mut file_name = rendered_file_name(task, record, records);
-        if record.media_type == "image" && task.rules.image_format != "original" {
-            file_name = Path::new(&file_name)
-                .with_extension(&task.rules.image_format)
-                .to_string_lossy()
-                .into_owned();
+        let mut convert = record.media_type == "image" && task.rules.image_format != "original";
+        if convert {
+            if let Some(ext) = photo::animation(&source).await? {
+                convert = false;
+                tracing::info!("检测到动图，跳过静态转换以保留所有帧");
+                file_name = photo::with_extension(&file_name, ext);
+            } else {
+                file_name = photo::with_extension(&file_name, &task.rules.image_format);
+            }
+        }
+        if record.media_type == "video" && task.rules.video_mode == "transcode" {
+            file_name = photo::with_extension(&file_name, "mp4");
+        } else if record.media_type == "video"
+            && task.rules.video_mode == "remux"
+            && Path::new(&file_name).extension().is_none()
+        {
+            file_name = photo::with_extension(&file_name, Video::probe(&source).await?.extension);
         }
         let file_name = bounded_file_name(file_name);
         let destination = processed_file_path(task.task_id, record, &file_name);
@@ -643,14 +733,13 @@ async fn prepare_media(
         if video {
             process_video(&source, &destination, task).await?;
         }
-        let image =
-            (record.media_type == "image" && task.rules.image_format != "original").then(|| {
-                (
-                    task.rules.image_max_width,
-                    task.rules.image_format.clone(),
-                    task.rules.image_quality,
-                )
-            });
+        let image = convert.then(|| {
+            (
+                task.rules.image_max_width,
+                task.rules.image_format.clone(),
+                task.rules.image_quality,
+            )
+        });
         let algorithm = checksum_algorithm.to_owned();
         let message_id = record.message_id;
         let (destination, checksum) = media_io(move || {
@@ -670,6 +759,8 @@ async fn prepare_media(
         prepared.push(PreparedMedia {
             message_id: record.message_id,
             processed_path: destination,
+            source_cover: source_cover(task.task_id, record),
+            video: None,
             file_name,
             media_type: record.media_type.clone(),
             caption: render_caption(task, record, records),
@@ -745,7 +836,15 @@ fn ensure_upload_size(path: &Path, api_url: &str) -> Result<u64> {
     Ok(size)
 }
 
-async fn file_part(path: &Path, name: &str) -> Result<Part> {
+async fn file_part(item: &PreparedMedia) -> Result<Part> {
+    let path = &item.processed_path;
+    let name = &item.file_name;
+    let mime = item
+        .video
+        .as_ref()
+        .map(|info| info.mime)
+        .or_else(|| mime_guess::from_path(name).first_raw())
+        .unwrap_or("application/octet-stream");
     let file = tokio::fs::File::open(path).await?;
     let file_length = file.metadata().await?.len();
     let file = transfer::ProgressReader::tracked(file, Some(file_length));
@@ -753,7 +852,9 @@ async fn file_part(path: &Path, name: &str) -> Result<Part> {
         reqwest::Body::wrap_stream(ReaderStream::new(file)),
         file_length,
     )
-    .file_name(name.to_string()))
+    .file_name(name.to_string())
+    .mime_str(mime)
+    .map_err(|_| pipeline_error("上传文件 MIME 类型无效"))?)
 }
 
 async fn send_form(
@@ -858,6 +959,79 @@ async fn send_text(
     message_id(&value)
 }
 
+// Both account and bot paths must agree on the final group type. Classify
+// before journal.begin and before splitting visual albums from documents.
+async fn preflight(item: &mut PreparedMedia, rules: &TgTemplateRules, bot: bool) -> Result<()> {
+    match (item.media_type.as_str(), media_send_mode(item, rules)) {
+        ("image", "photo") => photo::classify(item).await?,
+        ("video", "video") => {
+            let info = Video::probe(&item.processed_path).await?;
+            item.file_name = photo::with_extension(&item.file_name, info.extension);
+            if bot && info.mime != "video/mp4" {
+                tracing::info!("Bot 视频不是 MP4 容器，按原格式作为文件发送");
+                item.media_type = "file".into();
+            } else {
+                item.video = Some(info);
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+async fn video_fields(
+    mut form: Form,
+    item: &PreparedMedia,
+    entry: Option<(&mut Value, usize)>,
+) -> Result<Form> {
+    let info = item
+        .video
+        .as_ref()
+        .ok_or_else(|| pipeline_error("上传视频缺少显示尺寸"))?;
+    let posters = info
+        .posters(&item.processed_path, item.source_cover.as_deref())
+        .await?;
+    let mut metadata = json!({"width":info.width,"height":info.height,
+        "duration":info.duration.as_secs_f64().round().max(1.) as i32,
+        "supports_streaming":info.streaming});
+    let suffix = entry
+        .as_ref()
+        .map(|(_, n)| n.to_string())
+        .unwrap_or_default();
+    for (field, jpeg) in [("thumbnail", posters.thumbnail), ("cover", posters.cover)] {
+        let key = format!("{field}{suffix}");
+        let part = Part::bytes(jpeg)
+            .file_name(format!("{key}.jpg"))
+            .mime_str("image/jpeg")
+            .map_err(|_| pipeline_error("封面 MIME 类型无效"))?;
+        if entry.is_some() {
+            metadata[field] = json!(format!("attach://{key}"));
+        }
+        form = form.part(key, part);
+    }
+    if let Some((target, _)) = entry {
+        target
+            .as_object_mut()
+            .unwrap()
+            .extend(metadata.as_object_mut().unwrap().clone());
+    } else {
+        for (key, value) in metadata.as_object().unwrap() {
+            form = form.text(key.clone(), value.to_string());
+        }
+    }
+    Ok(form)
+}
+
+fn check_bot_receipt(item: &PreparedMedia, position: usize, message: &Value) {
+    if let Some(info) = &item.video {
+        let video = &message["video"];
+        let dimension = |field: &str| video[field].as_u64().and_then(|v| u32::try_from(v).ok());
+        let size = dimension("width").zip(dimension("height"));
+        let cover = video["cover"].as_array().is_some_and(|v| !v.is_empty());
+        info.check_receipt("bot", position, size, cover);
+    }
+}
+
 async fn send_one(
     client: &reqwest::Client,
     api_url: &str,
@@ -892,12 +1066,17 @@ async fn send_one(
     if let Some(reply_to) = reply_to {
         form = form.text("reply_to_message_id", reply_to.to_string());
     }
-    form = form.part(
-        field,
-        file_part(&item.processed_path, &item.file_name).await?,
-    );
+    if use_video {
+        form = video_fields(form, item, None).await?;
+    }
+    if !use_video && !use_photo {
+        form = form.text("disable_content_type_detection", "true");
+    }
+    form = form.part(field, file_part(item).await?);
     let response = send_form(client, api_url, token, method, form).await?;
-    message_id(&response)
+    let id = message_id(&response)?;
+    check_bot_receipt(item, 1, &response["result"]);
+    Ok(id)
 }
 
 async fn send_album(
@@ -931,25 +1110,32 @@ async fn send_album(
         if index == 0 && !caption.is_empty() {
             entry["caption"] = json!(caption);
         }
+        if use_video {
+            form = video_fields(form, item, Some((&mut entry, index))).await?;
+        }
+        if !use_video && !use_photo {
+            entry["disable_content_type_detection"] = json!(true);
+        }
         media.push(entry);
-        form = form.part(
-            format!("file{index}"),
-            file_part(&item.processed_path, &item.file_name).await?,
-        );
+        form = form.part(format!("file{index}"), file_part(item).await?);
     }
     form = form.text("media", serde_json::to_string(&media)?);
     let value = send_form(client, api_url, token, "sendMediaGroup", form).await?;
     let messages = value["result"]
         .as_array()
         .ok_or_else(|| pipeline_error("Bot API sendMediaGroup 响应缺少消息列表"))?;
-    account_publish::checked_receipts(
+    let ids = account_publish::checked_receipts(
         items.len(),
         messages.iter().map(|message| {
             message["message_id"]
                 .as_i64()
                 .and_then(|id| i32::try_from(id).ok())
         }),
-    )
+    )?;
+    for (i, (item, message)) in items.iter().zip(messages).enumerate() {
+        check_bot_receipt(item, i + 1, message);
+    }
+    Ok(ids)
 }
 
 enum Publisher {
@@ -977,6 +1163,8 @@ fn account_upload_item(
     let send_mode = media_send_mode(item, rules);
     AccountUploadItem {
         path: item.processed_path.to_string_lossy().into_owned(),
+        source_cover: item.source_cover.clone(),
+        video: item.video.clone(),
         file_name: item.file_name.clone(),
         media_type: item.media_type.clone(),
         caption: item.caption.clone(),
@@ -1100,78 +1288,57 @@ fn sample_video_timestamps(duration: f64, count: usize) -> Vec<f64> {
         .collect()
 }
 
-async fn probe_video_duration(video: &Path) -> Result<f64> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(video)
-        .output()
-        .await
-        .map_err(|error| pipeline_error(format!("无法启动 ffprobe 获取视频时长: {error}")))?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(pipeline_error(format!(
-            "读取视频时长失败: {}",
-            if detail.is_empty() {
-                "ffprobe 返回失败"
-            } else {
-                detail.as_str()
-            }
-        )));
-    }
-    let duration = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<f64>()
-        .map_err(|error| pipeline_error(format!("解析视频时长失败: {error}")))?;
-    if !duration.is_finite() || duration <= 0.0 {
-        return Err(pipeline_error("视频时长无效，无法生成封面"));
-    }
-    Ok(duration)
-}
-
 async fn extract_cover_at(
     video: &Path,
+    info: &Video,
     destination: &Path,
     timestamp: f64,
     index: usize,
 ) -> Result<()> {
     let temporary = destination.with_extension("part.jpg");
-    // FFmpeg may report success without writing a frame near the end of a
-    // short clip. Never accept an interrupted attempt's temporary output.
-    if let Err(error) = tokio::fs::remove_file(&temporary).await {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return Err(error.into());
+    // A one-frame clip or a seek beyond the final PTS can yield a successful
+    // command with no file. Retry from the start of this exact video only.
+    let mut seek = timestamp;
+    loop {
+        if let Err(error) = tokio::fs::remove_file(&temporary).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
         }
+        // Be explicit about JPEG's full range. FFmpeg 8 can reject the
+        // default limited-range input when a seek yields no decoded frames.
+        let filter = info.jpeg_filter(4096);
+        let output = ffmpeg_seek(video, seek)
+            .args([
+                "-map",
+                &info.mapping(),
+                "-vf",
+                &filter,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+            ])
+            .arg(&temporary)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|error| {
+                pipeline_error(format!("无法启动 ffmpeg 截取封面，原视频已保留: {error}"))
+            })?;
+        if seek > 0.0 && !super::stg_download::file_complete(&temporary, None) {
+            seek = 0.0;
+            continue;
+        }
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(pipeline_error(format!(
+                "视频封面截取失败（视频 {}），原视频已保留",
+                index + 1
+            )));
+        }
+        return finish_generated_file(&temporary, destination).await;
     }
-    let output = ffmpeg(video)
-        .args([
-            "-ss",
-            &format!("{timestamp:.3}"),
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-        ])
-        .arg(&temporary)
-        .output()
-        .await
-        .map_err(|error| {
-            pipeline_error(format!("无法启动 ffmpeg 截取封面，原视频已保留: {error}"))
-        })?;
-    if !output.status.success() {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(pipeline_error(format!(
-            "视频封面截取失败（视频 {}），原视频已保留",
-            index + 1
-        )));
-    }
-    finish_generated_file(&temporary, destination).await
 }
 
 async fn write_cover(
@@ -1193,7 +1360,7 @@ async fn layout_cover(
     number: usize,
     generated: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
-    if layout == "original" {
+    if layout == "original" || photo::animation(&source).await?.is_some() {
         return Ok(source);
     }
     // Generated files live under the task/message-specific processing directory.
@@ -1217,7 +1384,8 @@ async fn extract_video_covers(
     layout: &str,
     generated: &mut Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
-    let duration = probe_video_duration(video).await?;
+    let info = Video::probe(video).await?;
+    let duration = info.duration.as_secs_f64();
     let parent = video.with_file_name(".tgdown-covers");
     tokio::fs::create_dir_all(&parent).await?;
     let mut paths = Vec::with_capacity(count);
@@ -1228,7 +1396,7 @@ async fn extract_video_covers(
     {
         let number = index + 1;
         let center = parent.join(format!("cover-{message_id}-frame-{number}.jpg"));
-        extract_cover_at(video, &center, timestamp, index).await?;
+        extract_cover_at(video, &info, &center, timestamp, index).await?;
         generated.push(center.clone());
         if index == 0 && layout == "landscape" {
             portrait = cover_is_portrait(&center)?;
@@ -1242,8 +1410,8 @@ async fn extract_video_covers(
         let offset = duration / (3.0 * count as f64);
         let left = parent.join(format!("cover-{message_id}-frame-{number}-left.jpg"));
         let right = parent.join(format!("cover-{message_id}-frame-{number}-right.jpg"));
-        extract_cover_at(video, &left, timestamp - offset, index).await?;
-        extract_cover_at(video, &right, timestamp + offset, index).await?;
+        extract_cover_at(video, &info, &left, timestamp - offset, index).await?;
+        extract_cover_at(video, &info, &right, timestamp + offset, index).await?;
         generated.extend([left.clone(), right.clone()]);
         let collage = parent.join(format!("cover-{message_id}-collage-{number}.jpg"));
         write_cover(&collage, move |path| {
@@ -1283,12 +1451,15 @@ async fn create_preview_video(source: &Path, destination: &Path, duration_secs: 
     // Old files may have been interrupted partway through encoding. Only use
     // the output of this successful invocation, in the per-message directory.
     let temporary = destination.with_extension("part.mp4");
+    let info = Video::probe(source).await?;
     let output = ffmpeg(source)
         .args([
             "-t",
             &duration_secs.to_string(),
             "-map",
-            "0:v:0",
+            &info.mapping(),
+            "-vf",
+            &info.encode_filter(0),
             "-map",
             "0:a:0?",
             "-c:v",
@@ -1303,6 +1474,7 @@ async fn create_preview_video(source: &Path, destination: &Path, duration_secs: 
             "+faststart",
         ])
         .arg(&temporary)
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| pipeline_error(format!("无法启动 ffmpeg 生成预览视频: {error}")))?;
@@ -1351,18 +1523,18 @@ async fn extract_preview_frames(
     rules: &TgTemplateRules,
     sent: usize,
 ) -> Result<Vec<PathBuf>> {
-    let timestamps = if rules.preview_frame_count == 0 {
-        Vec::new()
-    } else {
-        preview_timestamps(probe_video_duration(video).await?, rules)
-    };
+    if rules.preview_frame_count == 0 && sent == 0 {
+        return Ok(Vec::new());
+    }
+    let info = Video::probe(video).await?;
+    let timestamps = preview_timestamps(info.duration.as_secs_f64(), rules);
     if sent > timestamps.len() {
         return Err(pipeline_error("预览图片进度与视频不符，请核对预览群组"));
     }
     let mut paths = Vec::with_capacity(timestamps.len() - sent);
     for (index, timestamp) in timestamps.into_iter().enumerate().skip(sent) {
         let path = preview_frame_path(video, message_id, index);
-        extract_cover_at(video, &path, timestamp, index).await?;
+        extract_cover_at(video, &info, &path, timestamp, index).await?;
         paths.push(path);
     }
     Ok(paths)
@@ -1459,6 +1631,8 @@ async fn prepare_covers(
                 .unwrap_or(i32::MIN + index as i32),
             file_name: file_stem_or_default(&path).to_owned(),
             processed_path: path,
+            source_cover: None,
+            video: None,
             media_type: "image".into(),
             caption: String::new(),
             checksum: None,
@@ -1527,6 +1701,18 @@ async fn publish_primary(
 ) -> Result<bool> {
     let rules = target.rules;
     let mode = rules.publish_mode.as_str();
+    let bot = matches!(target.publisher, Publisher::BotApi { .. });
+    // A bad video must fail before a separate cover or title is posted.
+    // Classify only the send copy so persisted records stay resumable.
+    let mut pending = batch
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| needs_primary(record, rules))
+        .map(|(index, record)| prepared_for(media, record).map(|item| (index, item.clone())))
+        .collect::<Result<Vec<_>>>()?;
+    for (_, item) in &mut pending {
+        preflight(item, rules, bot).await?;
+    }
     let mut root = batch.iter().find_map(|r| r.publish_root_message_id);
     let mut generated = Vec::new();
     if matches!(mode, "cover_reply" | "text_reply") {
@@ -1538,7 +1724,7 @@ async fn publish_primary(
         }
         let sent = batch.iter().map(|r| r.cover_frames_sent).max().unwrap_or(0);
         if !cover_sent && (root.is_none() || sent > 0) {
-            let covers = prepare_covers(media, rules, &mut generated).await?;
+            let mut covers = prepare_covers(media, rules, &mut generated).await?;
             let title = media
                 .iter()
                 .find(|m| !m.caption.trim().is_empty())
@@ -1564,7 +1750,15 @@ async fn publish_primary(
                 ));
             }
             let mut done = sent;
-            for chunk in covers[sent..].chunks(ALBUM_ITEM_LIMIT) {
+            for cover in &mut covers[sent..] {
+                preflight(cover, rules, bot).await?;
+            }
+            let remaining = &covers[sent..];
+            let groups = account_publish::compatible_album_ranges(remaining, |m| {
+                account_publish::album_class(&m.media_type, media_send_mode(m, rules))
+            });
+            for range in groups {
+                let chunk = &remaining[range];
                 if !journal.begin(batch, rules.send_interval_secs).await? {
                     return Ok(false);
                 }
@@ -1587,12 +1781,8 @@ async fn publish_primary(
             }
         }
     }
-    let pending = batch
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| needs_primary(record, rules))
-        .map(|(index, record)| prepared_for(media, record).map(|item| (index, item)))
-        .collect::<Result<Vec<_>>>()?;
+    // Cover delivery may have confirmed some of the original photos.
+    pending.retain(|(index, _)| needs_primary(&batch[*index], rules));
     let limit = if matches!(mode, "album" | "forward") {
         ALBUM_ITEM_LIMIT
     } else {
@@ -1605,7 +1795,7 @@ async fn publish_primary(
         for chunk in pending[range].chunks(limit) {
             let items = chunk
                 .iter()
-                .map(|&(_, item)| item.clone())
+                .map(|(_, item)| item.clone())
                 .collect::<Vec<_>>();
             if !journal.begin(batch, rules.send_interval_secs).await? {
                 return Ok(false);
@@ -1617,8 +1807,8 @@ async fn publish_primary(
                     record.publish_root_message_id = root;
                 }
             }
-            for (&(index, _), id) in chunk.iter().zip(ids) {
-                batch[index].published_message_ids.push(id);
+            for ((index, _), id) in chunk.iter().zip(ids) {
+                batch[*index].published_message_ids.push(id);
             }
             journal.confirm_delivery(batch).await?;
         }
@@ -1663,11 +1853,19 @@ async fn publish_previews(
                 } else {
                     ""
                 };
-                let preview = PreparedMedia {
+                let mut preview = PreparedMedia {
                     processed_path: clip.clone(),
+                    source_cover: None,
+                    video: None,
                     file_name: format!("preview-{}.mp4", item.message_id),
                     ..item.clone()
                 };
+                preflight(
+                    &mut preview,
+                    rules,
+                    matches!(target.publisher, Publisher::BotApi { .. }),
+                )
+                .await?;
                 if !journal
                     .begin(batch, rules.preview_send_interval_secs)
                     .await?
@@ -1694,12 +1892,14 @@ async fn publish_previews(
                 .collect(),
         )
         .await;
-        let remaining = frames
+        let mut remaining = frames
             .into_iter()
             .enumerate()
             .map(|(i, path)| PreparedMedia {
                 message_id: item.message_id,
                 processed_path: path,
+                source_cover: None,
+                video: None,
                 file_name: format!("preview-{}-frame-{}.jpg", item.message_id, sent + i + 1),
                 media_type: "image".into(),
                 caption: String::new(),
@@ -1707,7 +1907,19 @@ async fn publish_previews(
                 checksum_algorithm: None,
             })
             .collect::<Vec<_>>();
-        for chunk in remaining.chunks(ALBUM_ITEM_LIMIT) {
+        for frame in &mut remaining {
+            preflight(
+                frame,
+                rules,
+                matches!(target.publisher, Publisher::BotApi { .. }),
+            )
+            .await?;
+        }
+        let groups = account_publish::compatible_album_ranges(&remaining, |m| {
+            account_publish::album_class(&m.media_type, media_send_mode(m, rules))
+        });
+        for range in groups {
+            let chunk = &remaining[range];
             if !journal
                 .begin(batch, rules.preview_send_interval_secs)
                 .await?
@@ -1743,6 +1955,8 @@ fn forward_media(task: &TgDownloadTask, batch: &[TgDownloadRecord]) -> Result<Ve
             Ok(PreparedMedia {
                 message_id: record.message_id,
                 processed_path: super::stg_download::verified_source(task, record)?,
+                source_cover: source_cover(task.task_id, record),
+                video: None,
                 file_name: record.original_file_name.clone(),
                 media_type: record.media_type.clone(),
                 caption: record.caption.clone(),
@@ -1920,7 +2134,7 @@ mod tests {
     fn optional_nice_preserves_ffmpeg_arguments_and_handles_missing_utility() {
         use std::{num::NonZeroU8, path::Path};
         let source = Path::new("folder with spaces/视频.mp4");
-        let build = |nice| super::ffmpeg_input(source, NonZeroU8::new(1), nice);
+        let build = |nice| super::ffmpeg_input(source, 0.0, NonZeroU8::new(1), nice);
         let direct = build(None);
         let missing = build(Some(Path::new("missing-test-directory/nice")));
         assert_eq!(direct.as_std().get_program(), "ffmpeg");
@@ -2036,6 +2250,8 @@ mod delivery_tests {
     use super::*;
     use crate::service::tg::stg_download::tests::{download_record, filter_task};
     use std::sync::{Arc, Mutex};
+
+    include!("media_pipeline/delivery_cases.rs");
 
     #[derive(Default)]
     struct Checkpoints {
@@ -2202,7 +2418,13 @@ mod delivery_tests {
     fn file_record(dir: &TempDir, id: i32, kind: &str) -> TgDownloadRecord {
         let mut record = download_record(id, Some(39), kind, vec![]);
         let path = dir.0.join(format!("source-{id}.bin"));
-        std::fs::write(&path, b"fixture").unwrap();
+        if kind == "image" {
+            image::RgbImage::from_pixel(18, 24, image::Rgb([7u8, 19, 201]))
+                .save_with_format(&path, ImageFormat::Jpeg)
+                .unwrap();
+        } else {
+            std::fs::write(&path, b"fixture").unwrap();
+        }
         record.local_path = Some(path.to_string_lossy().into_owned());
         record
     }
@@ -2219,7 +2441,11 @@ mod delivery_tests {
                 r.forward_via_upload = true;
                 r.caption = format!("原始说明 {id}");
                 r.original_file_name = format!("IMG_{id}.jpg");
-                r.size = Some(7);
+                r.size = Some(
+                    std::fs::metadata(r.local_path.as_ref().unwrap())
+                        .unwrap()
+                        .len(),
+                );
                 r
             })
             .collect();
@@ -2229,7 +2455,10 @@ mod delivery_tests {
         assert_eq!(media.len(), 2);
         assert_eq!(media[0].file_name, "IMG_22.jpg");
         assert_eq!(media[1].caption, "原始说明 23");
-        assert_eq!(std::fs::read(&media[1].processed_path).unwrap(), b"fixture");
+        assert_eq!(
+            std::fs::read(&media[1].processed_path).unwrap(),
+            std::fs::read(dir.0.join("source-23.bin")).unwrap()
+        );
         let pause = Checkpoints {
             pause_after: Some(0),
             ..Default::default()
@@ -2273,6 +2502,9 @@ mod delivery_tests {
         let mut task = filter_task();
         task.rules.publish_mode = "forward".into();
         task.rules.upload_mode = "account".into();
+        // The fixture is seven arbitrary bytes. Exercise delivery bookkeeping
+        // on a document album without claiming those bytes are playable video.
+        task.rules.video_send_mode = "document".into();
         let mut batch: Vec<_> = (1..=5)
             .map(|id| {
                 let mut r = file_record(&dir, id, "video");
@@ -2595,6 +2827,7 @@ mod delivery_tests {
             file_record(&dir, 3, "image"),
         ];
         let media = prepare_media(&task, &batch).await.unwrap();
+        task.rules.video_send_mode = "document".into();
         let (publisher, requests, handle) =
             mock_publisher(vec![album(8..10), reply(0), reply(11)]).await;
         let journal = Checkpoints::default();
@@ -2624,7 +2857,7 @@ mod delivery_tests {
                 .iter()
                 .map(|r| r.0.as_str())
                 .collect::<Vec<_>>(),
-            ["sendMediaGroup", "sendVideo", "sendVideo"]
+            ["sendMediaGroup", "sendDocument", "sendDocument"]
         );
         handle.abort();
     }
