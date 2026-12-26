@@ -72,7 +72,7 @@ pub(super) struct DownloadTaskState {
     pub(super) record_version: RecordVersion,
     pub(super) created_instant: Option<chrono::DateTime<chrono::FixedOffset>>,
     pub(super) resources: Arc<resources::ResourceCache>,
-    pub(super) write_lock: Arc<Mutex<()>>,
+    write_lock: Arc<Mutex<()>>,
     // Only a persisted, explicit pause cancels reads. Network failures still resume.
     pub(super) download_cancel: CancellationToken,
     pub(super) task: TgDownloadTask,
@@ -91,6 +91,51 @@ pub(super) struct DownloadTaskState {
 }
 
 impl DownloadTaskState {
+    pub(super) fn new(task: TgDownloadTask) -> Self {
+        Self::from_snapshot(DownloadSnapshot {
+            task,
+            records: Arc::default(),
+            last_scanned_message_id: None,
+            pending_scan_through: None,
+            history_scan: None,
+            pause_requested: false,
+        })
+    }
+
+    pub(super) fn from_snapshot(snapshot: DownloadSnapshot) -> Self {
+        let DownloadSnapshot {
+            task,
+            records,
+            last_scanned_message_id,
+            pending_scan_through,
+            history_scan,
+            pause_requested,
+        } = snapshot;
+        let mut record_positions = HashMap::with_capacity(records.len());
+        let mut next_record_id = 1;
+        for (position, record) in records.iter().enumerate() {
+            record_positions.insert(record.message_id, position);
+            next_record_id = next_record_id.max(record.record_id.saturating_add(1));
+        }
+        Self {
+            resources: Arc::default(),
+            write_lock: Arc::default(),
+            download_cancel: Default::default(),
+            created_instant: chrono::DateTime::parse_from_rfc3339(&task.created_at).ok(),
+            task,
+            record_version: Default::default(),
+            active_downloads: Default::default(),
+            record_positions,
+            records,
+            next_record_id,
+            running: false,
+            pause_requested,
+            last_scanned_message_id,
+            pending_scan_through,
+            history_scan,
+        }
+    }
+
     pub(super) fn task_view(&self) -> TgDownloadTask {
         TgDownloadTask {
             record_version: Some(self.record_version.token.to_string()),
@@ -110,34 +155,93 @@ impl DownloadTaskState {
     }
 }
 
-// Take the per-task lock before reading a snapshot. Never wait for I/O with
-// the global task registry locked. A waiter must recheck existence after delete.
-pub(super) async fn lock_task(task_id: i64) -> Result<tokio::sync::OwnedMutexGuard<()>> {
-    let lock = DOWNLOAD_TASKS
-        .lock()
-        .await
-        .get(&task_id)
-        .map(|state| state.write_lock.clone())
-        .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-    Ok(lock.lock_owned().await)
+type Tasks = HashMap<i64, DownloadTaskState>;
+static TASKS: Lazy<Mutex<Tasks>> = Lazy::new(Mutex::default);
+
+fn missing_task() -> Error {
+    Error::not_found("下载任务不存在")
 }
 
-pub(super) async fn task_snapshot(task_id: i64) -> Result<DownloadSnapshot> {
-    DOWNLOAD_TASKS
-        .lock()
-        .await
-        .get(&task_id)
-        .map(DownloadTaskState::snapshot)
-        .ok_or_else(|| Error::not_found("下载任务不存在"))
+// Only synchronous closures see registry entries. All I/O happens after they
+// return, using values or shared immutable snapshots, never a registry guard.
+pub(super) async fn read_all<T>(select: impl FnOnce(&Tasks) -> T) -> T {
+    let tasks = TASKS.lock().await;
+    select(&tasks)
 }
 
-pub(super) static DOWNLOAD_TASKS: Lazy<Arc<Mutex<HashMap<i64, DownloadTaskState>>>> =
-    Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
+pub(super) async fn read<T>(id: i64, select: impl FnOnce(&DownloadTaskState) -> T) -> Result<T> {
+    read_all(|tasks| tasks.get(&id).map(select).ok_or_else(missing_task)).await
+}
 
-pub(super) async fn is_running(task_id: i64) -> bool {
-    DOWNLOAD_TASKS
-        .lock()
+pub(super) async fn update<T>(
+    id: i64,
+    change: impl FnOnce(&mut DownloadTaskState) -> Result<T>,
+) -> Result<T> {
+    let mut tasks = TASKS.lock().await;
+    change(tasks.get_mut(&id).ok_or_else(missing_task)?)
+}
+
+pub(super) async fn register(state: DownloadTaskState) -> Result<()> {
+    let mut tasks = TASKS.lock().await;
+    match tasks.entry(state.task.task_id) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(state);
+            Ok(())
+        }
+        std::collections::hash_map::Entry::Occupied(_) => {
+            Err(Error::Message("下载任务已注册".into()))
+        }
+    }
+}
+
+pub(super) async fn task_snapshot(id: i64) -> Result<DownloadSnapshot> {
+    read(id, DownloadTaskState::snapshot).await
+}
+
+pub(super) async fn is_running(id: i64) -> bool {
+    read(id, |s| s.running && !s.pause_requested)
         .await
-        .get(&task_id)
-        .is_some_and(|s| s.running && !s.pause_requested)
+        .unwrap_or(false)
+}
+
+/// A writer serializes only this task. A queued waiter must not operate on a
+/// replacement after the old entry was deleted while it was waiting.
+pub(super) struct TaskWrite {
+    id: i64,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+pub(super) async fn lock_task(id: i64) -> Result<TaskWrite> {
+    let lock = read(id, |s| s.write_lock.clone()).await?;
+    let guard = lock.lock_owned().await;
+    let same = read(id, |s| {
+        Arc::ptr_eq(&s.write_lock, tokio::sync::OwnedMutexGuard::mutex(&guard))
+    })
+    .await?;
+    if !same {
+        return Err(missing_task());
+    }
+    Ok(TaskWrite { id, _guard: guard })
+}
+
+impl TaskWrite {
+    pub(super) async fn snapshot(&self) -> Result<DownloadSnapshot> {
+        task_snapshot(self.id).await
+    }
+
+    pub(super) async fn update<T>(
+        &self,
+        change: impl FnOnce(&mut DownloadTaskState) -> Result<T>,
+    ) -> Result<T> {
+        update(self.id, change).await
+    }
+
+    pub(super) async fn remove(self) -> Result<DownloadTaskState> {
+        TASKS.lock().await.remove(&self.id).ok_or_else(missing_task)
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn test_tasks() -> tokio::sync::MutexGuard<'static, Tasks> {
+    TASKS.lock().await
 }

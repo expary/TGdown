@@ -776,16 +776,9 @@ async fn failed_preparation_belongs_only_to_the_unreadable_member() {
     state.records = Arc::new(vec![first.clone(), missing, last.clone()]);
     state.record_positions.extend([(16, 0), (17, 1), (18, 2)]);
     let task = state.task.clone();
-    registry::DOWNLOAD_TASKS
-        .lock()
-        .await
-        .insert(task.task_id, state);
+    registry::test_tasks().await.insert(task.task_id, state);
     let err = delivery::publish_pending(&task).await.unwrap_err();
-    let state = registry::DOWNLOAD_TASKS
-        .lock()
-        .await
-        .remove(&task.task_id)
-        .unwrap();
+    let state = registry::test_tasks().await.remove(&task.task_id).unwrap();
     assert!(err.to_string().contains("17"));
     assert_eq!(state.records[0], first);
     assert!(state.records[1].error.as_deref().unwrap().contains("17"));
@@ -901,23 +894,10 @@ fn restored_monitor_blocks_uncertain_sends_and_keeps_confirmed_receipts() {
 pub(super) fn running_state() -> registry::DownloadTaskState {
     let mut task = filter_task();
     task.status = "running".into();
-    registry::DownloadTaskState {
-        created_instant: None,
-        task,
-        resources: Arc::default(),
-        write_lock: Default::default(),
-        download_cancel: Default::default(),
-        records: Default::default(),
-        next_record_id: 1,
-        record_version: Default::default(),
-        active_downloads: Default::default(),
-        record_positions: Default::default(),
-        running: true,
-        pause_requested: false,
-        last_scanned_message_id: Some(15),
-        pending_scan_through: None,
-        history_scan: None,
-    }
+    let mut state = registry::DownloadTaskState::new(task);
+    state.running = true;
+    state.last_scanned_message_id = Some(15);
+    state
 }
 
 #[test]
@@ -1211,7 +1191,7 @@ async fn transfer_retries_only_transient_download_failures_and_honors_pause() {
     state.task.rules.retry_limit = 1;
     let mut task = state.task.clone();
     let id = task.task_id;
-    registry::DOWNLOAD_TASKS.lock().await.insert(id, state);
+    registry::test_tasks().await.insert(id, state);
     let tmp =
         std::env::temp_dir().join(format!("tgdown-transfer-{}-test.part", std::process::id()));
     let mut calls = 0;
@@ -1244,8 +1224,7 @@ async fn transfer_retries_only_transient_download_failures_and_honors_pause() {
     let completed = fetch::transfer_media(Some(&task), &tmp, || {
         attempts += 1;
         async move {
-            registry::DOWNLOAD_TASKS
-                .lock()
+            registry::test_tasks()
                 .await
                 .get_mut(&id)
                 .unwrap()
@@ -1257,7 +1236,7 @@ async fn transfer_retries_only_transient_download_failures_and_honors_pause() {
     .unwrap();
     assert!(!completed);
     assert_eq!(attempts, 1);
-    registry::DOWNLOAD_TASKS.lock().await.remove(&id);
+    registry::test_tasks().await.remove(&id);
 }
 
 #[tokio::test]
@@ -1279,7 +1258,7 @@ async fn queued_starts_recheck_pause_and_delete_after_admission() {
         state.task.task_id = id;
         state.task.status = "pending".into();
         state.running = false;
-        registry::DOWNLOAD_TASKS.lock().await.insert(id, state);
+        registry::test_tasks().await.insert(id, state);
     }
     let first = scheduler
         .schedule(paused_id, runner::run_task_once)
@@ -1288,7 +1267,7 @@ async fn queued_starts_recheck_pause_and_delete_after_admission() {
         .schedule(deleted_id, runner::run_task_once)
         .unwrap();
     {
-        let mut tasks = registry::DOWNLOAD_TASKS.lock().await;
+        let mut tasks = registry::test_tasks().await;
         let state = tasks.get_mut(&paused_id).unwrap();
         state.pause_requested = true;
         state.task.status = "paused".into();
@@ -1298,7 +1277,7 @@ async fn queued_starts_recheck_pause_and_delete_after_admission() {
     holder.await.unwrap();
     first.await.unwrap();
     second.await.unwrap();
-    let mut tasks = registry::DOWNLOAD_TASKS.lock().await;
+    let mut tasks = registry::test_tasks().await;
     assert!(!tasks.contains_key(&deleted_id));
     let mut state = tasks.remove(&paused_id).unwrap();
     assert!(!state.running);
@@ -1400,7 +1379,7 @@ fn pause_or_checkpoint_failure_keeps_cursor_and_blocks_worker() {
     let finished = state::end_snapshot(state.snapshot(), Ok(Some(31)), false);
     assert_eq!(finished.task.status, "monitoring");
     assert_eq!(finished.last_scanned_message_id, Some(31));
-    state::apply_completion(&mut state, finished, Err(Error::Message("offline".into())));
+    state::apply_completion(&mut state, finished, &Err(Error::Message("offline".into())));
     assert_eq!(state.last_scanned_message_id, Some(15));
     assert_eq!(state.task.status, "error");
     assert!(!state.running && !state::can_start(&state));
@@ -1462,7 +1441,7 @@ fn frozen_album_resumes_original_selection_before_new_arrivals() {
     assert_eq!(incomplete.pending_scan_through, Some(25));
     Arc::make_mut(&mut restored.records)[1].status = "downloaded".into();
     let completed = state::end_snapshot(restored.snapshot(), Ok(Some(25)), false);
-    state::apply_completion(&mut restored, completed, Ok(()));
+    state::apply_completion(&mut restored, completed, &Ok(()));
     assert_eq!(restored.last_scanned_message_id, Some(25));
     assert_eq!(restored.pending_scan_through, None);
     assert_eq!(
@@ -1530,7 +1509,10 @@ async fn sqlite_worker_resumes_frozen_files_across_failed_cursor_commit() {
         registry::task_snapshot(id).await.unwrap().task.status,
         "paused"
     );
-    super::commands::change_pause(id, false).await.unwrap();
+    super::checkpoint::CHECKPOINTS
+        .control(id, false)
+        .await
+        .unwrap();
     db.execute_unprepared(
         r#"CREATE TRIGGER stop_cursor BEFORE UPDATE ON tg_download_task_state
         WHEN instr(NEW.snapshot_json, '"status":"monitoring"') > 0
@@ -1559,7 +1541,7 @@ async fn sqlite_worker_resumes_frozen_files_across_failed_cursor_commit() {
 
     // Lose all in-memory changes, re-admit the durable batch and verify that
     // completed transfers are not counted twice or looked up on Telegram.
-    registry::DOWNLOAD_TASKS.lock().await.remove(&id);
+    registry::test_tasks().await.remove(&id);
     let durable = Storage::load_all().await.unwrap().pop().unwrap();
     assert_eq!(durable.last_scanned_message_id, Some(15));
     assert_eq!(durable.pending_scan_through, Some(25));
@@ -1573,7 +1555,7 @@ async fn sqlite_worker_resumes_frozen_files_across_failed_cursor_commit() {
     std::fs::remove_file(&missing).unwrap();
     let restored = recovery::restore_snapshot(durable);
     assert!(state::can_start(&restored));
-    registry::DOWNLOAD_TASKS.lock().await.insert(id, restored);
+    registry::test_tasks().await.insert(id, restored);
     for bytes in [b"bad".as_slice(), b"test".as_slice()] {
         scheduler
             .schedule(id, runner::run_task_once)
@@ -1587,7 +1569,10 @@ async fn sqlite_worker_resumes_frozen_files_across_failed_cursor_commit() {
         assert!(blocked.task.error.as_deref().unwrap().contains("21"));
         assert_eq!(std::fs::read(&other).unwrap(), b"edit");
         std::fs::write(&missing, bytes).unwrap();
-        super::commands::change_pause(id, false).await.unwrap();
+        super::checkpoint::CHECKPOINTS
+            .control(id, false)
+            .await
+            .unwrap();
     }
     scheduler
         .schedule(id, runner::run_task_once)
@@ -1645,7 +1630,7 @@ fn failed_checkpoint_or_transfer_never_abandons_the_frozen_batch() {
     state::apply_completion(
         &mut restored,
         finished,
-        Err(Error::Message("storage offline".into())),
+        &Err(Error::Message("storage offline".into())),
     );
     assert_eq!(restored.last_scanned_message_id, Some(15));
     assert_eq!(restored.pending_scan_through, Some(18));
@@ -1976,11 +1961,11 @@ fn empty_history_then_monitor_switches_to_incremental_without_skipping_a_burst()
     state.task.limit = 2;
     state.last_scanned_message_id = None;
     let empty = state::end_snapshot(state.snapshot(), Ok(None), false);
-    state::apply_completion(&mut state, empty, Ok(()));
+    state::apply_completion(&mut state, empty, &Ok(()));
     assert_eq!(state.task.status, "monitoring");
     assert_eq!(state.last_scanned_message_id, Some(0));
     let next = state::end_snapshot(state.snapshot(), Ok(Some(200)), false);
-    state::apply_completion(&mut state, next, Ok(()));
+    state::apply_completion(&mut state, next, &Ok(()));
     let quiet = state::end_snapshot(state.snapshot(), Ok(None), false);
     assert_eq!(quiet.last_scanned_message_id, Some(200));
 
@@ -1999,7 +1984,7 @@ fn empty_history_then_monitor_switches_to_incremental_without_skipping_a_burst()
 fn empty_dialog_advances_on_first_message_and_date_only_applies_in_date_mode() {
     let mut state = running_state();
     let seed = state::end_snapshot(state.snapshot(), Ok(state::seed_cursor(None)), true);
-    state::apply_completion(&mut state, seed, Ok(()));
+    state::apply_completion(&mut state, seed, &Ok(()));
     assert_eq!(state.last_scanned_message_id, Some(0));
     assert!(state::can_start(&state));
     let first = state::end_snapshot(state.snapshot(), Ok(Some(1)), false);

@@ -27,7 +27,7 @@ pub async fn delete_task(VQuery(arg): VQuery<TgDownloadTaskId>) -> impl IntoResp
 }
 
 pub async fn pause_task(VJson(arg): VJson<TgDownloadTaskId>) -> impl IntoResponse {
-    ApiResponse::from_result(commands::change_pause(arg.task_id, true).await)
+    ApiResponse::from_result(commands::pause(arg.task_id).await)
 }
 
 pub async fn resume_task(VJson(arg): VJson<TgDownloadTaskId>) -> impl IntoResponse {

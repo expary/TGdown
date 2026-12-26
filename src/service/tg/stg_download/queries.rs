@@ -1,7 +1,7 @@
 //! Projections for the download page, analysis page and paged workplace.
 //! Keep transfer lookups and receipt counting out of the registry guard.
-use super::registry::{DownloadTaskState, ReceiptCounts, DOWNLOAD_TASKS};
-use crate::common::error::{Error, Result};
+use super::registry::{self, DownloadTaskState, ReceiptCounts};
+use crate::common::error::Result;
 use crate::model::tg::args::atg_download::*;
 use crate::service::tg::transfer;
 use serde::Serialize;
@@ -210,31 +210,27 @@ impl Selection {
 }
 
 pub(super) async fn detail(task_id: i64) -> Result<TgDownloadTaskDetail> {
-    let (mut task, records) = DOWNLOAD_TASKS
-        .lock()
-        .await
-        .get(&task_id)
-        .map(|state| (state.task_view(), state.records.clone()))
-        .ok_or_else(|| Error::not_found("下载任务不存在"))?;
+    let (mut task, records) =
+        registry::read(task_id, |s| (s.task_view(), s.records.clone())).await?;
     task.transfer_progress = transfer::progress(task_id);
     Ok(TgDownloadTaskDetail { task, records })
 }
 
 pub(super) async fn summary(query: TgTaskListQuery) -> Summary {
-    let selection = Selection::capture(&*DOWNLOAD_TASKS.lock().await, query);
+    let selection = registry::read_all(|tasks| Selection::capture(tasks, query)).await;
     selection.finish()
 }
 
 pub(super) async fn list_tasks() -> TgDownloadTaskList {
-    let snapshots = {
-        let tasks = DOWNLOAD_TASKS.lock().await;
+    let snapshots = registry::read_all(|tasks| {
         let mut states = tasks.values().collect::<Vec<_>>();
         newest_first(&mut states);
         states
             .into_iter()
             .map(|s| (s.task_view(), Receipts::capture(s)))
             .collect::<Vec<_>>()
-    };
+    })
+    .await;
     let list = snapshots
         .into_iter()
         .map(|(mut task, receipts)| {
@@ -356,7 +352,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "run alone: local 300-task response size and handler timing comparison"]
     async fn profile_dashboard_queries() {
-        let mut tasks = DOWNLOAD_TASKS.lock().await;
+        let mut tasks = registry::test_tasks().await;
         assert!(tasks.is_empty());
         for id in 1..=300 {
             tasks.insert(id, sample(id, "2026-01-01T00:00:00Z", "completed"));
@@ -389,6 +385,6 @@ mod tests {
             micros.sort_unstable();
             println!("{view:?} bytes={bytes} median_us={}", micros[3]);
         }
-        DOWNLOAD_TASKS.lock().await.clear();
+        registry::test_tasks().await.clear();
     }
 }

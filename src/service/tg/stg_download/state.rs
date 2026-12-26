@@ -72,6 +72,60 @@ pub(super) fn should_schedule_task(status: &str, monitor: bool) -> bool {
     status == "pending" || (monitor && status == "monitoring")
 }
 
+pub(super) struct Cycle {
+    pub(super) task: TgDownloadTask,
+    pub(super) pending_scan_through: Option<i32>,
+    pub(super) history_scan: Option<HistoryScan>,
+    pub(super) after_message_id: Option<i32>,
+    pub(super) seed_monitor_cursor: bool,
+    pub(super) was_monitoring: bool,
+}
+
+pub(super) fn admit(state: &mut DownloadTaskState) -> Option<Cycle> {
+    if !can_start(state) {
+        return None;
+    }
+    let seed_monitor_cursor = state.pending_scan_through.is_none()
+        && needs_monitor_seed(&state.task, state.last_scanned_message_id);
+    let after_message_id = state.last_scanned_message_id.filter(|_| state.task.monitor);
+    let was_monitoring = after_message_id.is_some() && state.task.status == "monitoring";
+    state.running = true;
+    state.task.status = "running".into();
+    state.task.error = None;
+    Some(Cycle {
+        task: state.task.clone(),
+        pending_scan_through: state.pending_scan_through,
+        history_scan: state.history_scan,
+        after_message_id,
+        seed_monitor_cursor,
+        was_monitoring,
+    })
+}
+
+pub(super) fn check_delete(state: &DownloadTaskState) -> Result<()> {
+    if state.running {
+        return Err(Error::bad_request(
+            "任务正在运行，请先暂停并等待任务停止后再删除",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn apply_control(
+    state: &mut DownloadTaskState,
+    saved: DownloadSnapshot,
+) -> TgDownloadTask {
+    state.pause_requested = saved.pause_requested;
+    if state.pause_requested {
+        state.download_cancel.cancel();
+    } else {
+        state.download_cancel = Default::default();
+    }
+    state.task.status = saved.task.status;
+    state.task.error = saved.task.error;
+    state.task.clone()
+}
+
 pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result<DownloadSnapshot> {
     let status = state.task.status.as_str();
     if pause
@@ -179,7 +233,7 @@ pub(super) fn end_snapshot(
 pub(super) fn apply_completion(
     state: &mut DownloadTaskState,
     snapshot: DownloadSnapshot,
-    saved: Result<()>,
+    saved: &Result<()>,
 ) {
     state.running = false;
     match saved {

@@ -1,10 +1,9 @@
 //! Rebuild volatile indexes and apply legacy snapshot compatibility before admission.
 
-use super::registry::{DownloadTaskState, DOWNLOAD_TASKS};
-use super::runner::{ensure_task_worker, schedule_task};
+use super::registry::{self, DownloadTaskState};
+use super::runner;
 use super::state::{
-    check_monitor_destinations, seed_cursor, should_schedule_task, validate_history_scan,
-    INCOMPLETE_DELIVERY,
+    check_monitor_destinations, seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY,
 };
 use crate::common::error::Result;
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
@@ -158,56 +157,25 @@ pub(super) fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState 
         // Older versions left a successful empty initial scan uninitialized.
         last_scanned_message_id = seed_cursor(last_scanned_message_id);
     }
-    let next_record_id = records
-        .iter()
-        .map(|record| record.record_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    DownloadTaskState {
-        resources: Arc::default(),
-        write_lock: Arc::default(),
-        download_cancel: Default::default(),
-        created_instant: chrono::DateTime::parse_from_rfc3339(&task.created_at).ok(),
+    DownloadTaskState::from_snapshot(DownloadSnapshot {
         task,
-        record_version: Default::default(),
-        active_downloads: Default::default(),
-        record_positions: records
-            .iter()
-            .enumerate()
-            .map(|(position, record)| (record.message_id, position))
-            .collect(),
         records: Arc::new(records),
-        next_record_id,
-        running: false,
-        pause_requested: snapshot.pause_requested,
         last_scanned_message_id,
-        pending_scan_through: snapshot.pending_scan_through,
-        history_scan: snapshot.history_scan,
-    }
+        ..snapshot
+    })
 }
 
 pub async fn restore_tasks() -> Result<()> {
     let snapshots = TgDownloadPersistence::load_all().await?;
-    let mut tasks = DOWNLOAD_TASKS.lock().await;
+    if snapshots.is_empty() {
+        return Ok(());
+    }
     for snapshot in snapshots {
-        let state = restore_snapshot(snapshot);
-        tasks.insert(state.task.task_id, state);
+        // Legacy normalization and rebuilding indexes must not hold the registry.
+        registry::register(restore_snapshot(snapshot)).await?;
     }
-    drop(tasks);
-    if !DOWNLOAD_TASKS.lock().await.is_empty() {
-        ensure_task_worker();
-        let task_ids = DOWNLOAD_TASKS
-            .lock()
-            .await
-            .values()
-            .filter(|state| should_schedule_task(&state.task.status, state.task.monitor))
-            .map(|state| state.task.task_id)
-            .collect::<Vec<_>>();
-        for task_id in task_ids {
-            schedule_task(task_id);
-        }
-    }
+    runner::ensure_task_worker();
+    runner::schedule_ready().await;
     Ok(())
 }
 

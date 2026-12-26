@@ -1,20 +1,16 @@
 //! Resolve and freeze the task settings at creation. Resuming keeps those settings.
 use super::{
-    registry::{lock_task, DownloadTaskState, DOWNLOAD_TASKS},
+    checkpoint::CHECKPOINTS,
     runner::{ensure_task_worker, schedule_task},
     scanning::task_order,
     source::peer_ref,
-    state::{check_monitor_destinations, pause_transition},
+    state::check_monitor_destinations,
 };
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadTask, TgDownloadTaskCreate};
-use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_download_template::TgDownloadTemplateModel;
 use crate::model::tg::model::mtg_keyword_library::TgKeywordLibraryModel;
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 use validator::Validate;
 
 pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
@@ -200,89 +196,22 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
     };
     check_monitor_destinations(&task)?;
     let task_id = task.task_id;
-    TgDownloadPersistence::save_state(&DownloadSnapshot {
-        task: task.clone(),
-        records: Arc::default(),
-        last_scanned_message_id: None,
-        pending_scan_through: None,
-        history_scan: None,
-        pause_requested: false,
-    })
-    .await?;
-    DOWNLOAD_TASKS.lock().await.insert(
-        task_id,
-        DownloadTaskState {
-            resources: Arc::default(),
-            write_lock: Arc::default(),
-            download_cancel: Default::default(),
-            task: task.clone(),
-            created_instant: chrono::DateTime::parse_from_rfc3339(&task.created_at).ok(),
-            record_version: Default::default(),
-            active_downloads: Default::default(),
-            record_positions: HashMap::new(),
-            records: Arc::default(),
-            next_record_id: 1,
-            running: false,
-            pause_requested: false,
-            last_scanned_message_id: None,
-            pending_scan_through: None,
-            history_scan: None,
-        },
-    );
+    CHECKPOINTS.create(&task).await?;
     ensure_task_worker();
     schedule_task(task_id);
     Ok(task)
 }
 
 pub(super) async fn delete(task_id: i64) -> Result<()> {
-    let _guard = lock_task(task_id).await?;
-    {
-        let tasks = DOWNLOAD_TASKS.lock().await;
-        let state = tasks
-            .get(&task_id)
-            .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-        if state.running {
-            return Err(Error::bad_request(
-                "任务正在运行，请先暂停并等待任务停止后再删除",
-            ));
-        }
-    }
-    // Admission takes this same lock, so the worker cannot start while the
-    // delete is pending. A failed delete leaves the in-memory task intact.
-    TgDownloadPersistence::delete_state(task_id).await?;
-    DOWNLOAD_TASKS.lock().await.remove(&task_id);
-    Ok(())
+    CHECKPOINTS.delete(task_id).await
 }
 
-pub(super) async fn change_pause(task_id: i64, pause: bool) -> Result<TgDownloadTask> {
-    let _guard = lock_task(task_id).await?;
-    let snapshot = {
-        let tasks = DOWNLOAD_TASKS.lock().await;
-        let state = tasks
-            .get(&task_id)
-            .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-        pause_transition(state, pause)?
-    };
-    // A failed resume must never expose pending to the periodic worker. Only
-    // merge the control fields, since an in-flight download may have finished.
-    TgDownloadPersistence::save_state(&snapshot).await?;
-    let mut tasks = DOWNLOAD_TASKS.lock().await;
-    let state = tasks
-        .get_mut(&task_id)
-        .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-    state.pause_requested = pause;
-    if pause {
-        state.download_cancel.cancel();
-    } else {
-        state.download_cancel = CancellationToken::new();
-    }
-    state.task.status = snapshot.task.status;
-    state.task.error = None;
-    Ok(state.task.clone())
+pub(super) async fn pause(task_id: i64) -> Result<TgDownloadTask> {
+    CHECKPOINTS.control(task_id, true).await
 }
 
 pub(super) async fn resume(task_id: i64) -> Result<TgDownloadTask> {
-    let task = change_pause(task_id, false).await?;
+    let task = CHECKPOINTS.control(task_id, false).await?;
     schedule_task(task_id);
     Ok(task)
 }

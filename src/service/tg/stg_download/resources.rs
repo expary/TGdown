@@ -1,5 +1,5 @@
 //! Resource counts are independent of the task's scan window and cursor.
-use super::{registry::DOWNLOAD_TASKS, source::peer_ref};
+use super::{registry, source::peer_ref};
 use crate::common::error::{Error, Result};
 use crate::common::ser::i64_to_string;
 use crate::model::tg::args::atg_download::TgDownloadTask;
@@ -409,19 +409,11 @@ async fn titles(task: &TgDownloadTask) -> (Option<String>, Option<String>) {
 }
 
 pub(super) async fn overview(arg: ResourceQuery) -> Result<GroupOverview> {
-    let snapshot = DOWNLOAD_TASKS
-        .lock()
+    let (task, cache) = registry::read(arg.task_id, |s| (s.task.clone(), s.resources.clone()))
         .await
-        .get(&arg.task_id)
-        .map(|state| (state.task.clone(), state.resources.clone()));
-    match snapshot {
-        Some((task, cache)) => {
-            let (titles, data) =
-                tokio::join!(titles(&task), cache.get(arg.refresh, inspect(&task)));
-            Ok(data.overview(titles))
-        }
-        None => Err(Error::not_found("任务不存在")),
-    }
+        .map_err(|_| Error::not_found("任务不存在"))?;
+    let (titles, data) = tokio::join!(titles(&task), cache.get(arg.refresh, inspect(&task)));
+    Ok(data.overview(titles))
 }
 
 #[cfg(test)]
@@ -709,7 +701,7 @@ mod tests {
                 }
             })
             .await;
-        DOWNLOAD_TASKS.lock().await.insert(task_id, state);
+        registry::test_tasks().await.insert(task_id, state);
         let response = task_resources(VQuery(ResourceQuery {
             task_id,
             refresh: false,
@@ -734,7 +726,7 @@ mod tests {
         .unwrap();
         let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(list["data"]["list"][0]["forwarded_count"], 1);
-        let removed = DOWNLOAD_TASKS.lock().await.remove(&task_id).unwrap();
+        let removed = registry::test_tasks().await.remove(&task_id).unwrap();
         assert_eq!(removed.last_scanned_message_id, Some(21));
         assert_eq!(removed.records.len(), 2);
         assert!(removed.pause_requested);

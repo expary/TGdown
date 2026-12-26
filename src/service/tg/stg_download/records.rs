@@ -152,6 +152,7 @@ fn skip_own_forwards(state: &DownloadTaskState, items: &mut Vec<TgMediaItem>) {
 
 // Freeze the whole selection before starting transfers. A fresh newest-first
 // query on resume could displace an unfinished item or split its album.
+#[cfg(test)]
 pub(super) fn stage_downloads(
     state: &mut DownloadTaskState,
     items: Vec<TgMediaItem>,
@@ -161,12 +162,31 @@ pub(super) fn stage_downloads(
     stage_page(state, items, scanned_through, via_upload, None)
 }
 
+#[cfg(test)]
 pub(super) fn stage_page(
+    state: &mut DownloadTaskState,
+    items: Vec<TgMediaItem>,
+    scanned_through: Option<i32>,
+    via_upload: bool,
+    before: Option<i32>,
+) -> Result<Vec<usize>> {
+    stage_page_at(
+        state,
+        items,
+        scanned_through,
+        via_upload,
+        before,
+        "2026-01-01T00:00:00Z",
+    )
+}
+
+pub(super) fn stage_page_at(
     state: &mut DownloadTaskState,
     mut items: Vec<TgMediaItem>,
     scanned_through: Option<i32>,
     via_upload: bool,
     before: Option<i32>,
+    created_at: &str,
 ) -> Result<Vec<usize>> {
     let old = state.history_scan;
     let start = state
@@ -191,7 +211,6 @@ pub(super) fn stage_page(
         let through =
             scanned_through.ok_or_else(|| Error::Message("扫描结果缺少消息游标".into()))?;
         state.pending_scan_through = Some(through);
-        let created_at = chrono::Local::now().to_rfc3339();
         let records = state.record_version.edit(&mut state.records);
         records.reserve(items.len());
         for item in items {
@@ -235,7 +254,7 @@ pub(super) fn stage_page(
                 status: "pending".into(),
                 error: None,
                 deduplicated: false,
-                created_at: created_at.clone(),
+                created_at: created_at.into(),
             });
         }
     }
@@ -296,4 +315,78 @@ pub(super) fn finish_current_download(state: &mut DownloadTaskState, position: u
         .and_then(|&pos| state.records.get(pos));
     state.task.current_message_id = active.map(|record| record.message_id);
     state.task.current_file_name = active.map(|record| record.original_file_name.clone());
+}
+
+pub(super) fn start_download(
+    state: &mut DownloadTaskState,
+    position: usize,
+) -> Result<Option<(TgDownloadRecord, tokio_util::sync::CancellationToken)>> {
+    if state.pause_requested || !state.running {
+        return Ok(None);
+    }
+    let record = state
+        .record_version
+        .edit(&mut state.records)
+        .get_mut(position)
+        .ok_or_else(|| Error::not_found("下载记录不存在"))?;
+    state.active_downloads.insert(position);
+    record.status = "downloading".into();
+    record.error = None;
+    state.task.current_message_id = Some(record.message_id);
+    state.task.current_file_name = Some(record.original_file_name.clone());
+    Ok(Some((record.clone(), state.download_cancel.clone())))
+}
+
+pub(super) enum DownloadOutcome<'a> {
+    Cached {
+        path: String,
+        size: u64,
+    },
+    Downloaded {
+        item: &'a TgMediaItem,
+        size: Option<u64>,
+    },
+    Paused,
+    Failed(String),
+}
+
+pub(super) fn end_download(
+    state: &mut DownloadTaskState,
+    position: usize,
+    expected: &TgDownloadRecord,
+    outcome: DownloadOutcome<'_>,
+) -> Result<()> {
+    let record = state
+        .record_version
+        .edit(&mut state.records)
+        .get_mut(position)
+        .filter(|r| r.record_id == expected.record_id && r.message_id == expected.message_id)
+        .ok_or_else(|| Error::Message("下载结果与冻结记录不匹配".into()))?;
+    match outcome {
+        DownloadOutcome::Cached { path, size } => {
+            record.status = "skipped".into();
+            record.deduplicated = true;
+            record.size = Some(size);
+            record.local_path = Some(path);
+            state.task.deduplicated_count += 1;
+        }
+        DownloadOutcome::Downloaded { item, size } => {
+            record.status = "downloaded".into();
+            record.source_media = item.source_media;
+            record.local_path = Some(item.file_name.clone());
+            record.file_name = std::path::Path::new(&item.file_name)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.file_name.clone());
+            record.size = size;
+            state.task.downloaded_count += 1;
+        }
+        DownloadOutcome::Paused => record.status = "pending".into(),
+        DownloadOutcome::Failed(error) => {
+            record.status = "failed".into();
+            record.error = Some(error);
+        }
+    }
+    finish_current_download(state, position);
+    Ok(())
 }

@@ -1,8 +1,8 @@
 //! Manual and scheduled file I/O. Drain admitted transfers before returning an error.
 
-use super::checkpoint::persist_task;
-use super::records::finish_current_download;
-use super::registry::{is_running, lock_task, DOWNLOAD_TASKS};
+use super::checkpoint::CHECKPOINTS;
+use super::records::{self, DownloadOutcome};
+use super::registry::{self, is_running, lock_task};
 use super::scanning::normalized_order;
 use super::source::{check_download_source, ensure_message_peer, media_info, peer_ref};
 use super::video_cover;
@@ -412,21 +412,10 @@ async fn download_task_item(
     position: usize,
 ) -> Result<()> {
     let task_id = task.task_id;
-    let (expected, cancel) = {
-        let mut tasks = DOWNLOAD_TASKS.lock().await;
-        let state = tasks
-            .get_mut(&task_id)
-            .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-        if state.pause_requested {
-            return Ok(());
-        }
-        let record = &mut state.record_version.edit(&mut state.records)[position];
-        state.active_downloads.insert(position);
-        record.status = "downloading".into();
-        record.error = None;
-        state.task.current_message_id = Some(record.message_id);
-        state.task.current_file_name = Some(record.original_file_name.clone());
-        (record.clone(), state.download_cancel.clone())
+    let Some((expected, cancel)) =
+        registry::update(task_id, |s| records::start_download(s, position)).await?
+    else {
+        return Ok(());
     };
     let output_path = record_path(base, &expected);
     let cached = if expected.forward_via_upload {
@@ -438,25 +427,15 @@ async fn download_task_item(
             .filter(|meta| complete_metadata(meta, expected.size))
     };
     if let Some(cached) = cached {
-        {
-            let mut tasks = DOWNLOAD_TASKS.lock().await;
-            if let Some(state) = tasks.get_mut(&task_id) {
-                if let Some(record) = state
-                    .record_version
-                    .edit(&mut state.records)
-                    .get_mut(position)
-                {
-                    record.status = "skipped".into();
-                    record.deduplicated = true;
-                    record.size = Some(cached.len());
-                    record.local_path = Some(output_path.to_string_lossy().into_owned());
-                }
-                state.task.deduplicated_count += 1;
-                finish_current_download(state, position);
-            }
-        }
-        persist_task(task_id).await?;
-        return Ok(());
+        let outcome = DownloadOutcome::Cached {
+            path: output_path.to_string_lossy().into_owned(),
+            size: cached.len(),
+        };
+        registry::update(task_id, |s| {
+            records::end_download(s, position, &expected, outcome)
+        })
+        .await?;
+        return CHECKPOINTS.progress(task_id).await;
     }
     let download_result = download_impl(
         TgMediaDownload {
@@ -481,39 +460,19 @@ async fn download_task_item(
             .or(result.size),
         _ => None,
     };
-    {
-        let mut tasks = DOWNLOAD_TASKS.lock().await;
-        if let Some(state) = tasks.get_mut(&task_id) {
-            if let Some(record) = state
-                .record_version
-                .edit(&mut state.records)
-                .get_mut(position)
-            {
-                match &download_result {
-                    Ok(Some(result)) => {
-                        record.status = "downloaded".into();
-                        record.source_media = result.source_media;
-                        record.local_path = Some(result.file_name.clone());
-                        record.file_name = PathBuf::from(&result.file_name)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| result.file_name.clone());
-                        record.size = actual_size;
-                    }
-                    Ok(None) => record.status = "pending".into(),
-                    Err(error) => {
-                        record.status = "failed".into();
-                        record.error = Some(error.to_string());
-                    }
-                }
-            }
-            finish_current_download(state, position);
-            if matches!(download_result, Ok(Some(_))) {
-                state.task.downloaded_count += 1;
-            }
-        }
-    }
-    persist_task(task_id).await?;
+    let outcome = match &download_result {
+        Ok(Some(item)) => DownloadOutcome::Downloaded {
+            item,
+            size: actual_size,
+        },
+        Ok(None) => DownloadOutcome::Paused,
+        Err(error) => DownloadOutcome::Failed(error.to_string()),
+    };
+    registry::update(task_id, |s| {
+        records::end_download(s, position, &expected, outcome)
+    })
+    .await?;
+    CHECKPOINTS.progress(task_id).await?;
     download_result?;
     Ok(())
 }

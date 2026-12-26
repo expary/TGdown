@@ -1,16 +1,16 @@
 //! Plan and deliver one batch at a time. Require durable receipts before file cleanup.
 
+use super::checkpoint::{Checkpoints, SnapshotStore, CHECKPOINTS};
 use super::fetch::download_positions;
 use super::forward;
 use super::records::{
-    has_cleanup_receipt, merge_batch, needs_batch, pending_forward_download, record_failure,
-    transfer_pending,
+    has_cleanup_receipt, needs_batch, pending_forward_download, record_failure, transfer_pending,
 };
-use super::registry::{is_running, lock_task, task_snapshot, DOWNLOAD_TASKS};
+use super::registry::{self, is_running, task_snapshot};
 use super::state::INCOMPLETE_DELIVERY;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
-use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
+use crate::model::tg::download_persistence::DownloadSnapshot;
 use crate::service::tg::media_files::{cleanup_enabled, owned_paths, verified_source};
 use crate::service::tg::media_pipeline;
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary, Journal};
@@ -150,58 +150,25 @@ pub(super) async fn cleanup_batch(
     Ok(())
 }
 
-struct TaskJournal(i64);
+pub(super) struct TaskJournal<'a, S> {
+    pub(super) task_id: i64,
+    pub(super) checkpoints: &'a Checkpoints<S>,
+}
 
-impl Journal for TaskJournal {
+impl<S: SnapshotStore> Journal for TaskJournal<'_, S> {
     async fn begin(&self, batch: &[TgDownloadRecord], ids: &[i32], interval: u16) -> Result<bool> {
-        // A long configured interval must not block a pause for up to an hour.
+        // A long rate-limit delay must not prevent a pause.
         for _ in 0..interval {
-            if !is_running(self.0).await {
+            if !is_running(self.task_id).await {
                 return Ok(false);
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        let _guard = lock_task(self.0).await?;
-        let snapshot = {
-            let mut tasks = DOWNLOAD_TASKS.lock().await;
-            let state = tasks
-                .get_mut(&self.0)
-                .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-            if state.pause_requested || !state.running {
-                return Ok(false);
-            }
-            merge_batch(state, batch, ids)?;
-            state.snapshot()
-        };
-        if let Err(error) = TgDownloadPersistence::save_state(&snapshot).await {
-            // The per-task write guard is still held, and no send was permitted.
-            if let Some(state) = DOWNLOAD_TASKS.lock().await.get_mut(&self.0) {
-                merge_batch(state, batch, &[])?;
-            }
-            return Err(Error::Message(format!(
-                "无法保存发送前状态，已阻止发送: {error}"
-            )));
-        }
-        Ok(true)
+        self.checkpoints.before_send(self.task_id, batch, ids).await
     }
 
     async fn confirm(&self, batch: &[TgDownloadRecord]) -> Result<()> {
-        let _guard = lock_task(self.0).await?;
-        let snapshot = {
-            let mut tasks = DOWNLOAD_TASKS.lock().await;
-            let state = tasks
-                .get_mut(&self.0)
-                .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-            merge_batch(state, batch, &[])?;
-            state.snapshot()
-        };
-        TgDownloadPersistence::save_state(&snapshot)
-            .await
-            .map_err(|e| {
-                Error::Message(format!(
-                    "保存媒体处理或发送回执失败，已停止，请先核对目标群组: {e}"
-                ))
-            })
+        self.checkpoints.confirm(self.task_id, batch).await
     }
 }
 
@@ -268,7 +235,10 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
         None => plan_batches(task, &snapshot.records),
     };
     drop(snapshot);
-    let journal = TaskJournal(id);
+    let journal = TaskJournal {
+        task_id: id,
+        checkpoints: &CHECKPOINTS,
+    };
     for mut plan in batches {
         if !is_running(id).await {
             break;
@@ -278,15 +248,12 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
         if !plan.downloads.is_empty() {
             download_positions(task, std::mem::take(&mut plan.downloads)).await?;
         }
-        let mut batch = {
-            let tasks = DOWNLOAD_TASKS.lock().await;
-            let state = tasks
-                .get(&id)
-                .ok_or_else(|| Error::not_found("下载任务不存在"))?;
-            if state.pause_requested || !state.running {
-                break;
-            }
-            plan.records(&state.records)
+        let Some(mut batch) = registry::read(id, |s| {
+            (s.running && !s.pause_requested).then(|| plan.records(&s.records))
+        })
+        .await?
+        else {
+            break;
         };
         if let Some(through) = validate_through {
             let current = task.clone();
@@ -319,9 +286,11 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
             Ok(false) => break,
             Ok(true) => cleanup_batch(task, &mut batch, &journal).await?,
             Err(error) => {
-                if let Some(state) = DOWNLOAD_TASKS.lock().await.get_mut(&id) {
-                    record_failure(state, &batch, &error);
-                }
+                registry::update(id, |s| {
+                    record_failure(s, &batch, &error);
+                    Ok(())
+                })
+                .await?;
                 return Err(error.error);
             }
         }
