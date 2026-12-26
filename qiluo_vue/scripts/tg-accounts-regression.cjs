@@ -487,6 +487,26 @@ async function test(name, run) {
     assert.equal(saved[1].password, '')
     h.destroy()
   })
+  await test('group refresh follows continuation pages before replacing the selector', async () => {
+    const file = fs.readFileSync(path.join(root, 'src/api/tglogin/index.ts'), 'utf8')
+    const { outputText } = ts.transpileModule(file, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+    })
+    const api = {}
+    const calls = []
+    const responses = [{ continuation: 'next' }, [{ peer_id: '-42' }], [], { continuation: 'n' }, { continuation: 'n' }]
+    const get = async ({ params }) => {
+      calls.push(params)
+      return { data: responses.shift() }
+    }
+    new Function('exports', 'require', outputText)(api, () => ({ default: { get } }))
+    const result = await api.GetTgGroups({ id: '7', refresh: true })
+    assert.deepEqual(result.data, [{ peer_id: '-42' }])
+    assert.equal(calls[1].continuation, 'next')
+    assert.equal(calls[1].id, '7')
+    assert.deepEqual((await api.GetTgGroups({ id: '7' })).data, [])
+    await assert.rejects(api.GetTgGroups({ id: '7' }), /群组同步未完成/)
+  })
   if (process.env.TG_AUDIT_REPORT)
     fs.writeFileSync(
       process.env.TG_AUDIT_REPORT,
