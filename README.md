@@ -6,7 +6,7 @@ TGdown is a Rust and Vue 3 dashboard for Telegram accounts, bots, media download
 
 ## Build and run locally
 
-Use Rust, pkg-config, system SQLite development libraries, Node.js 22 and pnpm 8.15.9. Install FFmpeg and ffprobe for video processing. Run these commands at the repository root.
+Use Rust, pkg-config, system SQLite development libraries, Node.js 22.12 or later and pnpm 8.15.9. Install FFmpeg and ffprobe for video processing. Run these commands at the repository root.
 
 ~~~sh
 mkdir -p data/web data/static data/upload data/log

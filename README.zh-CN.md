@@ -6,7 +6,7 @@ TGdown 使用 Rust 和 Vue 3 管理 Telegram 账号、机器人、媒体下载�
 
 ## 本地运行
 
-准备 Rust、系统 SQLite 开发库、pkg-config、Node.js 22 和 pnpm 8.15.9。需要处理视频时安装 FFmpeg 和 ffprobe。以下命令从仓库根目录执行。
+准备 Rust、系统 SQLite 开发库、pkg-config、Node.js 22.12 或更高版本，以及 pnpm 8.15.9。需要处理视频时安装 FFmpeg 和 ffprobe。以下命令从仓库根目录执行。
 
 ~~~sh
 mkdir -p data/web data/static data/upload data/log

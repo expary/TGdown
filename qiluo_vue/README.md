@@ -4,7 +4,7 @@ This Vue 3 + TypeScript + Vite client uses the Rust API in this repository. Sign
 
 ## Local development
 
-Use Node.js 18+ and pnpm 8.1+ as declared in [package.json](package.json). From this directory:
+Use Node.js 22.12 or later and pnpm 8.15.9. The [package manifest](package.json) pins pnpm and declares the runtime needed by Commitlint. Run the following commands in this directory.
 
 ```bash
 pnpm install --frozen-lockfile
