@@ -65,8 +65,10 @@ export interface TgDownloadTask {
   status: string
   error?: string | null
   created_at: string
+  target_chat_id?: string | null
   target_count?: number
   downloaded_count?: number
+  forwarded_count?: number
   deduplicated_count?: number
   current_message_id?: number | null
   current_file_name?: string | null
