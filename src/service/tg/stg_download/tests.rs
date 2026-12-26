@@ -1510,7 +1510,7 @@ async fn sqlite_worker_resumes_frozen_files_across_failed_cursor_commit() {
         super::task_snapshot(id).await.unwrap().task.status,
         "paused"
     );
-    super::change_pause(id, false).await.unwrap();
+    super::commands::change_pause(id, false).await.unwrap();
     db.execute_unprepared(
         r#"CREATE TRIGGER stop_cursor BEFORE UPDATE ON tg_download_task_state
         WHEN instr(NEW.snapshot_json, '"status":"monitoring"') > 0
@@ -1567,7 +1567,7 @@ async fn sqlite_worker_resumes_frozen_files_across_failed_cursor_commit() {
         assert!(blocked.task.error.as_deref().unwrap().contains("21"));
         assert_eq!(std::fs::read(&other).unwrap(), b"edit");
         std::fs::write(&missing, bytes).unwrap();
-        super::change_pause(id, false).await.unwrap();
+        super::commands::change_pause(id, false).await.unwrap();
     }
     scheduler
         .schedule(id, super::run_task_once)
@@ -1581,7 +1581,7 @@ async fn sqlite_worker_resumes_frozen_files_across_failed_cursor_commit() {
     assert_eq!(finished.task.target_count, 2);
     assert_eq!(finished.task.deduplicated_count, 2);
     assert_eq!(finished.records.len(), 2);
-    super::delete_task_impl(id).await.unwrap();
+    super::commands::delete(id).await.unwrap();
     assert!(Storage::load_all().await.unwrap().is_empty());
     for record in finished.records.iter() {
         let path = record.local_path.as_ref().unwrap();

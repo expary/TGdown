@@ -2667,9 +2667,11 @@ mod delivery_tests {
             Ok(())
         }));
         ready.await.unwrap();
-        let response = crate::service::tg::stg_download::list_tasks()
-            .await
-            .into_response();
+        let response = crate::service::tg::stg_download::task_list(
+            crate::common::validatedquery::VQuery(Default::default()),
+        )
+        .await
+        .into_response();
         assert!(response.status().is_success());
         resume.send(()).unwrap();
         job.await.unwrap().unwrap();

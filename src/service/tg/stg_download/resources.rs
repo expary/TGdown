@@ -340,7 +340,7 @@ pub struct ResourceQuery {
 }
 
 #[derive(Serialize)]
-struct GroupOverview {
+pub(super) struct GroupOverview {
     source_title: Option<String>,
     target_title: Option<String>,
     // Compatibility: destination for publishing tasks, source for local downloads.
@@ -407,21 +407,20 @@ async fn titles(task: &TgDownloadTask) -> (Option<String>, Option<String>) {
     (from, to)
 }
 
-pub async fn task_resources(VQuery(arg): VQuery<ResourceQuery>) -> impl IntoResponse {
+pub(super) async fn overview(arg: ResourceQuery) -> Result<GroupOverview> {
     let snapshot = DOWNLOAD_TASKS
         .lock()
         .await
         .get(&arg.task_id)
         .map(|state| (state.task.clone(), state.resources.clone()));
-    let result: Result<GroupOverview> = match snapshot {
+    match snapshot {
         Some((task, cache)) => {
             let (titles, data) =
                 tokio::join!(titles(&task), cache.get(arg.refresh, inspect(&task)));
             Ok(data.overview(titles))
         }
         None => Err(Error::not_found("任务不存在")),
-    };
-    ApiResponse::from_result(result)
+    }
 }
 
 #[cfg(test)]
@@ -639,7 +638,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "run alone with lowmem and TGDOWN_DATABASE_URL=sqlite::memory:"]
     async fn overview_uses_the_correct_account_and_keeps_task_state() {
-        use super::super::{list_tasks, restore_snapshot, DownloadSnapshot};
+        use super::super::{restore_snapshot, task_list, task_resources, DownloadSnapshot};
         use crate::service::tg::test_fixtures::download_record;
         use axum::body::to_bytes;
         use sea_orm::ConnectionTrait;
@@ -722,9 +721,15 @@ mod tests {
             body["data"],
             serde_json::json!({"source_title":"来源群","target_title":"发布频道","source_counts":{"photos":90,"videos":80,"documents":2,"inexact":true},"source_protected":false,"target_protected":true,"target_read_only":false,"sender_can_reference_source":null,"source_error":null,"target_error":null,"checked_at":12,"counts":{"photos":9,"videos":6,"documents":5,"inexact":false}})
         );
-        let bytes = to_bytes(list_tasks().await.into_response().into_body(), 16384)
-            .await
-            .unwrap();
+        let bytes = to_bytes(
+            task_list(VQuery(Default::default()))
+                .await
+                .into_response()
+                .into_body(),
+            16384,
+        )
+        .await
+        .unwrap();
         let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(list["data"]["list"][0]["forwarded_count"], 1);
         let removed = DOWNLOAD_TASKS.lock().await.remove(&task_id).unwrap();

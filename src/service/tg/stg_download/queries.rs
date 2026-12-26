@@ -1,8 +1,9 @@
 //! Projections for the download page, analysis page and paged workplace.
 //! Keep transfer lookups and receipt counting out of the registry guard.
 use super::{transfer, DownloadTaskState, DOWNLOAD_TASKS};
+use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::*;
-use crate::service::prelude::{ApiResponse, IntoResponse, Serialize, VQuery};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -153,7 +154,7 @@ impl SummaryRow {
 }
 
 #[derive(Serialize)]
-struct Summary {
+pub(super) struct Summary {
     total: usize,
     counts: HashMap<String, usize>,
     page: usize,
@@ -235,15 +236,23 @@ impl Selection {
     }
 }
 
-pub async fn task_list(VQuery(query): VQuery<TgTaskListQuery>) -> impl IntoResponse {
-    if query.view == TaskView::Full {
-        return list_tasks().await.into_response();
-    }
-    let selection = Selection::capture(&*DOWNLOAD_TASKS.lock().await, query);
-    ApiResponse::ok(selection.finish())
+pub(super) async fn detail(task_id: i64) -> Result<TgDownloadTaskDetail> {
+    let (mut task, records) = DOWNLOAD_TASKS
+        .lock()
+        .await
+        .get(&task_id)
+        .map(|state| (state.task_view(), state.records.clone()))
+        .ok_or_else(|| Error::not_found("下载任务不存在"))?;
+    task.transfer_progress = transfer::progress(task_id);
+    Ok(TgDownloadTaskDetail { task, records })
 }
 
-pub async fn list_tasks() -> impl IntoResponse {
+pub(super) async fn summary(query: TgTaskListQuery) -> Summary {
+    let selection = Selection::capture(&*DOWNLOAD_TASKS.lock().await, query);
+    selection.finish()
+}
+
+pub(super) async fn list_tasks() -> TgDownloadTaskList {
     let snapshots = {
         let tasks = DOWNLOAD_TASKS.lock().await;
         let mut states = tasks.values().collect::<Vec<_>>();
@@ -262,12 +271,13 @@ pub async fn list_tasks() -> impl IntoResponse {
             listed_task(task, || receipts.read())
         })
         .collect();
-    ApiResponse::ok(TgDownloadTaskList { list })
+    TgDownloadTaskList { list }
 }
 #[cfg(test)]
 mod tests {
-    use super::super::tests::running_state;
+    use super::super::{task_list, tests::running_state};
     use super::*;
+    use crate::service::prelude::{IntoResponse, VQuery};
     use crate::service::tg::test_fixtures::download_record;
     fn sample(id: i64, time: &str, status: &str) -> DownloadTaskState {
         let mut s = running_state();
