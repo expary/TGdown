@@ -3,7 +3,7 @@
 use super::registry::{self, DownloadTaskState};
 use super::runner;
 use super::source::check_monitor_destinations;
-use super::state::{seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
+use super::state::{completed_summary, seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
 use crate::common::error::Result;
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
@@ -88,7 +88,7 @@ pub(super) fn restore_status(
     }
 }
 
-pub(super) fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
+pub(super) fn normalize_snapshot(snapshot: DownloadSnapshot) -> DownloadSnapshot {
     let mut task = snapshot.task;
     // Older versions rejected noforwards before scanning any files. Keep the
     // failed task stopped and let its owner explicitly retry with the new route.
@@ -156,22 +156,35 @@ pub(super) fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState 
         // Older versions left a successful empty initial scan uninitialized.
         last_scanned_message_id = seed_cursor(last_scanned_message_id);
     }
-    DownloadTaskState::from_snapshot(DownloadSnapshot {
+    DownloadSnapshot {
         task,
         records: Arc::new(records),
         last_scanned_message_id,
         ..snapshot
-    })
+    }
+}
+
+pub(super) fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
+    let mut snapshot = normalize_snapshot(snapshot);
+    if let Some(summary) = completed_summary(&snapshot) {
+        // Avoid building a transient message index just to throw it away.
+        snapshot.records = Arc::default();
+        let mut archived = DownloadTaskState::from_snapshot(snapshot);
+        archived.archive(summary);
+        return archived;
+    }
+    DownloadTaskState::from_snapshot(snapshot)
 }
 
 pub async fn restore_tasks() -> Result<()> {
-    let snapshots = TgDownloadPersistence::load_all().await?;
-    if snapshots.is_empty() {
+    let loaded = TgDownloadPersistence::visit_saved(|snapshot| async move {
+        // Normalize one task at a time before registration. No DB connection or
+        // registry guard is held while rebuilding indexes and counting receipts.
+        registry::register(restore_snapshot(snapshot)).await
+    })
+    .await?;
+    if loaded == 0 {
         return Ok(());
-    }
-    for snapshot in snapshots {
-        // Legacy normalization and rebuilding indexes must not hold the registry.
-        registry::register(restore_snapshot(snapshot)).await?;
     }
     runner::ensure_task_worker();
     runner::schedule_ready().await;

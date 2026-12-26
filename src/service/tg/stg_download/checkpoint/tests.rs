@@ -450,3 +450,55 @@ async fn cursor_requires_both_verification_and_a_successful_commit_reply() {
         remove(id).await;
     }
 }
+
+#[tokio::test]
+async fn only_a_confirmed_one_shot_completion_releases_the_record_index() {
+    for (id, fault) in [
+        (-21041, None),
+        (-21042, Some(Fault::Reject)),
+        (-21043, Some(Fault::LoseReply)),
+    ] {
+        let cp = Checkpoints(Store::default());
+        let mut s = running_state();
+        s.task.monitor = false;
+        s.task.rules.publish_mode = "forward".into();
+        s.records = Arc::new(vec![download_record(16, None, "video", vec![501])]);
+        s.record_positions.insert(16, 0);
+        s.pending_scan_through = Some(25);
+        insert(id, s).await;
+        cp.progress(id).await.unwrap();
+        if let Some(fault) = fault {
+            cp.0.fail(Write::Finish, fault);
+        }
+        let result = cp.finish(id, Ok(Some(25)), false, |_, _| Ok(())).await;
+        assert_eq!(result.is_ok(), fault.is_none());
+        registry::read(id, |s| {
+            assert!(!s.running);
+            if fault.is_none() {
+                assert_eq!(s.task.status, "completed");
+                assert!(s.records.is_empty() && s.record_positions.is_empty());
+                let summary = s.archived.unwrap();
+                assert_eq!(summary.record_count, 1);
+                assert_eq!(summary.receipts.confirmed, 1);
+                assert!(s.writable_snapshot().is_err());
+            } else {
+                assert_eq!(s.task.status, "error");
+                assert!(s.archived.is_none());
+                assert_eq!(
+                    s.records[s.record_positions[&16]].published_message_ids,
+                    [501]
+                );
+                assert_eq!(s.last_scanned_message_id, Some(15));
+            }
+        })
+        .await
+        .unwrap();
+        if fault.is_none() {
+            assert!(cp.progress(id).await.is_err());
+            assert!(cp.control(id, false).await.is_err());
+            assert_eq!(cp.0.attempts(), [Write::Progress, Write::Finish]);
+        }
+        assert_eq!(cp.0.durable().records[0].published_message_ids, [501]);
+        remove(id).await;
+    }
+}

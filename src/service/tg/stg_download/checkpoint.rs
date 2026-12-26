@@ -47,7 +47,9 @@ pub(super) static CHECKPOINTS: Checkpoints<TgDownloadPersistence> =
 impl<S: SnapshotStore> Checkpoints<S> {
     pub(super) async fn create(&self, task: &TgDownloadTask) -> Result<()> {
         let state = DownloadTaskState::new(task.clone());
-        self.0.save(Write::Create, &state.snapshot()).await?;
+        self.0
+            .save(Write::Create, &state.writable_snapshot()?)
+            .await?;
         registry::register(state).await
     }
 
@@ -92,7 +94,9 @@ impl<S: SnapshotStore> Checkpoints<S> {
                 if before.is_some() {
                     return Ok(None);
                 }
-                let snapshot = (new_selection || !positions.is_empty()).then(|| state.snapshot());
+                let snapshot = (new_selection || !positions.is_empty())
+                    .then(|| state.writable_snapshot())
+                    .transpose()?;
                 Ok(Some((positions, snapshot)))
             })
             .await?
@@ -124,7 +128,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
                     return Ok(None);
                 }
                 merge_batch(state, batch, ids)?;
-                Ok(Some(state.snapshot()))
+                Ok(Some(state.writable_snapshot()?))
             })
             .await?
         else {
@@ -147,7 +151,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
         let snapshot = writer
             .update(|s| {
                 merge_batch(s, batch, &[])?;
-                Ok(s.snapshot())
+                s.writable_snapshot()
             })
             .await?;
         // Telegram may have committed. Never discard an in-memory receipt,
@@ -182,13 +186,19 @@ impl<S: SnapshotStore> Checkpoints<S> {
         };
         let candidate = state::end_snapshot(snapshot, result, seeding);
         let saved = self.0.save(Write::Finish, &candidate).await;
+        // Count receipts outside the registry, after the final save is confirmed.
+        let archive = saved
+            .as_ref()
+            .ok()
+            .and_then(|_| state::completed_summary(&candidate));
         // Only a successful commit may publish a cursor and clear the frozen range.
-        writer
+        let retired = writer
             .update(|s| {
                 state::apply_completion(s, candidate, &saved);
-                Ok(())
+                Ok(archive.map(|summary| s.archive(summary)))
             })
             .await?;
+        drop(retired);
         saved
     }
 }

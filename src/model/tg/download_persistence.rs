@@ -5,6 +5,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, Transac
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod load;
 mod sqlite;
 
 /// An initial, newest-first scan in progress. Selected records are frozen but
@@ -398,74 +399,6 @@ impl TgDownloadPersistence {
         }
         tx.commit().await?;
         Ok(())
-    }
-
-    async fn read_json(db: &impl ConnectionTrait, task_id: i64, header: String) -> Result<Vec<u8>> {
-        if db.get_database_backend() != DbBackend::MySql
-            || !header.starts_with(r#"{"tgdown_parts":"#)
-        {
-            return Ok(header.into_bytes());
-        }
-        let manifest: SnapshotParts = serde_json::from_str(&header)?;
-        let rows = db.query_all_raw(Statement::from_sql_and_values(DbBackend::MySql,
-            "SELECT part_num, payload FROM tg_download_task_part WHERE task_id = ? ORDER BY part_num",
-            [task_id.into()],
-        )).await?;
-        if rows.is_empty() || rows.len() != manifest.tgdown_parts {
-            return Err(Error::Message("下载任务快照分段缺失".into()));
-        }
-        let mut bytes = Vec::new();
-        for (index, row) in rows.into_iter().enumerate() {
-            if row.try_get::<i32>("", "part_num")? != index as i32 {
-                return Err(Error::Message("下载任务快照分段序号错误".into()));
-            }
-            bytes.extend(row.try_get::<Vec<u8>>("", "payload")?);
-        }
-        if bytes.len() != manifest.bytes || hex::encode(Sha256::digest(&bytes)) != manifest.sha256 {
-            return Err(Error::Message("下载任务快照分段校验失败".into()));
-        }
-        Ok(bytes)
-    }
-
-    pub async fn load_all() -> Result<Vec<DownloadSnapshot>> {
-        let db = DB_WRITE().await;
-        Self::ensure_schema_on(db).await?;
-        Self::load_on(db).await
-    }
-
-    async fn load_on(db: &DatabaseConnection) -> Result<Vec<DownloadSnapshot>> {
-        let tx = db.begin().await?;
-        let rows = tx
-            .query_all_raw(Statement::from_string(
-                db.get_database_backend(),
-                "SELECT task_id, snapshot_json FROM tg_download_task_state ORDER BY updated_at ASC",
-            ))
-            .await?;
-        let mut snapshots = Vec::new();
-        for row in rows {
-            let task_id: i64 = row.try_get("", "task_id")?;
-            let snapshot: Result<DownloadSnapshot> = async {
-                let header: String = row.try_get("", "snapshot_json")?;
-                if db.get_database_backend() == DbBackend::Sqlite && sqlite::is_segmented(&header) {
-                    return sqlite::read(&tx, task_id, &header).await;
-                }
-                let bytes = Self::read_json(&tx, task_id, header).await?;
-                let snapshot: DownloadSnapshot = serde_json::from_slice(&bytes)?;
-                if snapshot.task.task_id != task_id {
-                    return Err(Error::Message("下载任务编号与快照不匹配".into()));
-                }
-                Ok(snapshot)
-            }
-            .await;
-            match snapshot {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => {
-                    tracing::error!(task_id, "无法恢复此 TG 任务，已保留原始记录: {error}")
-                }
-            }
-        }
-        tx.commit().await?;
-        Ok(snapshots)
     }
 
     pub async fn delete_state(task_id: i64) -> Result<()> {

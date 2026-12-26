@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ReceiptCounts {
     pub(super) confirmed: usize,
     pub(super) excluded: usize,
@@ -68,7 +68,15 @@ impl RecordVersion {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompletedSummary {
+    pub(super) record_count: usize,
+    pub(super) receipts: ReceiptCounts,
+}
+
 pub(super) struct DownloadTaskState {
+    // A completed one-shot task is read-only. Its records remain in storage.
+    pub(super) archived: Option<CompletedSummary>,
     pub(super) record_version: RecordVersion,
     pub(super) created_instant: Option<chrono::DateTime<chrono::FixedOffset>>,
     pub(super) resources: Arc<resources::ResourceCache>,
@@ -118,6 +126,7 @@ impl DownloadTaskState {
             next_record_id = next_record_id.max(record.record_id.saturating_add(1));
         }
         Self {
+            archived: None,
             resources: Arc::default(),
             write_lock: Arc::default(),
             download_cancel: Default::default(),
@@ -143,15 +152,33 @@ impl DownloadTaskState {
         }
     }
 
+    /// Retire the large allocations outside the registry guard after a successful save.
+    pub(super) fn archive(&mut self, summary: CompletedSummary) -> Arc<Vec<TgDownloadRecord>> {
+        self.archived = Some(summary);
+        self.record_version.counts = Arc::new(std::sync::OnceLock::from(summary.receipts));
+        self.record_positions = HashMap::new();
+        std::mem::take(&mut self.records)
+    }
+
+    #[cfg(test)]
     pub(super) fn snapshot(&self) -> DownloadSnapshot {
-        DownloadSnapshot {
+        self.writable_snapshot().unwrap()
+    }
+
+    pub(super) fn writable_snapshot(&self) -> Result<DownloadSnapshot> {
+        if self.archived.is_some() {
+            return Err(Error::Message(
+                "已完成任务仅保留摘要，不能覆盖历史记录".into(),
+            ));
+        }
+        Ok(DownloadSnapshot {
             task: self.task.clone(),
             records: self.records.clone(),
             last_scanned_message_id: self.last_scanned_message_id,
             pending_scan_through: self.pending_scan_through,
             history_scan: self.history_scan,
             pause_requested: self.pause_requested,
-        }
+        })
     }
 }
 
@@ -195,7 +222,7 @@ pub(super) async fn register(state: DownloadTaskState) -> Result<()> {
 }
 
 pub(super) async fn task_snapshot(id: i64) -> Result<DownloadSnapshot> {
-    read(id, DownloadTaskState::snapshot).await
+    read(id, DownloadTaskState::writable_snapshot).await?
 }
 
 pub(super) async fn is_running(id: i64) -> bool {

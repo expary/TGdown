@@ -88,7 +88,7 @@
 | --- | --- | --- |
 | [#26 锁内查找](https://github.com/expary/TGdown/issues/26) | 顺序完成 5,000 条，当前项均无匹配。按遍历长度推算 2,500 万次检查 | 只在活跃项中维护当前文件，顺序模式可直接清空。比较第二个任务查询和暂停的等待时间，检查乱序结束或命中缓存后的提示 |
 | [#27 SQLite 写入量](https://github.com/expary/TGdown/issues/27) | 5,000 条记录，每次只更新一条回执，连续 12 次。累计处理 37,315,602 字节 JSON，属于逻辑写入量 | [分段写入实测与回退](TG_LOWMEM.md#sqlite-分段快照与旧版回退)。任务头、记录变化和游标同事务，覆盖跨组失败、重试、缩短与异常行隔离 |
-| [#38 启动常驻记录](https://github.com/expary/TGdown/issues/38) | 20 个已完成任务，每个 5,000 条，空闲 RSS 较空库增加 72.1 MiB | 先分批装载压低峰值，再评估已完成任务只驻留摘要。可执行任务在调度前必须读全冻结记录、索引和回执 |
+| [#38 启动常驻记录](https://github.com/expary/TGdown/issues/38) | 20 个已完成任务，每个 5,000 条，空闲 RSS 较空库增加 72.1 MiB | [启动对照与复测](TG_LOWMEM.md#已完成任务的启动内存)。按页读取任务键，已完成的一次性任务保留真实统计。可执行任务在调度前读全冻结记录、索引和回执 |
 
 下表复用 #38 的隔离实测。开发构建、单核配额、900 MiB 内存上限、一个 Tokio 工作线程、临时 SQLite、仅回环网络。各档启动三次取中位数，就绪后 1.5 秒读取后端进程 `VmRSS` 和 `VmHWM`。测试没有登录 Telegram，没有测量真实上传或转码。
 
@@ -125,6 +125,7 @@ cargo test --locked -j 1 --lib -- --test-threads=1
 set -e
 for scenario in lowmem_profile_loads_one_pool_and_bounded_workers \
   sqlite_worker_resumes_frozen_files_across_failed_cursor_commit \
+  sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten \
   overview_uses_the_correct_account_and_keeps_task_state \
   media_pipeline:: profile_dashboard_queries \
   profile_monitor_snapshots profile_mysql_receipt_encoding

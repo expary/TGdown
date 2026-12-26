@@ -141,3 +141,95 @@ async fn profile_dashboard_queries() {
     }
     registry::test_tasks().await.clear();
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+#[ignore = "run alone with lowmem and TGDOWN_DATABASE_URL=sqlite::memory:"]
+async fn sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten() {
+    use super::super::{commands, restore_tasks, runner};
+    use sea_orm::ConnectionTrait;
+    let databases = &crate::config::APPCOFIG.databases;
+    assert!(databases.len() == 1 && databases[0].uri == "sqlite::memory:");
+    let db = crate::db::DB_WRITE().await;
+    assert_eq!(db.get_database_backend(), sea_orm::DbBackend::Sqlite);
+    assert!(TgDownloadPersistence::load_all().await.unwrap().is_empty());
+    let id = 38001;
+    let mut original = sample(id, "2026-01-01T01:10:00Z", "completed").snapshot();
+    original.task.monitor = false;
+    original.task.rules.publish_mode = "forward".into();
+    original.task.target_count = 65;
+    original.task.downloaded_count = 65;
+    original.records = Arc::new(
+        (1..=65)
+            .map(|n| download_record(n, None, "video", vec![n + 500]))
+            .collect(),
+    );
+    original.last_scanned_message_id = Some(65);
+    TgDownloadPersistence::save_state(&original).await.unwrap();
+    let mut paused = original.clone();
+    paused.task.task_id = id + 1;
+    paused.task.status = "paused".into();
+    paused.pause_requested = true;
+    paused.last_scanned_message_id = Some(15);
+    paused.pending_scan_through = Some(65);
+    TgDownloadPersistence::save_state(&paused).await.unwrap();
+    db.execute_unprepared(
+        "INSERT INTO tg_download_task_state (task_id,snapshot_json) VALUES (0,'broken')",
+    )
+    .await
+    .unwrap();
+    restore_tasks().await.unwrap();
+    assert!(runner::ready_ids().await.is_empty());
+    let list = list_tasks().await.list;
+    assert_eq!(list.len(), 2);
+    let item = list.iter().find(|item| item.task.task_id == id).unwrap();
+    assert_eq!(item.forwarded_count, Some(65));
+    assert_eq!(item.task.status, "completed");
+    let workplace = summary(TgTaskListQuery {
+        view: TaskView::Workplace,
+        page: Some(1),
+    })
+    .await;
+    assert_eq!(workplace.counts["completed"], 1);
+    assert_eq!(workplace.total, 2);
+    assert!(workplace.list.iter().all(|r| r.forwarded_count == Some(65)));
+    let frozen = registry::task_snapshot(id + 1).await.unwrap();
+    assert_eq!(frozen.records, original.records);
+    assert_eq!(frozen.pending_scan_through, Some(65));
+    assert_eq!(frozen.last_scanned_message_id, Some(15));
+    assert_eq!(
+        registry::read(id + 1, |s| s.record_positions[&65])
+            .await
+            .unwrap(),
+        64
+    );
+    for _ in 0..2 {
+        let full = detail(id).await.unwrap();
+        assert_eq!(full.records, original.records);
+        assert_eq!(full.task.record_version, item.task.record_version);
+        registry::read(id, |s| {
+            assert_eq!(s.archived.unwrap().record_count, 65);
+            assert!(s.records.is_empty() && s.record_positions.is_empty());
+            assert!(s.writable_snapshot().is_err());
+        })
+        .await
+        .unwrap();
+    }
+    assert!(commands::pause(id).await.is_err());
+    assert!(commands::resume(id).await.is_err());
+    assert_eq!(
+        TgDownloadPersistence::load_one(id).await.unwrap().records,
+        original.records
+    );
+    db.execute_unprepared("DELETE FROM tg_download_task_part WHERE task_id=38001 AND part_num=1")
+        .await
+        .unwrap();
+    assert!(detail(id).await.is_err());
+    assert_eq!(list_tasks().await.list.len(), 2);
+    commands::delete(id).await.unwrap();
+    assert!(detail(id).await.is_err());
+    assert!(TgDownloadPersistence::load_one(id).await.is_err());
+    assert_eq!(detail(id + 1).await.unwrap().records, original.records);
+    commands::delete(id + 1).await.unwrap();
+    assert!(list_tasks().await.list.is_empty());
+}

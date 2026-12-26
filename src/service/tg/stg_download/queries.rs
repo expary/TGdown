@@ -1,9 +1,12 @@
 //! Projections for the download page, analysis page and paged workplace.
 //! Keep transfer lookups and receipt counting out of the registry guard.
+use super::recovery::normalize_snapshot;
 use super::registry::{self, DownloadTaskState, ReceiptCounts};
 use super::resources;
+use super::state::completed_summary;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::*;
+use crate::model::tg::download_persistence::TgDownloadPersistence;
 use crate::service::tg::transfer;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -220,8 +223,30 @@ impl Selection {
 }
 
 pub(super) async fn detail(task_id: i64) -> Result<TgDownloadTaskDetail> {
-    let (mut task, records) =
-        registry::read(task_id, |s| (s.task_view(), s.records.clone())).await?;
+    let (mut task, records, archived) =
+        registry::read(task_id, |s| (s.task_view(), s.records.clone(), s.archived)).await?;
+    let records = if let Some(expected) = archived {
+        // Serialize reads of a cold task with deletion, without blocking the
+        // registry or a hot task's downloads. Reject replacement after ID reuse.
+        let _writer = registry::lock_task(task_id).await?;
+        let current = registry::read(task_id, |s| s.record_version.token.to_string()).await?;
+        if task.record_version.as_ref() != Some(&current) {
+            return Err(Error::not_found("下载任务已变更，请刷新列表"));
+        }
+        let saved = normalize_snapshot(TgDownloadPersistence::load_one(task_id).await?);
+        if saved.task.account_id != task.account_id
+            || saved.task.peer_id != task.peer_id
+            || saved.task.created_at != task.created_at
+            || completed_summary(&saved) != Some(expected)
+        {
+            return Err(Error::Message(
+                "下载任务历史与摘要不一致，请核对快照".into(),
+            ));
+        }
+        saved.records
+    } else {
+        records
+    };
     task.transfer_progress = transfer::progress(task_id);
     Ok(TgDownloadTaskDetail { task, records })
 }
