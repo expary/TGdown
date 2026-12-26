@@ -4,7 +4,7 @@
 
 ## 本地启动
 
-在 `qiluo_vue` 目录执行。项目声明 Node.js ≥ 18、pnpm ≥ 8.1；本次验证使用 Node.js 22。已有本地配置时保留原文件。
+Commitlint 需要 Node.js 22.12 或更高版本。使用 pnpm 8.15.9，在 `qiluo_vue` 目录执行以下命令。已有本地配置时保留原文件。
 
 ```bash
 pnpm install --frozen-lockfile
