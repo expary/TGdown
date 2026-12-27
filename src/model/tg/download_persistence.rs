@@ -72,7 +72,7 @@ static ENCODE_CACHE: std::sync::LazyLock<parking_lot::Mutex<EncodeCache>> =
 fn encode_record_groups(
     snapshot: &DownloadSnapshot,
     cache: Option<&mut EncodeCache>,
-    emit: impl FnMut(std::borrow::Cow<'_, Vec<u8>>),
+    mut emit: impl FnMut(std::borrow::Cow<'_, Vec<u8>>),
 ) -> Result<()> {
     visit_groups(
         snapshot,
@@ -88,7 +88,10 @@ fn encode_record_groups(
             }
             Ok(group)
         },
-        emit,
+        |group| {
+            emit(group);
+            Ok(())
+        },
     )
 }
 
@@ -97,7 +100,7 @@ fn visit_groups<T: Clone + AsRef<[u8]>>(
     mut cache: Option<&mut EncodeCache<T>>,
     group_size: usize,
     encode: impl Fn(usize, &[TgDownloadRecord]) -> Result<T>,
-    mut emit: impl FnMut(std::borrow::Cow<'_, T>),
+    mut emit: impl FnMut(std::borrow::Cow<'_, T>) -> Result<()>,
 ) -> Result<()> {
     let records = &snapshot.records;
     if let Some(previous) = cache.as_deref_mut() {
@@ -117,7 +120,7 @@ fn visit_groups<T: Clone + AsRef<[u8]>>(
             let cost = EncodeCache::<T>::group_cost(batch, hit.json.as_ref());
             if cost <= remaining {
                 remaining -= cost;
-                emit(std::borrow::Cow::Borrowed(&hit.json));
+                emit(std::borrow::Cow::Borrowed(&hit.json))?;
                 continue;
             }
         }
@@ -140,7 +143,7 @@ fn visit_groups<T: Clone + AsRef<[u8]>>(
                 }
             }
         }
-        emit(std::borrow::Cow::Owned(group));
+        emit(std::borrow::Cow::Owned(group))?;
     }
     Ok(())
 }

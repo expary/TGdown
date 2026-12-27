@@ -243,3 +243,79 @@ async fn sqlite_bad_parts_are_isolated_repaired_and_deleted_without_foreign_keys
     assert_eq!(group_count(&db).await, 0);
     assert_stored(&db, &valid).await;
 }
+
+#[tokio::test]
+#[ignore = "isolated large file-backed SQLite memory and write probe"]
+async fn profile_sqlite_history() {
+    let count = std::env::var("TGDOWN_BENCH_RECORDS")
+        .unwrap_or_else(|_| "5000".into())
+        .parse::<usize>()
+        .unwrap();
+    assert!([5000, 25000, 100000].contains(&count));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.db");
+    let db = sea_orm::Database::connect(format!("sqlite://{}?mode=rwc", path.display()))
+        .await
+        .unwrap();
+    Storage::ensure_schema_on(&db).await.unwrap();
+    let mut state = monitor_snapshot(count);
+    state.task.rules.publish_mode = "individual".into();
+    let long = std::env::var_os("TGDOWN_LONG_TITLE").is_some();
+    for (i, r) in std::sync::Arc::make_mut(&mut state.records)
+        .iter_mut()
+        .enumerate()
+    {
+        if long {
+            r.caption = "x".repeat(512);
+        }
+        if i + 1 < count {
+            r.published_message_ids = vec![1 + i as i32];
+        }
+    }
+    observe_writes(&db).await;
+    for (case, changed) in [
+        ("cold", count.div_ceil(32)),
+        ("tail", 1),
+        ("unchanged", 0),
+        ("cursor", 0),
+        ("groups", 3),
+        ("switch", count.div_ceil(32)),
+    ] {
+        match case {
+            "tail" => {
+                std::sync::Arc::make_mut(&mut state.records)[count - 1].published_message_ids =
+                    vec![count as i32]
+            }
+            "cursor" => state.last_scanned_message_id = state.pending_scan_through.take(),
+            "groups" => {
+                for i in [0, count / 2, count - 1] {
+                    std::sync::Arc::make_mut(&mut state.records)[i].preview_published = true;
+                }
+            }
+            "switch" => state.task.task_id += 1,
+            _ => (),
+        }
+        db.execute_unprepared("DELETE FROM observed_writes")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        Storage::save_on(&db, &state).await.unwrap();
+        let elapsed = started.elapsed();
+        let (heads, parts, bytes) = write_totals(&db).await;
+        assert_eq!((heads, parts), (1, changed as i64));
+        let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let peak = memory
+            .lines()
+            .find(|s| s.starts_with("VmHWM:"))
+            .unwrap_or_default();
+        eprintln!("HISTORY {count} long={long} {case} {elapsed:?} heads={heads} parts={parts} bytes={bytes} {peak}");
+    }
+    let restored = Storage::load_one_on(&db, state.task.task_id).await.unwrap();
+    assert_eq!(restored.records, state.records);
+    assert_eq!(
+        restored.last_scanned_message_id,
+        state.last_scanned_message_id
+    );
+    assert_eq!(restored.pending_scan_through, state.pending_scan_through);
+    db.close().await.unwrap();
+}

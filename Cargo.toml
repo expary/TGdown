@@ -12,6 +12,7 @@ grammers-tl-types = "0.12"
 mime_guess = "2.0.5"
 axum = { version = "0.8.9", default-features = true, features = ["http1", "http2", "json", "macros", "matched-path", "original-uri", "multipart", "tokio", "ws", "form", "query"] }
 fs-err = "3.3.0"
+tempfile = "3.27.0"
 jsonwebtoken ={ version = "10.3.0", features = ["aws_lc_rs"] }
 sea-orm ={ version =  "2.0.4", features = [
   "sqlx-mysql",

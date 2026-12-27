@@ -36,7 +36,10 @@ impl TgDownloadPersistence {
         Self::load_one_on(DB_WRITE().await, task_id).await
     }
 
-    async fn load_one_on(db: &DatabaseConnection, task_id: i64) -> Result<DownloadSnapshot> {
+    pub(super) async fn load_one_on(
+        db: &DatabaseConnection,
+        task_id: i64,
+    ) -> Result<DownloadSnapshot> {
         let backend = db.get_database_backend();
         let parameter = if backend == DbBackend::Postgres {
             "$1"
