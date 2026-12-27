@@ -408,6 +408,106 @@ async function run(origin) {
       assert.equal(calls.filter((c) => c.path.endsWith('/tasks/resume')).length, 0)
     })
     await require('./task-flows.cjs')({ test, accounts, group, delay })
+    await test('compact detail rings preserve full-task counts during album filtering', async ({
+      page,
+      open
+    }) => {
+      const task = {
+        task_id: '104',
+        account_id: 'A',
+        peer_id: '-123',
+        target_chat_id: '-456',
+        monitor: false,
+        order: 'asc',
+        limit: 5,
+        target_count: 5,
+        downloaded_count: 4,
+        status: 'paused',
+        rules: { publish_mode: 'album', preview_enabled: true, download_mode: 'history' }
+      }
+      const records = [1, 2, 3, 4, 5].map((message_id) => ({
+        message_id,
+        file_name: 'clip-' + message_id + '.mp4',
+        status: message_id <= 4 ? 'downloaded' : 'pending',
+        media_type: 'video',
+        grouped_id: message_id <= 3 ? '73' : '89',
+        published_message_ids: message_id <= 3 ? [message_id + 20] : [],
+        preview_published: message_id <= 2
+      }))
+      await open('download', async (url) => {
+        if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+        if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records } }
+        if (url.pathname.endsWith('/tasks/resources'))
+          return {
+            data: {
+              source_title: '来源',
+              target_title: '目标',
+              source_counts: { photos: 2, videos: 7, documents: 0, inexact: false },
+              counts: { photos: 0, videos: 3, documents: 0, inexact: false }
+            }
+          }
+      })
+      await page.setViewportSize({ width: 1258, height: 960 })
+      await page.getByRole('button', { name: '下载记录', exact: true }).click()
+      const board = page.getByRole('region', { name: '任务进度看板' })
+      await board.getByText('来源', { exact: true }).waitFor()
+      const meters = board.getByRole('progressbar')
+      const values = () =>
+        meters.evaluateAll((bars) => bars.map((b) => b.getAttribute('aria-valuenow')))
+      assert.deepEqual(await values(), ['80', '60', '40'])
+      assert.deepEqual(
+        await meters
+          .locator('circle[stroke-dasharray]')
+          .evaluateAll((arcs) => arcs.map((arc) => arc.getAttribute('stroke-dashoffset'))),
+        ['20', '40', '60']
+      )
+      assert.ok((await board.boundingBox()).height < 190)
+      const albums = page.getByRole('group', { name: '相册分组' }).getByRole('button')
+      await albums.nth(1).click()
+      await page.getByText('显示全部记录', { exact: true }).waitFor()
+      assert.equal(await albums.nth(1).getAttribute('aria-pressed'), 'true')
+      assert.equal(await page.locator('.tg-download__records .el-table__row').count(), 2)
+      assert.deepEqual(await values(), ['80', '60', '40'])
+      await page.getByRole('button', { name: '显示全部记录' }).click()
+      assert.equal(await page.locator('.tg-download__records .el-table__row').count(), 5)
+      await page.setViewportSize({ width: 320, height: 650 })
+      assert.ok(await board.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+      const positions = await meters.evaluateAll((bars) =>
+        bars.map((bar) => bar.getBoundingClientRect().top)
+      )
+      assert.ok(Math.max(...positions) - Math.min(...positions) < 1)
+    })
+    await test('a silent monitor leaves the dial empty until a total is available', async ({
+      page,
+      open
+    }) => {
+      const task = {
+        task_id: '105',
+        account_id: 'A',
+        peer_id: '-123',
+        monitor: true,
+        order: 'desc',
+        limit: 0,
+        target_count: 0,
+        downloaded_count: 0,
+        status: 'monitoring',
+        rules: { publish_mode: 'none', download_mode: 'monitor' }
+      }
+      await open('download', async (url) => {
+        if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+        if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records: [] } }
+      })
+      await page.getByRole('button', { name: '下载记录', exact: true }).click()
+      const board = page.getByRole('region', { name: '任务进度看板' })
+      const bar = board.getByRole('progressbar', { name: '下载进度' })
+      await board.getByText('等待新消息', { exact: true }).waitFor()
+      assert.equal(await bar.getAttribute('aria-valuenow'), null)
+      assert.equal(await bar.getAttribute('aria-valuetext'), '等待新消息')
+      assert.equal(
+        await bar.locator('circle[stroke-dasharray]').getAttribute('stroke-dashoffset'),
+        '100'
+      )
+    })
     await test('forward board separates group inventory, matches and confirmed receipts', async ({
       page,
       open,

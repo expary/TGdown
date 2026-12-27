@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, useId } from 'vue'
 import type { TgTransferProgress } from '@/api/tgdownload'
 
 const props = defineProps<{
@@ -8,10 +8,11 @@ const props = defineProps<{
   total?: number
   taskStatus?: string
   compact?: boolean
-  upload?: boolean
   transfer?: TgTransferProgress | null
+  stage?: 'upload' | 'preview' | 'forward'
 }>()
 
+const gradient = useId()
 const emptyText = computed(() => {
   if (props.total !== 0) return '等待统计'
   switch (props.taskStatus) {
@@ -69,18 +70,21 @@ const progressText = computed(() => {
 </script>
 
 <template>
-  <div class="meter" :class="{ compact, upload, complete: confirmedPercent === 100, live: !!live }">
+  <div
+    class="meter"
+    :class="[stage, { compact, complete: confirmedPercent === 100, live: !!live }]"
+  >
     <div class="meter-label">
       <strong>{{ label }}</strong>
-      <span v-if="total && done != null"
-        >{{ live ? '已确认 ' : '' }}{{ done.toLocaleString() }} / {{ total.toLocaleString() }}</span
-      >
+      <span v-if="total && done != null" class="meter-count">
+        {{ live ? '已确认 ' : '' }}<b>{{ done.toLocaleString() }}</b> / {{ total.toLocaleString() }}
+      </span>
       <span v-else>{{ emptyText }}</span>
-      <span v-if="live?.pending">{{ live.pending }} 个待确认</span>
-      <span v-if="live?.sending">{{ live.sending }} 个上传中</span>
+      <span v-if="live?.pending" class="meter-note">{{ live.pending }} 个待确认</span>
+      <span v-if="live?.sending" class="meter-note">{{ live.sending }} 个上传中</span>
     </div>
     <div
-      class="meter-track"
+      :class="compact ? 'meter-track' : 'meter-dial'"
       role="progressbar"
       :aria-label="label"
       :aria-valuenow="percent ?? undefined"
@@ -93,55 +97,146 @@ const progressText = computed(() => {
       "
       :title="live ? '按文件数计算，蓝色为正在上传或等待确认，绿色为目标已确认' : undefined"
     >
-      <div :style="{ width: (percent ?? 0) + '%' }"></div>
-      <div
-        v-if="live"
-        class="meter-receipts"
-        :style="{ width: (confirmedPercent ?? 0) + '%' }"
-      ></div>
+      <div v-if="compact" :style="{ width: (percent ?? 0) + '%' }"></div>
+      <svg v-else viewBox="0 0 64 64" fill="none" stroke-width="5" aria-hidden="true">
+        <defs>
+          <linearGradient :id="gradient" x1="0" y1="0" x2="1" y2="1">
+            <stop stop-color="var(--dial-start)" />
+            <stop offset="1" stop-color="var(--dial-end)" />
+          </linearGradient>
+        </defs>
+        <circle cx="32" cy="32" r="29" stroke="var(--el-fill-color-darker)" />
+        <circle
+          class="meter-arc"
+          cx="32"
+          cy="32"
+          r="29"
+          transform="rotate(-90 32 32)"
+          pathLength="100"
+          stroke-dasharray="100"
+          :stroke-dashoffset="100 - (percent ?? 0)"
+          :stroke-linecap="percent && percent < 97 ? 'round' : 'butt'"
+          :stroke="'url(#' + gradient + ')'"
+        />
+        <circle
+          v-if="live && confirmedPercent"
+          class="meter-arc meter-receipts"
+          cx="32"
+          cy="32"
+          r="29"
+          transform="rotate(-90 32 32)"
+          pathLength="100"
+          stroke-dasharray="100"
+          :stroke-dashoffset="100 - confirmedPercent"
+          stroke="var(--el-color-success)"
+        />
+      </svg>
     </div>
-    <strong class="meter-value">{{ progressText }}</strong>
+    <strong class="meter-value" :class="{ awaiting: live?.awaiting }">{{ progressText }}</strong>
   </div>
 </template>
 
 <style scoped lang="less">
 .meter {
-  --meter-color: var(--el-color-primary);
+  --dial-start: #56c9ff;
+  --dial-end: #4375ff;
+  --dial-size: 64px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px 14px;
+  grid-template-columns: var(--dial-size) minmax(0, auto);
   align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
   font-variant-numeric: tabular-nums;
-  font-size: 14px;
   color: var(--el-text-color-primary);
+  font-size: 13px;
+  line-height: 1.45;
 }
-.upload,
-.complete {
-  --meter-color: var(--el-color-success);
+.upload:not(.live) {
+  --dial-start: #47e1be;
+  --dial-end: #0caf98;
+}
+.forward,
+.preview {
+  --dial-start: #cb9aff;
+  --dial-end: #8769f9;
+}
+.meter:not(.compact) {
+  padding: 0 8px;
 }
 .meter-label {
   display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.meter-label strong {
+  font-weight: 500;
+  text-wrap: balance;
+}
+.meter-label span {
+  color: var(--el-text-color-regular);
+}
+.meter-label .meter-note {
+  font-size: 12px;
+  color: var(--el-color-primary);
+}
+.meter-value.awaiting {
+  font-size: 11px;
+  line-height: 1.2;
+  max-width: 2em;
+  text-align: center;
+}
+.meter-count b {
+  font-size: 18px;
+  line-height: 1.2;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.meter-dial,
+.meter-value {
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: center;
+}
+.meter-dial,
+.meter-dial svg {
+  display: block;
+  width: var(--dial-size);
+  height: var(--dial-size);
+}
+.meter-value {
+  font-size: 13px;
+  font-weight: 600;
+}
+.compact {
+  --meter-color: var(--el-color-primary);
+  grid-template-columns: auto minmax(60px, 1fr) auto;
+  gap: 10px;
+  font-size: 12px;
+}
+.compact.complete {
+  --meter-color: var(--el-color-success);
+}
+.compact .meter-label {
+  flex-direction: row;
   align-items: center;
   flex-wrap: wrap;
   gap: 4px 10px;
 }
-.meter-label span {
-  font-size: 13px;
-  color: var(--el-text-color-regular);
+.compact .meter-count b {
+  color: inherit;
+  font: inherit;
 }
-.meter-value {
-  grid-column: 2;
-  grid-row: 1;
+.compact .meter-value {
+  grid-column: 3;
   color: var(--meter-color);
-  font-size: 16px;
-}
-.live {
-  --meter-color: var(--el-color-primary);
 }
 .meter-track {
-  position: relative;
-  grid-column: 1 / -1;
-  height: 9px;
+  grid-column: 2;
+  grid-row: 1;
+  height: 6px;
   overflow: hidden;
   border-radius: 6px;
   background: var(--el-fill-color-darker);
@@ -151,31 +246,42 @@ const progressText = computed(() => {
   border-radius: inherit;
   background: var(--meter-color);
 }
-.meter-track > .meter-receipts {
-  position: absolute;
-  inset: 0 auto 0 0;
-  background: var(--el-color-success);
+@container task-board (max-width: 870px) {
+  .meter {
+    --dial-size: 56px;
+    gap: 8px;
+  }
+  .meter-value {
+    font-size: 12px;
+  }
 }
-.compact {
-  grid-template-columns: auto minmax(60px, 1fr) auto;
-  gap: 10px;
-  font-size: 12px;
+@container task-board (max-width: 540px) {
+  .meter:not(:only-child) {
+    padding: 0 3px;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    text-align: center;
+    gap: 5px;
+  }
+  .meter-label {
+    gap: 2px;
+    font-size: 12px;
+  }
+  .meter-count b {
+    font-size: 15px;
+  }
 }
-.compact .meter-value {
-  grid-column: 3;
-  font-size: 13px;
-}
-.compact .meter-track {
-  grid-column: 2;
-  grid-row: 1;
-  height: 6px;
-}
-.compact .meter-label span {
-  font-size: 12px;
+@container task-board (max-width: 360px) {
+  .meter-count b {
+    font-size: 13px;
+  }
 }
 @media (prefers-reduced-motion: no-preference) {
   .meter-track > div {
     transition: width 0.3s ease;
+  }
+  .meter-arc {
+    transition: stroke-dashoffset 0.35s ease;
   }
 }
 </style>
