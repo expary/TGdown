@@ -1,6 +1,6 @@
 # TG 下载任务架构与职责拆分
 
-[开发文档](../doc.md) · [分阶段迁移与验收](TG_DOWNLOAD_MIGRATION.md) · [拆分复核与已知问题](TG_DOWNLOAD_ISSUE_REVIEW.md) · [跟踪 #21](https://github.com/expary/TGdown/issues/21)
+[开发文档](../doc.md) · [分阶段迁移与验收](TG_DOWNLOAD_MIGRATION.md) · [拆分复核与故障回归](TG_DOWNLOAD_ISSUE_REVIEW.md) · [跟踪 #21](https://github.com/expary/TGdown/issues/21)
 
 **本分支已完成 #21 的模块拆分。** [faecaab](https://github.com/expary/TGdown/tree/faecaabdb4498947a649b75a273b150f2a3c2db0) 用于追溯原有写入位置。当前实现以[下载入口](../src/service/tg/stg_download.rs)、[模块目录](../src/service/tg/stg_download/)和[回归测试](../src/service/tg/stg_download/tests/)为准。
 
@@ -63,6 +63,7 @@ src/service/tg/
 │   ├── registry.rs           任务表、短时访问、写锁与内存索引
 │   ├── template_sync.rs      对照有效模板、等待批次完成、保留历史发布规则
 │   ├── checkpoint.rs         按操作选择保存与合并顺序
+│   ├── checkpoint/control.rs   创建、暂停、继续、删除及结果核对
 │   ├── checkpoint/template.rs  核对存储结果后应用模板并按需恢复归档
 │   ├── recovery.rs           旧快照兼容、索引重建、启动资格
 │   ├── runner.rs             轮次编排、定时触发、在途工作收尾
@@ -195,20 +196,20 @@ flowchart TD
 
 基线有七处 `TgDownloadPersistence::save_state` 调用。当前提交层增加了 `Template`，共八类保存。引用固定版本，后续移动文件不会改变原始证据。这里的“写库失败”包括未收到成功确认，不能据此断言存储端一定没有提交。
 
-**控制请求的已知限制**　表中创建和继续失败后的调度约束描述当前进程。数据库已提交、调用方未收到结果时，启动恢复可能读到 `pending`。暂停或删除也可能让内存与数据库出现分歧。发生这种情况时，先核对两个状态，参见 [#21 的四种复现](TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
+**控制请求丢失响应**　[控制提交层](../src/service/tg/stg_download/checkpoint/control.rs)经写库核对同一实例和完整快照。核对期间只保留本任务的写锁。HTTP 请求中断后，已开始的控制操作继续执行。若回读失败或数据矛盾，内存中的 `pending_control` 阻止入场、冻结、后续写入与模板切换。列表和详情展示 `error` 与核对原因。调度轮询和下一次控制请求可再次核对。进程重启从实际持久数据恢复，旧快照无需增加控制字段。详见 [#21 故障注入](TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
 
 | 原调用位置 | 保存前后必须保持的次序 | 写入未确认时 |
 | --- | --- | --- |
-| `Create` [创建 L1537](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L1537) | 初始任务与空记录先入库，再注册和调度 | 不向调度器公开新任务。重新读取确认实际存储状态 |
+| `Create` [创建 L1537](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L1537) | 初始任务与空记录先入库，再注册和调度 | 候选完全一致才允许调度。无法回读时登记为待核对，同进程内重试相同参数可定位该创建 |
 | `Template` [模板切换](../src/service/tg/stg_download/checkpoint/template.rs) | 完成冻结批次，核对原回执与目标，保存候选快照后再更新内存和调度 | 回读并比较完整快照指纹。无法确认时保留旧状态和待处理版本，暂停新调度 |
-| `Control` [控制 L1624](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L1624) | 从当前状态生成暂停或继续候选，存库后仅合并控制字段 | 返回错误。继续失败不能暴露 `pending` 或发起新调度 |
+| `Control` [控制 L1624](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L1624) | 从当前状态生成暂停或继续候选，存库后仅合并控制字段 | 回读确认后才采用候选。未生效则维持旧状态。结果不明时不能调度，并保留期间到达的回执 |
 | `Freeze` [冻结 L2023](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L2023) | 合并选中记录、顺序和 `pending_scan_through`，有需保存的选择或待下载项时先落库 | 不开始本轮传输或发送。保留旧游标。收尾可能另存错误快照 |
 | `Progress` [单项进度 L79](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L79) | 合并下载、去重或失败结果，再按任务锁取得最新快照保存 | 停止接纳新文件，等待已接纳操作。恢复时重验现有文件和身份 |
 | `BeforeSend` [发送前 L587](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L587) | 等发送间隔，重新确认仍可运行，校验整批，仅给本次将发出的成员标记 `publish_in_progress=true`，存库成功才放行 | 阻止发送并恢复内存中的原批次，保留旧的未决标志。若数据库已提交但响应丢失，重启以实际快照为准 |
 | `Confirm` [确认 L603](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L603) | 先验整批映射，再合并处理结果或真实回执、清除发送中标记并保存 | 保留较新的内存证据，停止后续发送或清理。重启按实际存储重新判断 |
 | `Finish` [收尾 L2171](https://github.com/expary/TGdown/blob/faecaabdb4498947a649b75a273b150f2a3c2db0/src/service/tg/stg_download.rs#L2171) | 对成功且未暂停的冻结窗口验文件，生成终态候选，落库后更新内存游标 | 释放运行标记，内存进入 `error`，不采用候选游标。重启从最后可读快照恢复 |
 
-删除调用 `delete_state`，单独检查“数据库失败仍可查询、排队任务无法越过删除”。`Journal::confirm` 也承担仅本地处理、清理前再保存和清理后路径同步。一次调用不一定对应一次 Telegram 发送。
+删除调用 `delete_state`。若调用失败，只有明确查无该任务才能确认删除，原任务仍存在时保留记录。注册表移除旧实例后，原写锁的等待者不能再入场或改写同编号新实例。`Journal::confirm` 也承担仅本地处理、清理前再保存和清理后路径同步。一次调用不一定对应一次 Telegram 发送。
 
 ## 扫描与冻结批次
 
@@ -303,12 +304,14 @@ Telegram 发送和本地数据库无法在同一个事务内原子提交。这�
 | --- | --- |
 | 来源变更、规则无效、文件校验失败 | 保留旧文件和游标，提示修复来源或配置。不能通过扩大重试次数绕过校验 |
 | 明确可重试的分块读取失败 | 沿用传输层的次数和退避限制，等待期间检查暂停。不能将下载重试策略套到发布 |
-| `messages.uploadMedia` 返回 `FILE_PART_MISSING (value: 962)` | 表示合并上传媒体时缺少编号 962 的分片。单凭此信息无法判定具体文件、网络原因或上传等待时间。记录发生阶段和成员，只有能证明尚未最终发送时才评估有限重试准备步骤，见 [#29](https://github.com/expary/TGdown/issues/29) |
+| `messages.uploadMedia` 返回 `FILE_PART_MISSING (value: 962)` | 表示合并上传媒体时缺少编号 962 的分片。单凭此信息无法判定具体文件、网络原因或上传等待时间。[准备阶段](../src/service/tg/account_publish/album.rs)仅在最终提交前补传，每个文件最多 3 个不同的分块。再次出错仍保留成员位置、原缺块编号和后续原因，见 [#29 故障回归](TG_DOWNLOAD_ISSUE_REVIEW.md#相册补传期间再次失败) |
 | 最终消息发送超时、回执缺失或错位 | 保留已确认结果、文件与冻结边界，停止自动发送并提示核对。不能推断整个相册都失败 |
 | 单个成员准备失败 | 仅标记该成员。整组阻断理由记录在任务级，不能把错误写给已确认或未处理成员，见 [#25](https://github.com/expary/TGdown/issues/25) |
 | 保存失败或已发送后清理失败 | 区分回执是否持久。未持久先保留文件，已持久仅重做必要的本地步骤 |
 
 ## 接口兼容与统计口径
+
+`original_file_name` 用于重建原件路径和展开模板。`file_name` 保存处理副本或上传时的最终名称。仅当图片或视频按文件发送且拿到有效回执时，记录 `sent_as_document=true`。原媒体类型继续用于预览和恢复。旧快照缺少这个可选字段时默认为假，界面不推断历史发送方式。该标记描述本次提交方式，不能用来替代消息 ID 或单独授权清理。
 
 [路由](../src/api/tg.rs) 与 [Vue API](../qiluo_vue/src/api/tgdownload/index.ts) 以 `/tg/download` 为共同前缀。服务器外层前缀沿用部署配置。以下是当前下载服务的九个入口，模板和关键词库有各自的处理器。
 
