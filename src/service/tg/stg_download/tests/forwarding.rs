@@ -10,7 +10,7 @@ fn monitored_forward_skips_its_own_receipts_only_in_the_destination_chat() {
     let mut state = running_state();
     state.task.rules.publish_mode = "forward".into();
     state.task.target_chat_id = Some(state.task.peer_id.to_string());
-    state.records = Arc::new(vec![download_record(12, None, "message", vec![16])]);
+    state.records = Arc::new(vec![download_record(12, None, "message", vec![16])].into());
     state.record_positions.insert(12, 0);
     state.next_record_id = 2;
     state.task.target_count = 1;
@@ -78,7 +78,7 @@ fn relay_two_albums_resume_only_unfinished_files_and_keep_confirmed_receipts() {
     assert_eq!(plans[0].downloads, [0, 1, 2, 3, 4]);
     assert_eq!(plans[1].downloads, [5, 6, 7, 8, 9]);
     let records = Arc::make_mut(&mut state.records);
-    for (i, record) in records[..5].iter_mut().enumerate() {
+    for (i, record) in records.iter_mut().take(5).enumerate() {
         record.status = "downloaded".into();
         record.published_message_ids = vec![100 + i as i32];
     }

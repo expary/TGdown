@@ -77,7 +77,7 @@ fn profile_monitor_snapshots() {
         );
         let start = std::time::Instant::now();
         for _ in 0..5 {
-            std::hint::black_box(state.records.as_ref().clone());
+            std::hint::black_box(state.records.iter().cloned().collect::<Vec<_>>());
         }
         let deep_ns = start.elapsed().as_nanos() / 5;
         let start = std::time::Instant::now();

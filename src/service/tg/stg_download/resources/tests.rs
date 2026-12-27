@@ -241,10 +241,13 @@ async fn overview_uses_the_correct_account_and_keeps_task_state() {
     let task_id = task.task_id;
     let snapshot = DownloadSnapshot {
         task,
-        records: std::sync::Arc::new(vec![
-            download_record(20, None, "video", vec![18]),
-            download_record(19, None, "message", vec![]),
-        ]),
+        records: std::sync::Arc::new(
+            vec![
+                download_record(20, None, "video", vec![18]),
+                download_record(19, None, "message", vec![]),
+            ]
+            .into(),
+        ),
         last_scanned_message_id: Some(21),
         pending_scan_through: None,
         history_scan: None,

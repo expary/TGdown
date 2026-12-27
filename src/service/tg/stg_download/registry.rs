@@ -2,8 +2,9 @@
 
 use super::resources;
 use crate::common::error::{Error, Result};
-use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
+use crate::model::tg::args::atg_download::TgDownloadTask;
 use crate::model::tg::download_persistence::{DownloadSnapshot, HistoryScan};
+use crate::model::tg::record_history::RecordHistory;
 use crate::service::tg::receipts;
 use once_cell::sync::Lazy;
 use std::collections::{BTreeSet, HashMap};
@@ -20,11 +21,11 @@ pub(super) struct ReceiptCounts {
 }
 
 impl ReceiptCounts {
-    pub(super) fn read(records: &[TgDownloadRecord], cover_reply: bool) -> Self {
+    pub(super) fn read(records: &RecordHistory, cover_reply: bool) -> Self {
         let mut counts = Self::default();
         let mut primary = std::collections::HashSet::new();
         let mut previews = std::collections::HashSet::new();
-        for record in records {
+        for record in records.iter() {
             let video = record.media_type == "video";
             if video {
                 counts.videos += 1;
@@ -67,8 +68,8 @@ impl Default for RecordVersion {
 impl RecordVersion {
     pub(super) fn edit<'a>(
         &mut self,
-        records: &'a mut Arc<Vec<TgDownloadRecord>>,
-    ) -> &'a mut Vec<TgDownloadRecord> {
+        records: &'a mut Arc<RecordHistory>,
+    ) -> &'a mut RecordHistory {
         self.token = self.token.wrapping_add(1);
         if let Some(cache) = Arc::get_mut(&mut self.counts) {
             cache.take();
@@ -101,7 +102,7 @@ pub(super) struct DownloadTaskState {
     // Only in-flight reads participate in choosing the current file, even with years of history.
     pub(super) active_downloads: BTreeSet<usize>,
     // Immutable snapshots can outlive the registry guard. Copy only on overlapping writes.
-    pub(super) records: Arc<Vec<TgDownloadRecord>>,
+    pub(super) records: Arc<RecordHistory>,
     pub(super) next_record_id: u64,
     pub(super) running: bool,
     pub(super) pause_requested: bool,
@@ -143,7 +144,7 @@ impl DownloadTaskState {
             write_lock: Arc::default(),
             download_cancel: Default::default(),
             created_instant: chrono::DateTime::parse_from_rfc3339(&task.created_at).ok(),
-            receipt_index: receipts::Index::build(&task, &records).map_err(|e| e.to_string()),
+            receipt_index: receipts::Index::build(&task, records.iter()).map_err(|e| e.to_string()),
             task,
             record_version: Default::default(),
             active_downloads: Default::default(),
@@ -166,7 +167,7 @@ impl DownloadTaskState {
     }
 
     /// Retire the large allocations outside the registry guard after a successful save.
-    pub(super) fn archive(&mut self, summary: CompletedSummary) -> Arc<Vec<TgDownloadRecord>> {
+    pub(super) fn archive(&mut self, summary: CompletedSummary) -> Arc<RecordHistory> {
         self.archived = Some(summary);
         self.record_version.counts = Arc::new(std::sync::OnceLock::from(summary.receipts));
         self.record_positions = HashMap::new();

@@ -1,7 +1,7 @@
 //! Format compatibility, bounded encoding and optional MySQL integration tests.
 use super::*;
 
-pub(super) fn monitor_snapshot(count: usize) -> DownloadSnapshot {
+pub(in crate::model::tg) fn monitor_snapshot(count: usize) -> DownloadSnapshot {
     let mut snapshot: DownloadSnapshot = serde_json::from_value(serde_json::json!({
         "task": {
             "task_id":"10", "account_id":"2", "peer_id":"-1000000000001", "chat_type":"channel",
@@ -73,7 +73,7 @@ fn mysql_encode_cache_preserves_growth_edits_eviction_and_task_switches() {
             cache
                 .groups
                 .iter()
-                .map(|g| EncodeCache::<Vec<u8>>::group_cost(&g.records, &g.json))
+                .map(|g| EncodeCache::group_cost(&g.records, &g.json))
                 .sum::<usize>()
                 <= ENCODE_CACHE_BYTES
         );
@@ -144,7 +144,7 @@ fn profile_mysql_receipt_encoding() {
     let budget: usize = cache
         .groups
         .iter()
-        .map(|g| EncodeCache::<Vec<u8>>::group_cost(&g.records, &g.json))
+        .map(|g| EncodeCache::group_cost(&g.records, &g.json))
         .sum();
     eprintln!("records=5000 bytes={} cached_groups={} estimated_cache_bytes={budget} rounds={rounds} cold_us={} full_avg_us={} reuse_avg_us={}", manifest.bytes, cache.groups.len(), cold.as_micros(), full.as_micros()/rounds as u128, warm.as_micros()/rounds as u128);
 }

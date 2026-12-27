@@ -11,6 +11,7 @@ use super::state::INCOMPLETE_DELIVERY;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::download_persistence::DownloadSnapshot;
+use crate::model::tg::record_history::RecordHistory;
 use crate::service::tg::media_files::{cleanup_enabled, owned_paths, verified_source};
 use crate::service::tg::media_pipeline;
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary, Journal};
@@ -26,18 +27,18 @@ pub(super) struct BatchPlan {
 }
 
 impl BatchPlan {
-    fn records(&self, all: &[TgDownloadRecord]) -> Vec<TgDownloadRecord> {
+    fn records(&self, all: &RecordHistory) -> Vec<TgDownloadRecord> {
         self.members.iter().map(|&i| all[i].clone()).collect()
     }
 }
 
-pub(super) fn plan_batches(task: &TgDownloadTask, records: &[TgDownloadRecord]) -> Vec<BatchPlan> {
+pub(super) fn plan_batches(task: &TgDownloadTask, records: &RecordHistory) -> Vec<BatchPlan> {
     selected_plans(task, records, |record| needs_batch(task, record))
 }
 
 fn selected_plans(
     task: &TgDownloadTask,
-    records: &[TgDownloadRecord],
+    records: &RecordHistory,
     select: impl Fn(&TgDownloadRecord) -> bool,
 ) -> Vec<BatchPlan> {
     let rules = &task.rules;
@@ -85,7 +86,7 @@ fn selected_plans(
 #[cfg(test)]
 pub(super) fn publish_batches(
     task: &TgDownloadTask,
-    records: &[TgDownloadRecord],
+    records: &RecordHistory,
 ) -> Vec<Vec<TgDownloadRecord>> {
     plan_batches(task, records)
         .into_iter()
@@ -103,7 +104,7 @@ pub(super) async fn cleanup_batch(
     {
         return Ok(());
     }
-    receipts::validate(task, records)?;
+    receipts::validate(task, records.iter())?;
     if records.iter().any(|r| {
         r.publish_in_progress || needs_primary(r, &task.rules) || needs_preview(r, &task.rules)
     }) {
@@ -309,7 +310,7 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
 pub(super) fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> Result<()> {
     let task = &snapshot.task;
     let previous = snapshot.last_scanned_message_id.unwrap_or(0);
-    receipts::validate(task, &snapshot.records)?;
+    receipts::validate(task, snapshot.records.iter())?;
     // A source file or a staging marker cannot substitute for a delivery.
     for record in snapshot
         .records

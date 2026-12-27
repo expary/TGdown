@@ -1,6 +1,7 @@
 use crate::common::error::{Error, Result};
 use crate::db::DB_WRITE;
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
+use crate::model::tg::record_history::RecordHistory;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +21,7 @@ pub struct HistoryScan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadSnapshot {
     pub task: TgDownloadTask,
-    pub records: std::sync::Arc<Vec<TgDownloadRecord>>,
+    pub records: std::sync::Arc<RecordHistory>,
     pub last_scanned_message_id: Option<i32>,
     /// The frozen selection is already in records. Commit its cursor only after
     /// all downloads and any configured sends have succeeded.
@@ -40,18 +41,18 @@ const RECORDS_PER_PART: usize = 128;
 // the next receipt would clone the entire history under the registry lock.
 const ENCODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
-struct CachedGroup<T> {
+struct CachedGroup {
     records: Box<[TgDownloadRecord]>,
-    json: T,
+    json: Vec<u8>,
 }
 
 #[derive(Default)]
-struct EncodeCache<T = Vec<u8>> {
+struct EncodeCache {
     task_id: Option<i64>,
-    groups: Vec<CachedGroup<T>>,
+    groups: Vec<CachedGroup>,
 }
 
-impl<T> EncodeCache<T> {
+impl EncodeCache {
     fn group_cost(records: &[TgDownloadRecord], json: &[u8]) -> usize {
         // JSON includes at least the bytes of every owned string. Allow for a
         // second copy of these strings plus the structs and binary ID arrays.
@@ -67,40 +68,12 @@ impl<T> EncodeCache<T> {
 static ENCODE_CACHE: std::sync::LazyLock<parking_lot::Mutex<EncodeCache>> =
     std::sync::LazyLock::new(Default::default);
 
-// MySQL and inline snapshots use comma-separated fragments. SQLite uses
-// standalone arrays. Cache equality must include every field of each record.
+// MySQL and inline snapshots use comma-separated fragments. SQLite keeps
+// only per-block digests and streams its standalone arrays separately.
 fn encode_record_groups(
     snapshot: &DownloadSnapshot,
-    cache: Option<&mut EncodeCache>,
+    mut cache: Option<&mut EncodeCache>,
     mut emit: impl FnMut(std::borrow::Cow<'_, Vec<u8>>),
-) -> Result<()> {
-    visit_groups(
-        snapshot,
-        cache,
-        RECORDS_PER_PART,
-        |index, batch| {
-            let mut group = Vec::new();
-            for record in batch {
-                if index > 0 || !group.is_empty() {
-                    group.push(b',');
-                }
-                serde_json::to_writer(&mut group, record)?;
-            }
-            Ok(group)
-        },
-        |group| {
-            emit(group);
-            Ok(())
-        },
-    )
-}
-
-fn visit_groups<T: Clone + AsRef<[u8]>>(
-    snapshot: &DownloadSnapshot,
-    mut cache: Option<&mut EncodeCache<T>>,
-    group_size: usize,
-    encode: impl Fn(usize, &[TgDownloadRecord]) -> Result<T>,
-    mut emit: impl FnMut(std::borrow::Cow<'_, T>) -> Result<()>,
 ) -> Result<()> {
     let records = &snapshot.records;
     if let Some(previous) = cache.as_deref_mut() {
@@ -108,25 +81,33 @@ fn visit_groups<T: Clone + AsRef<[u8]>>(
             previous.groups.clear();
             previous.task_id = Some(snapshot.task.task_id);
         }
-        previous.groups.truncate(records.len().div_ceil(group_size));
+        previous
+            .groups
+            .truncate(records.len().div_ceil(RECORDS_PER_PART));
     }
     let mut remaining = ENCODE_CACHE_BYTES;
-    for (index, batch) in records.chunks(group_size).enumerate() {
+    for (index, batch) in records.chunks(RECORDS_PER_PART).enumerate() {
         if let Some(hit) = cache
             .as_deref()
             .and_then(|c| c.groups.get(index))
             .filter(|group| group.records.as_ref() == batch)
         {
-            let cost = EncodeCache::<T>::group_cost(batch, hit.json.as_ref());
+            let cost = EncodeCache::group_cost(batch, &hit.json);
             if cost <= remaining {
                 remaining -= cost;
-                emit(std::borrow::Cow::Borrowed(&hit.json))?;
+                emit(std::borrow::Cow::Borrowed(&hit.json));
                 continue;
             }
         }
-        let group = encode(index, batch)?;
+        let mut group = Vec::new();
+        for record in batch {
+            if index > 0 || !group.is_empty() {
+                group.push(b',');
+            }
+            serde_json::to_writer(&mut group, record)?;
+        }
         if let Some(current) = cache.as_deref_mut() {
-            let cost = EncodeCache::<T>::group_cost(batch, group.as_ref());
+            let cost = EncodeCache::group_cost(batch, &group);
             if cost > remaining {
                 current.groups.truncate(index);
                 cache = None;
@@ -143,7 +124,7 @@ fn visit_groups<T: Clone + AsRef<[u8]>>(
                 }
             }
         }
-        emit(std::borrow::Cow::Owned(group))?;
+        emit(std::borrow::Cow::Owned(group));
     }
     Ok(())
 }
@@ -440,7 +421,7 @@ impl TgDownloadPersistence {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 #[cfg(test)]
 pub(crate) use tests::verify_mysql_snapshots;
 

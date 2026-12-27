@@ -51,7 +51,7 @@ async fn cleanup_preserves_unselected_and_legacy_cover_files_without_requeue() {
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         std::fs::remove_file(path).unwrap();
     }
-    assert!(delivery::publish_batches(&task, &records).is_empty());
+    assert!(delivery::publish_batches(&task, &records.into()).is_empty());
     for path in dir.ancestors().take(4) {
         let _ = std::fs::remove_dir(path);
     }

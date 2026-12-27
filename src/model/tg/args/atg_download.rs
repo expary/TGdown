@@ -1,5 +1,6 @@
 use super::atg_download_template::TgTemplateRules;
 use crate::model::prelude::*;
+use crate::model::tg::record_history::RecordHistory;
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -227,7 +228,7 @@ pub struct TgDownloadRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgDownloadTaskDetail {
     pub task: TgDownloadTask,
-    pub records: std::sync::Arc<Vec<TgDownloadRecord>>,
+    pub records: std::sync::Arc<RecordHistory>,
 }
 
 #[derive(Debug, Clone, Serialize)]

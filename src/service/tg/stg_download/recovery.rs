@@ -5,9 +5,10 @@ use super::runner;
 use super::source::check_monitor_destinations;
 use super::state::{completed_summary, seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
 use crate::common::error::Result;
-use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
+use crate::model::tg::args::atg_download::TgDownloadTask;
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
+use crate::model::tg::record_history::RecordHistory;
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary};
 use crate::service::tg::receipts;
 use std::collections::HashSet;
@@ -16,9 +17,9 @@ use std::sync::Arc;
 // Older builds could reject cleanup after a successful manual retry because
 // the batch copy still carried the old in-flight marker. Only revise the
 // diagnostic when every attempted forward has a distinct durable receipt.
-fn confirmed_forward_retry(records: &[TgDownloadRecord]) -> bool {
+fn confirmed_forward_retry(records: &RecordHistory) -> bool {
     let mut receipts = HashSet::new();
-    for record in records {
+    for record in records.iter() {
         if record.publish_in_progress || record.error.is_some() {
             return false;
         }
@@ -37,11 +38,11 @@ fn confirmed_forward_retry(records: &[TgDownloadRecord]) -> bool {
 pub(super) fn restore_status(
     task: &mut TgDownloadTask,
     pause_requested: bool,
-    records: &[TgDownloadRecord],
+    records: &RecordHistory,
 ) {
     task.current_message_id = None;
     task.current_file_name = None;
-    if let Err(err) = receipts::validate(task, records) {
+    if let Err(err) = receipts::validate(task, records.iter()) {
         task.status = "error".into();
         task.error = Some(err.to_string());
         return;
@@ -118,7 +119,7 @@ pub(super) fn normalize_snapshot(snapshot: DownloadSnapshot) -> DownloadSnapshot
     if task.rules.group_mode != "message" {
         reconcile_cover_reply_records(&task.rules, &mut records);
     }
-    for record in &mut records {
+    for record in records.iter_mut() {
         if record.status == "downloading" {
             record.status = if record.local_path.is_some() {
                 "downloaded".into()
@@ -208,10 +209,7 @@ pub(super) fn restored_task_status<'a>(status: &'a str, publish_mode: &str) -> &
     }
 }
 
-pub(super) fn reconcile_cover_reply_records(
-    rules: &TgTemplateRules,
-    records: &mut [TgDownloadRecord],
-) {
+pub(super) fn reconcile_cover_reply_records(rules: &TgTemplateRules, records: &mut RecordHistory) {
     if rules.publish_mode != "cover_reply" {
         return;
     }
@@ -243,7 +241,7 @@ pub(super) fn reconcile_cover_reply_records(
         })
         .filter_map(|record| record.grouped_id)
         .collect::<HashSet<_>>();
-    for record in records {
+    for record in records.iter_mut() {
         let group_id = record.grouped_id;
         if group_id.is_some_and(|id| completed_groups.contains(&id) && possible_root.contains(&id))
         {

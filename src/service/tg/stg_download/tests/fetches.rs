@@ -234,7 +234,7 @@ fn file_checks_skip_old_history_and_confirmed_cleanup_only() {
     for item in &mut records {
         item.local_path = None;
     }
-    state.records = Arc::new(records);
+    state.records = Arc::new(records.into());
     state.task.rules.publish_mode = "album".into();
     state.task.rules.cleanup_local_files = true;
     assert!(delivery::verify_batch_files(&state.snapshot(), 25).is_ok());
@@ -498,4 +498,65 @@ fn sticker_documents_keep_their_mime_and_filter_class() {
             assert_eq!(id, TgMediaIdentity::Document(121));
         }
     }
+}
+
+#[test]
+fn overlapping_pause_and_detail_preserve_their_records_across_download_outcomes() {
+    exercise_overlapping_history(1024);
+}
+
+#[test]
+#[ignore = "isolated large pause and detail memory probe"]
+fn profile_overlapping_history() {
+    exercise_overlapping_history(100_000);
+}
+
+fn exercise_overlapping_history(n: usize) {
+    use crate::service::tg::test_fixtures::media_item;
+    let mut s = running_state();
+    s.records = Arc::new(
+        (1..=n)
+            .map(|i| {
+                let mut r = download_record(i as i32, None, "video", vec![]);
+                r.status = "pending".into();
+                r.caption = "x".repeat(512);
+                r
+            })
+            .collect(),
+    );
+    let positions = [0, n / 4, n / 2, n - 1];
+    let expected = positions.map(|i| records::start_download(&mut s, i).unwrap().unwrap().0);
+    let pause = super::super::state::pause_transition(&s, true).unwrap();
+    let detail = s.records.clone();
+    let item = media_item(n as i32, "");
+    let start = std::time::Instant::now();
+    for ((position, original), outcome) in positions.into_iter().zip(&expected).zip([
+        records::DownloadOutcome::Cached {
+            path: "cached".into(),
+            size: 42,
+        },
+        records::DownloadOutcome::Failed("interrupted".into()),
+        records::DownloadOutcome::Paused,
+        records::DownloadOutcome::Downloaded {
+            item: &item,
+            size: Some(80),
+        },
+    ]) {
+        records::end_download(&mut s, position, original, outcome).unwrap();
+    }
+    eprintln!("PAUSE records={n} elapsed={:?}", start.elapsed());
+    assert_eq!(
+        positions.map(|i| s.records[i].status.as_str()),
+        ["skipped", "failed", "pending", "downloaded"]
+    );
+    for i in positions {
+        assert_eq!(pause.records[i].status, "downloading");
+        assert_eq!(detail[i].status, "downloading");
+    }
+    assert!(Arc::ptr_eq(&detail, &pause.records));
+    assert!(s.active_downloads.is_empty());
+    super::super::state::apply_control(&mut s, pause);
+    assert!(s.download_cancel.is_cancelled());
+    assert_eq!(s.records[n - 1].status, "downloaded");
+    assert_eq!(s.records[0].size, Some(42));
 }

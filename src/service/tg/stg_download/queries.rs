@@ -7,6 +7,7 @@ use super::state::completed_summary;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::*;
 use crate::model::tg::download_persistence::TgDownloadPersistence;
+use crate::model::tg::record_history::RecordHistory;
 use crate::service::tg::transfer;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ pub(super) async fn resource_overview(
 
 struct Receipts {
     cover_reply: bool,
-    records: Arc<Vec<TgDownloadRecord>>,
+    records: Arc<RecordHistory>,
     counts: Arc<OnceLock<ReceiptCounts>>,
 }
 

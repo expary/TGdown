@@ -43,12 +43,13 @@ fn legacy_rootless_video_requires_clear_evidence() {
 
 #[test]
 fn cover_reply_restore_marks_legacy_album_photos_when_video_was_sent() {
-    let mut records = vec![
+    let mut records: crate::model::tg::record_history::RecordHistory = vec![
         download_record(1, Some(42), "image", vec![]),
         download_record(2, Some(42), "image", vec![]),
         download_record(3, Some(42), "video", vec![900]),
         download_record(4, Some(43), "image", vec![]),
-    ];
+    ]
+    .into();
 
     reconcile_cover_reply_records(
         &TgTemplateRules {
@@ -67,10 +68,11 @@ fn cover_reply_restore_marks_legacy_album_photos_when_video_was_sent() {
 
 #[test]
 fn cover_reply_restore_does_not_fabricate_photo_receipts() {
-    let mut records = vec![
+    let mut records: crate::model::tg::record_history::RecordHistory = vec![
         download_record(20, Some(61), "image", vec![]),
         download_record(21, Some(61), "image", vec![]),
-    ];
+    ]
+    .into();
 
     reconcile_cover_reply_records(
         &TgTemplateRules {
@@ -88,10 +90,11 @@ fn cover_reply_restore_does_not_fabricate_photo_receipts() {
 
 #[test]
 fn unknown_legacy_cover_is_not_assumed_complete_and_restore_requires_confirmation() {
-    let mut records = vec![
+    let mut records: crate::model::tg::record_history::RecordHistory = vec![
         download_record(30, Some(71), "image", vec![]),
         download_record(31, Some(71), "video", vec![]),
-    ];
+    ]
+    .into();
     reconcile_cover_reply_records(
         &TgTemplateRules {
             publish_mode: "cover_reply".into(),
@@ -108,12 +111,13 @@ fn unknown_legacy_cover_is_not_assumed_complete_and_restore_requires_confirmatio
 
 #[test]
 fn cover_reply_restore_leaves_interrupted_albums_pending() {
-    let mut records = vec![
+    let mut records: crate::model::tg::record_history::RecordHistory = vec![
         download_record(10, Some(51), "image", vec![]),
         download_record(11, Some(51), "image", vec![]),
         download_record(12, Some(52), "video", vec![]),
         download_record(13, Some(52), "image", vec![]),
-    ];
+    ]
+    .into();
 
     reconcile_cover_reply_records(
         &TgTemplateRules {
@@ -164,12 +168,12 @@ fn preview_recovery_skips_confirmed_primary_and_non_videos() {
 fn pending_pause_never_reschedules_after_restart() {
     let mut task = filter_task();
     task.status = "pausing".into();
-    recovery::restore_status(&mut task, true, &[]);
+    recovery::restore_status(&mut task, true, &Default::default());
     assert_eq!(task.status, "paused");
     assert!(!should_schedule_task(&task.status, task.monitor));
     task.rules.preview_enabled = true;
     task.status = "running".into();
-    recovery::restore_status(&mut task, false, &[]);
+    recovery::restore_status(&mut task, false, &Default::default());
     assert_eq!(task.status, "error");
     assert!(!should_schedule_task(&task.status, task.monitor));
 }
@@ -185,7 +189,7 @@ fn missing_part_diagnosis_survives_restart_without_scheduling_a_resend() {
     record.forward_via_upload = true;
     record.publish_in_progress = true;
     record.error = Some(detail.into());
-    snapshot.records = Arc::new(vec![record.clone()]);
+    snapshot.records = Arc::new(vec![record.clone()].into());
     for _ in 0..2 {
         let state = recovery::restore_snapshot(snapshot);
         assert!(!state::can_start(&state));
@@ -217,7 +221,7 @@ fn restored_monitor_blocks_uncertain_sends_and_keeps_confirmed_receipts() {
             record.preview_root_message_id = Some(502);
             record.preview_frames_sent = 3;
         }
-        snapshot.records = Arc::new(vec![record.clone()]);
+        snapshot.records = Arc::new(vec![record.clone()].into());
         snapshot.pending_scan_through = Some(25);
         let bytes = serde_json::to_vec(&snapshot).unwrap();
         let state = recovery::restore_snapshot(serde_json::from_slice(&bytes).unwrap());
@@ -300,10 +304,11 @@ fn empty_dialog_advances_on_first_message_and_date_only_applies_in_date_mode() {
 #[test]
 fn restored_batches_include_preview_only_and_honor_message_group_mode() {
     let mut task = filter_task();
-    let mut records = vec![
+    let mut records: crate::model::tg::record_history::RecordHistory = vec![
         download_record(1, Some(11), "video", vec![]),
         download_record(2, Some(11), "video", vec![]),
-    ];
+    ]
+    .into();
     task.rules.preview_enabled = true;
     assert_eq!(delivery::publish_batches(&task, &records).len(), 1);
     task.rules.group_mode = "message".into();

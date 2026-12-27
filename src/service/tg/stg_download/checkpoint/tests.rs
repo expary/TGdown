@@ -256,7 +256,7 @@ async fn send_intent_must_be_durable_for_each_transport() {
             download_record(16, Some(60), "video", vec![]),
             download_record(17, Some(60), "video", vec![]),
         ];
-        state.records = Arc::new(batch.clone());
+        state.records = Arc::new(batch.clone().into());
         state.record_positions.extend([(16, 0), (17, 1)]);
         state.pending_scan_through = Some(25);
         insert(id, state).await;
@@ -280,10 +280,15 @@ async fn send_intent_must_be_durable_for_each_transport() {
                 .await
                 .unwrap()
                 .records
-                .as_slice(),
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
             batch
         );
-        assert_eq!(cp.0.durable().records.as_slice(), batch);
+        assert_eq!(
+            cp.0.durable().records.iter().cloned().collect::<Vec<_>>(),
+            batch
+        );
         assert!(attempt(journal.begin(&batch, &ids, 0).await).unwrap());
         assert_eq!(sends, 1);
         let durable = cp.0.durable();
@@ -331,7 +336,7 @@ async fn interrupted_second_receipt_never_replays_the_first_or_releases_files_ea
             })
             .collect::<Vec<_>>();
         state.pending_scan_through = Some(25);
-        state.records = Arc::new(batch.clone());
+        state.records = Arc::new(batch.clone().into());
         state.record_positions.extend([(16, 0), (17, 1)]);
         insert(id, state).await;
         let journal = TaskJournal {
@@ -462,7 +467,7 @@ async fn only_a_confirmed_one_shot_completion_releases_the_record_index() {
         let mut s = running_state();
         s.task.monitor = false;
         s.task.rules.publish_mode = "forward".into();
-        s.records = Arc::new(vec![download_record(16, None, "video", vec![501])]);
+        s.records = Arc::new(vec![download_record(16, None, "video", vec![501])].into());
         s.record_positions.insert(16, 0);
         s.pending_scan_through = Some(25);
         insert(id, s).await;

@@ -9,11 +9,12 @@ use std::sync::Arc;
 fn task_list_counts_confirmed_forwarded_records_once() {
     let mut task = filter_task();
     task.downloaded_count = 3;
-    let records = [
+    let records: crate::model::tg::record_history::RecordHistory = vec![
         download_record(1, None, "photo", vec![11, 12]),
         download_record(2, None, "photo", vec![0, -1]),
         download_record(3, None, "photo", vec![]),
-    ];
+    ]
+    .into();
     let local = serde_json::to_value(queries::listed_task(task.clone(), || {
         registry::ReceiptCounts::read(&records, false)
     }))
@@ -40,7 +41,7 @@ async fn failed_preparation_belongs_only_to_the_unreadable_member() {
     let mut missing = download_record(17, Some(8), "video", vec![]);
     missing.local_path = None;
     let last = download_record(18, Some(8), "video", vec![]);
-    state.records = Arc::new(vec![first.clone(), missing, last.clone()]);
+    state.records = Arc::new(vec![first.clone(), missing, last.clone()].into());
     state.record_positions.extend([(16, 0), (17, 1), (18, 2)]);
     let task = state.task.clone();
     registry::test_tasks().await.insert(task.task_id, state);
@@ -63,7 +64,7 @@ fn scoped_intents_distinguish_unsent_album_parts_from_unknown_final_results() {
         download_record(17, Some(1), "video", vec![]),
         download_record(18, Some(1), "video", vec![]),
     ];
-    state.records = Arc::new(rows.clone());
+    state.records = Arc::new(rows.clone().into());
     state.record_positions.extend([(16, 0), (17, 1), (18, 2)]);
     assert!(records::merge_batch(&mut state, &rows, &[19]).is_err());
     records::merge_batch(&mut state, &rows, &[17, 18]).unwrap();
@@ -102,7 +103,7 @@ fn scoped_intents_distinguish_unsent_album_parts_from_unknown_final_results() {
 fn version_covers_receipts_previews_and_errors_but_is_not_checkpointed() {
     let mut state = running_state();
     let mut item = download_record(1, None, "video", vec![]);
-    state.records = Arc::new(vec![item.clone()]);
+    state.records = Arc::new(vec![item.clone()].into());
     state.record_positions.insert(1, 0);
     let version = state.task_view().record_version.unwrap();
     assert_eq!(state.task_view().record_version.as_ref(), Some(&version));
@@ -129,7 +130,7 @@ fn journal_rejects_a_bad_second_item_without_changing_the_first() {
     first.source_media = Some(Photo(21));
     let mut second = download_record(21, Some(77), "image", vec![]);
     second.source_media = Some(Document(22));
-    state.records = Arc::new(vec![first.clone(), second.clone()]);
+    state.records = Arc::new(vec![first.clone(), second.clone()].into());
     state.record_positions = [(20, 0), (21, 1)].into();
     let before = state.snapshot();
     first.publish_root_message_id = Some(501);
@@ -152,10 +153,13 @@ fn journal_rejects_a_bad_second_item_without_changing_the_first() {
 #[tokio::test]
 async fn journal_rejects_mismatched_receipts_and_updates_the_right_position() {
     let mut state = running_state();
-    state.records = Arc::new(vec![
-        download_record(92, None, "video", vec![]),
-        download_record(8, None, "video", vec![]),
-    ]);
+    state.records = Arc::new(
+        vec![
+            download_record(92, None, "video", vec![]),
+            download_record(8, None, "video", vec![]),
+        ]
+        .into(),
+    );
     state.record_positions = [(92, 0), (8, 1)].into();
     let before = state.snapshot();
     assert!(Arc::ptr_eq(&before.records, &state.records));
@@ -186,7 +190,7 @@ fn partially_pending_album_keeps_context_and_first_position() {
         download_record(3, Some(11), "video", vec![]),
         download_record(4, Some(12), "video", vec![9]),
     ];
-    let batches = delivery::publish_batches(&task, &records);
+    let batches = delivery::publish_batches(&task, &records.into());
     assert_eq!(batches.len(), 2);
     assert_eq!(
         batches[0].iter().map(|r| r.message_id).collect::<Vec<_>>(),
@@ -204,7 +208,7 @@ fn contradictory_receipts_stop_recovery_resume_and_cursor_commit() {
             snapshot.task.rules.publish_mode = mode.into();
             let mut record = download_record(21, None, "video", ids.clone());
             record.forward_via_upload = upload;
-            snapshot.records = Arc::new(vec![record]);
+            snapshot.records = Arc::new(vec![record].into());
             let state = recovery::restore_snapshot(snapshot);
             assert_eq!(state.task.status, "error");
             assert!(state.task.error.as_ref().unwrap().contains("核对"));
@@ -231,7 +235,7 @@ fn contradictory_receipts_stop_recovery_resume_and_cursor_commit() {
         let mut snapshot = running_state().snapshot();
         snapshot.pending_scan_through = Some(25);
         snapshot.task.rules.publish_mode = "forward".into();
-        snapshot.records = Arc::new(vec![download_record(21, None, "video", ids)]);
+        snapshot.records = Arc::new(vec![download_record(21, None, "video", ids)].into());
         let state = recovery::restore_snapshot(snapshot);
         let retry = state::pause_transition(&state, false).unwrap();
         assert_eq!(delivery::verify_batch_files(&retry, 25).is_ok(), ready);
@@ -256,11 +260,11 @@ fn destination_scopes_ignore_shared_roots_and_reject_repeated_sends_across_batch
     a.preview_root_message_id = Some(701);
     let mut b = download_record(17, None, "video", vec![]);
     b.publish_root_message_id = Some(701);
-    snapshot.records = Arc::new(vec![a, b.clone()]);
-    receipts::validate(&snapshot.task, &snapshot.records).unwrap();
+    snapshot.records = Arc::new(vec![a, b.clone()].into());
+    receipts::validate(&snapshot.task, snapshot.records.iter()).unwrap();
     let mut wrong = snapshot.task.clone();
     wrong.rules.preview_target_chat_id = Some("-123".into());
-    assert!(receipts::validate(&wrong, &snapshot.records).is_err());
+    assert!(receipts::validate(&wrong, snapshot.records.iter()).is_err());
     let mut state = recovery::restore_snapshot(snapshot);
     b.published_message_ids.push(701);
     assert!(records::merge_batch(&mut state, &[b.clone()], &[]).is_err());

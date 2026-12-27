@@ -18,9 +18,13 @@ pub(crate) fn restored_album(
 ) -> Vec<TgDownloadRecord> {
     let mut state = running_state();
     state.task = task.clone();
-    state.records = Arc::new(records.to_vec());
+    state.records = Arc::new(records.to_vec().into());
     let snapshot = serde_json::from_slice(&serde_json::to_vec(&state.snapshot()).unwrap()).unwrap();
-    Arc::unwrap_or_clone(recovery::restore_snapshot(snapshot).records)
+    recovery::restore_snapshot(snapshot)
+        .records
+        .iter()
+        .cloned()
+        .collect()
 }
 
 pub(super) fn running_state() -> registry::DownloadTaskState {

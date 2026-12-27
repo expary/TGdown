@@ -88,7 +88,10 @@ fn check_record(r: &Record, preview: bool) -> Result<()> {
 pub(super) struct Index(HashMap<Key, i32>);
 
 impl Index {
-    pub(super) fn build(task: &TgDownloadTask, records: &[Record]) -> Result<Self> {
+    pub(super) fn build<'a>(
+        task: &TgDownloadTask,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Result<Self> {
         let mut index = Self::default();
         let scope = Scope::for_task(task);
         for r in records {
@@ -116,7 +119,10 @@ impl Index {
     }
 }
 
-pub(super) fn validate(task: &TgDownloadTask, records: &[Record]) -> Result<()> {
+pub(super) fn validate<'a>(
+    task: &TgDownloadTask,
+    records: impl IntoIterator<Item = &'a Record>,
+) -> Result<()> {
     Index::build(task, records).map(drop)
 }
 

@@ -2084,7 +2084,7 @@ pub(super) async fn process_and_publish(
     batch: &mut [TgDownloadRecord],
     journal: &impl Journal,
 ) -> DeliveryResult<bool> {
-    receipts::validate(task, batch)?;
+    receipts::validate(task, batch.iter())?;
     let rules = &task.rules;
     let account = task.upload_account_id.unwrap_or(task.account_id);
     let chat_id = task.target_chat_id.as_deref().unwrap_or_default();
@@ -2201,7 +2201,7 @@ async fn publish_prepared(
     journal: &impl Journal,
 ) -> DeliveryResult<bool> {
     let rules = &task.rules;
-    receipts::validate(task, batch)?;
+    receipts::validate(task, batch.iter())?;
     record_prepared(batch, media, rules)?;
     if rules.preview_enabled && rules.preview_caption_mode == "original" {
         for record in batch

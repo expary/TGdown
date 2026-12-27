@@ -68,11 +68,14 @@ fn confirmation_counts_are_versioned_and_independent_of_download_counts() {
     state.task.downloaded_count = 3;
     state.task.rules.publish_mode = "single".into();
     state.task.rules.preview_enabled = true;
-    state.records = Arc::new(vec![
-        download_record(1, None, "video", vec![91, 92]),
-        download_record(2, None, "video", vec![]),
-        download_record(3, None, "image", vec![]),
-    ]);
+    state.records = Arc::new(
+        vec![
+            download_record(1, None, "video", vec![91, 92]),
+            download_record(2, None, "video", vec![]),
+            download_record(3, None, "image", vec![]),
+        ]
+        .into(),
+    );
     let row = |s: &DownloadTaskState| SummaryRow::new(&s.task).finish(1, Receipts::capture(s));
     let first = row(&state);
     assert_eq!(

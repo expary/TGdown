@@ -226,7 +226,6 @@ pub(super) fn stage_page_at(
             scanned_through.ok_or_else(|| Error::Message("扫描结果缺少消息游标".into()))?;
         state.pending_scan_through = Some(through);
         let records = state.record_version.edit(&mut state.records);
-        records.reserve(items.len());
         for item in items {
             if state.record_positions.contains_key(&item.message_id) {
                 continue;
@@ -289,7 +288,7 @@ pub(super) fn stage_page_at(
         // the entire initial selection, before handing it to the downloader.
         if state.task.order == "asc" {
             let records = state.record_version.edit(&mut state.records);
-            records[start..].reverse();
+            records.reverse_from(start);
             for (position, record) in records.iter().enumerate().skip(start) {
                 state.record_positions.insert(record.message_id, position);
             }

@@ -1,18 +1,19 @@
 //! SQLite snapshot format v1. A small task stays in the original JSON column.
 //! A large task has one header and independently decodable, fixed-size record
 //! groups. The header, changed groups and obsolete tail commit together.
-use super::{visit_groups, DownloadSnapshot, EncodeCache, TgDownloadRecord};
+use super::{DownloadSnapshot, TgDownloadRecord};
 use crate::common::error::{Error, Result};
+use crate::model::tg::record_history::RecordHistory;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Seek, Write};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tempfile::{spooled_tempfile, SpooledData, SpooledTempFile};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 
 // Persisted layout. Changing the group size requires a new format version.
-const GROUP_SIZE: usize = 32;
+const GROUP_SIZE: usize = crate::model::tg::record_history::SQLITE_GROUP;
 const VERSION: u8 = 1;
 const BACKEND: DbBackend = DbBackend::Sqlite;
 
@@ -25,30 +26,6 @@ struct Header {
     // this header for a runnable task with a missing or empty record list.
     snapshot: DownloadSnapshot,
 }
-
-#[derive(Clone, Default)]
-struct Part {
-    payload: Arc<Vec<u8>>,
-    digest: [u8; 32],
-}
-
-impl AsRef<[u8]> for Part {
-    fn as_ref(&self) -> &[u8] {
-        &self.payload
-    }
-}
-
-impl Part {
-    fn encode(_: usize, records: &[TgDownloadRecord]) -> Result<Self> {
-        let payload = serde_json::to_vec(records)?;
-        Ok(Self {
-            digest: Sha256::digest(&payload).into(),
-            payload: Arc::new(payload),
-        })
-    }
-}
-
-static CACHE: LazyLock<parking_lot::Mutex<EncodeCache<Part>>> = LazyLock::new(Default::default);
 
 // The preflight is a hint only. It avoids staging unchanged history on hot
 // saves. If a large import changes many groups, spool the excess to an
@@ -107,26 +84,30 @@ fn encode(mut snapshot: DownloadSnapshot, existing: &[Option<Checksum>]) -> Resu
     }
     let mut parts = Vec::with_capacity(record_count.div_ceil(GROUP_SIZE));
     let mut digest = Sha256::new();
-    visit_groups(
-        &snapshot,
-        CACHE.try_lock().as_deref_mut(),
-        GROUP_SIZE,
-        Part::encode,
-        |part| {
-            digest.update(part.digest);
-            let staged_len = if existing.get(parts.len()).copied().flatten() == Some(part.digest) {
+    for (index, (rows, cached)) in snapshot.records.sqlite_groups().enumerate() {
+        let previous = existing.get(index).copied().flatten();
+        let part = if let Some(checksum) = cached.get().copied().filter(|d| Some(*d) == previous) {
+            StagedPart {
+                digest: checksum,
+                staged_len: None,
+            }
+        } else {
+            let payload = serde_json::to_vec(rows)?;
+            let checksum = *cached.get_or_init(|| Sha256::digest(&payload).into());
+            let staged_len = if previous == Some(checksum) {
                 None
             } else {
-                staged.write_all(&part.payload)?;
-                Some(part.payload.len())
+                staged.write_all(&payload)?;
+                Some(payload.len())
             };
-            parts.push(StagedPart {
-                digest: part.digest,
+            StagedPart {
+                digest: checksum,
                 staged_len,
-            });
-            Ok(())
-        },
-    )?;
+            }
+        };
+        digest.update(part.digest);
+        parts.push(part);
+    }
     snapshot.records = Arc::default();
     let header = serde_json::to_string(&Header {
         tgdown_sqlite: VERSION,
@@ -230,9 +211,8 @@ async fn commit(
             // A delete, repair or concurrent save invalidated the hint. Recover
             // from this immutable snapshot, never from the cross-save cache.
             let records = snapshot.records.clone();
-            let start = index * GROUP_SIZE;
             tokio::task::spawn_blocking(move || {
-                serde_json::to_vec(&records[start..(start + GROUP_SIZE).min(records.len())])
+                serde_json::to_vec(records.chunk(index, GROUP_SIZE))
             })
             .await
             .map_err(|e| Error::Message(format!("下载任务分段重建中断: {e}")))??
@@ -288,7 +268,7 @@ pub(super) async fn read(
         return Err(Error::Message("下载任务 SQLite 分段缺失".into()));
     }
     let mut digest = Sha256::new();
-    let mut records = Vec::with_capacity(header.record_count);
+    let mut records = RecordHistory::with_capacity(header.record_count);
     for start in (0..count).step_by(READ_PAGE) {
         let end = (start + READ_PAGE).min(count);
         let rows = db

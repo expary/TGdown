@@ -4,8 +4,9 @@ use super::records::{needs_batch, transfer_pending};
 use super::registry::{CompletedSummary, DownloadTaskState, ReceiptCounts};
 use super::source::check_monitor_destinations;
 use crate::common::error::{Error, Result};
-use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
+use crate::model::tg::args::atg_download::TgDownloadTask;
 use crate::model::tg::download_persistence::{DownloadSnapshot, HistoryScan};
+use crate::model::tg::record_history::RecordHistory;
 
 pub(super) fn needs_monitor_seed(task: &TgDownloadTask, cursor: Option<i32>) -> bool {
     task.monitor && task.rules.download_mode == "monitor" && cursor.is_none()
@@ -22,7 +23,7 @@ pub(super) fn validate_history_scan(
     history: Option<HistoryScan>,
     cursor: Option<i32>,
     pending: Option<i32>,
-    records: &[TgDownloadRecord],
+    records: &RecordHistory,
 ) -> Result<()> {
     if let Some(page) = history {
         if page.before <= 0
