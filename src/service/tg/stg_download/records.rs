@@ -315,12 +315,8 @@ pub(super) fn stage_page_at(
         super::daily::stage(state, start, now.date_naive())?;
     }
     // Legacy snapshots may contain failed transfers outside the latest scan.
-    let mut positions = state
-        .records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| transfer_pending(record))
-        .map(|(position, _)| position)
+    let mut positions = super::daily::active(&state.task, state.records.len())
+        .filter(|&position| transfer_pending(&state.records[position]))
         .collect::<Vec<_>>();
     if state.task.rules.publish_mode == "forward" && !positions.is_empty() {
         let records = state.record_version.edit(&mut state.records);
@@ -356,6 +352,9 @@ pub(super) fn start_download(
 ) -> Result<Option<(TgDownloadRecord, tokio_util::sync::CancellationToken)>> {
     if !state.accepting_work() {
         return Ok(None);
+    }
+    if !super::daily::active(&state.task, state.records.len()).contains(&position) {
+        return Err(Error::Message("消息未进入当前下载批次，已阻止下载".into()));
     }
     let record = state
         .record_version

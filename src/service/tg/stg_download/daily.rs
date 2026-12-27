@@ -26,11 +26,20 @@ pub(super) fn view(task: &TgDownloadTask, day: NaiveDate) -> Option<TgDailyQueue
 }
 
 pub(super) fn ready(task: &TgDownloadTask, day: NaiveDate) -> bool {
-    let Some(queue) = view(task, day) else {
+    let (Some(queue), Some(limit)) = (view(task, day), task.rules.daily_limit()) else {
         return false;
     };
-    queue.queued > 0
-        && queue.next_group <= task.rules.daily_limit().unwrap().saturating_sub(queue.used)
+    queue.queued > 0 && limit > 0 && queue.next_group.min(limit) <= limit.saturating_sub(queue.used)
+}
+
+/// The queue is stored after the active prefix. Records before that prefix
+/// may have been cleaned up days ago. Never reopen them to complete a group.
+pub(super) fn active(task: &TgDownloadTask, len: usize) -> std::ops::Range<usize> {
+    let Some(q) = task.daily.filter(|_| task.rules.daily_limit().is_some()) else {
+        return 0..len;
+    };
+    let end = len.saturating_sub(q.queued);
+    end.saturating_sub(q.admitted)..end
 }
 
 fn invalid() -> Error {
@@ -63,6 +72,8 @@ pub(super) fn validate(
     };
     if let Some(q) = queue {
         if q.admitted > start
+            || (q.queued > 0) != q.cursor.is_some()
+            || q.admitted > task.rules.daily_limit().unwrap_or_default()
             || (q.admitted > 0 && frozen.is_none())
             || (queued > 0
                 && (task.rules.daily_limit().is_none() || q.cursor.is_none_or(|id| id <= 0)))
@@ -87,14 +98,15 @@ pub(super) fn validate(
 
 /// Re-evaluate the head after an edit without changing the positions or
 /// previous reservations of an already stored queue.
-pub(super) fn regroup(task: &mut TgDownloadTask, records: &RecordHistory) {
+pub(super) fn regroup(task: &mut TgDownloadTask, records: &RecordHistory) -> Result<()> {
     if let Some(q) = task.daily.as_mut() {
         q.next_group = group_len(
             records,
-            records.len() - q.queued,
+            records.len().checked_sub(q.queued).ok_or_else(invalid)?,
             task.rules.group_mode != "message",
         );
     }
+    Ok(())
 }
 
 /// Called under the task writer before a durable freeze. A retry already has
@@ -103,6 +115,9 @@ pub(super) fn stage(state: &mut DownloadTaskState, start: usize, day: NaiveDate)
     let Some(limit) = state.task.rules.daily_limit() else {
         return Ok(());
     };
+    if limit == 0 {
+        return Err(invalid());
+    }
     let end = state.records.len();
     if start == end && cursor(&state.task).is_none() {
         return Ok(());
@@ -130,7 +145,9 @@ pub(super) fn stage(state: &mut DownloadTaskState, start: usize, day: NaiveDate)
     let albums = state.task.rules.group_mode != "message";
     let mut position = first;
     while position < end {
-        let size = group_len(&state.records, position, albums);
+        // Keep an album intact when it fits on a fresh day. An album larger
+        // than a whole day's limit would otherwise block the FIFO forever.
+        let size = group_len(&state.records, position, albums).min(limit);
         if size > limit.saturating_sub(q.used) {
             break;
         }

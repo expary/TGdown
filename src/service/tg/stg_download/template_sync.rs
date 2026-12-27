@@ -265,7 +265,7 @@ pub(super) fn apply(
     task.media_types = template.media_types.clone();
     task.caption_keywords = template.caption_keywords.clone();
     task.rules = new.clone();
-    super::daily::regroup(task, &snapshot.records);
+    super::daily::regroup(task, &snapshot.records)?;
     task.upload_mode = new.upload_mode.clone();
     source::check_monitor_destinations(task)?;
     if !snapshot.pause_requested

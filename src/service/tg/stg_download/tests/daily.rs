@@ -200,7 +200,8 @@ fn albums_wait_for_room_and_a_template_edit_uses_only_the_extra_allowance() {
     stage(&mut s, day, data, 5);
     assert_eq!(send(&mut s), [1]);
     assert_eq!(s.task.daily.unwrap().next_group, 3);
-    assert!(!daily::ready(&s.task, day.succ_opt().unwrap()));
+    assert!(!daily::ready(&s.task, day));
+    assert!(daily::ready(&s.task, day.succ_opt().unwrap()));
     let mut snap = s.snapshot();
     let mut rule = s.task.rules.clone();
     rule.daily_forward_limit = Some(4);
@@ -227,6 +228,44 @@ fn albums_wait_for_room_and_a_template_edit_uses_only_the_extra_allowance() {
     assert_eq!(s.task.daily.unwrap().queued, 1);
     assert_eq!(s.task.daily.unwrap().used, 4);
     assert_eq!(s.records[0].published_message_ids, [100001]);
+}
+
+#[test]
+fn oversized_album_is_delivered_in_daily_slices_without_reopening_previous_days() {
+    let mut s = source(2, false);
+    let mut day = daily::today();
+    let mut album = items(1..=6);
+    for item in &mut album[..5] {
+        item.grouped_id = Some(42);
+    }
+    for expected in [[1, 2], [3, 4], [5, 6]] {
+        stage(&mut s, day, std::mem::take(&mut album), 6);
+        assert_eq!(send(&mut s), expected);
+        assert_eq!(s.task.daily.unwrap().used, 2);
+        assert!(!daily::ready(&s.task, day));
+        s = restart(&s);
+        day = day.succ_opt().unwrap();
+    }
+    assert_eq!(s.task.status, "completed");
+    assert_eq!(s.task.daily.unwrap().queued, 0);
+}
+
+#[test]
+fn normal_album_waits_for_a_full_day_and_new_arrivals_cannot_jump_ahead() {
+    let mut s = source(3, true);
+    let day = daily::today();
+    let mut data = items(1..=5);
+    for r in &mut data[2..] {
+        r.grouped_id = Some(42);
+    }
+    stage(&mut s, day, data, 5);
+    assert_eq!(send(&mut s), [1, 2]);
+    stage(&mut s, day, items(6..=6), 6);
+    assert!(send(&mut s).is_empty());
+    assert_eq!(s.task.daily.unwrap().queued, 4);
+    stage(&mut s, day.succ_opt().unwrap(), vec![], 6);
+    assert_eq!(send(&mut s), [3, 4, 5]);
+    assert_eq!(s.task.daily.unwrap().queued, 1);
 }
 
 #[test]
@@ -266,6 +305,10 @@ async fn sqlite_daily_queue_survives_restart_and_intake_after_the_cap() {
         .await
         .unwrap();
     let stored = TgDownloadPersistence::load_one(id).await.unwrap();
+    assert!(CHECKPOINTS
+        .before_send(id, &[stored.records[2].clone()], &[3])
+        .await
+        .is_err());
     assert_eq!(stored.records.len(), 10000);
     assert_eq!(stored.task.daily.unwrap().queued, 9998);
     assert_eq!(stored.records[2].status, "queued");
@@ -300,8 +343,7 @@ async fn sqlite_daily_queue_survives_restart_and_intake_after_the_cap() {
         .freeze(id, items(10001..=10002), Some(10002), false, None)
         .await
         .unwrap()
-        .unwrap()
-        .is_empty());
+        .is_none());
     let saved = registry::task_snapshot(id).await.unwrap();
     assert!(delivery::plan_batches(&saved.task, &saved.records).is_empty());
     CHECKPOINTS

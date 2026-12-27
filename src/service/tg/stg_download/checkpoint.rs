@@ -75,6 +75,11 @@ impl<S: SnapshotStore> Checkpoints<S> {
                 // A direct forward has no download positions. Even when all
                 // records came from yesterday's inbox, persist its reservation.
                 let admitted = state.task.daily.is_some_and(|q| q.admitted > 0);
+                if !admitted && super::daily::cursor(&state.task).is_some() {
+                    // No file work. Persist the inbox and the waiting state
+                    // together in finish(), never a spurious interrupted send.
+                    return Ok(None);
+                }
                 let snapshot = (new_selection || !positions.is_empty() || admitted)
                     .then(|| state.writable_snapshot())
                     .transpose()?;
@@ -114,6 +119,15 @@ impl<S: SnapshotStore> Checkpoints<S> {
             .update(|state| {
                 if !state.accepting_work() {
                     return Ok(None);
+                }
+                let active = super::daily::active(&state.task, state.records.len());
+                if ids.iter().any(|id| {
+                    !state
+                        .record_positions
+                        .get(id)
+                        .is_some_and(|i| active.contains(i))
+                }) {
+                    return Err(Error::Message("消息未进入当前转发批次，已阻止发送".into()));
                 }
                 super::daily::before_send(state, super::daily::today())?;
                 merge_batch(state, batch, ids)?;

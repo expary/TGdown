@@ -312,7 +312,10 @@ const passed = []
   queued.status = 'paused'
   assert.doesNotMatch(taskMode.dailySummary(queued), /明日续发/)
   queued.daily.next_group = 8
-  assert.match(taskMode.dailySummary(queued), /相册有 8 条/)
+  queued.status = 'monitoring'
+  assert.match(taskMode.dailySummary(queued), /明日续发/)
+  queued.daily.used = 0
+  assert.doesNotMatch(taskMode.dailySummary(queued), /明日续发/)
   passed.push('daily forwarding limits are separate from the initial scope, queue and receipt counts')
   saveDeferred = undefined
   s.openEdit(original)

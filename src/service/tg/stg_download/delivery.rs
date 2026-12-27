@@ -42,20 +42,23 @@ fn selected_plans(
     select: impl Fn(&TgDownloadRecord) -> bool,
 ) -> Vec<BatchPlan> {
     let rules = &task.rules;
+    let active = super::daily::active(task, records.len());
     // Keep the entire album (and its original position) when only one member
     // remains pending. Do not copy completed albums, captions or file paths.
     let selected_groups: HashSet<_> = if rules.group_mode == "message" {
         HashSet::new()
     } else {
-        records
-            .iter()
+        active
+            .clone()
+            .map(|i| &records[i])
             .filter(|r| r.grouped_id.is_some() && !task.settled(r.message_id) && select(r))
             .filter_map(|r| r.grouped_id)
             .collect()
     };
     let mut batches = Vec::<BatchPlan>::new();
     let mut grouped = HashMap::new();
-    for (position, record) in records.iter().enumerate() {
+    for position in active {
+        let record = &records[position];
         if task.settled(record.message_id) {
             continue;
         }
@@ -274,10 +277,10 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
         .pending_scan_through
         .filter(|_| task.rules.publish_mode == "none");
     let batches = match validate_through {
-        Some(through) => selected_plans(task, &snapshot.records, |r| {
+        Some(through) => selected_plans(&snapshot.task, &snapshot.records, |r| {
             needs_batch(task, r) || pending_copy(&snapshot, r, through)
         }),
-        None => plan_batches(task, &snapshot.records),
+        None => plan_batches(&snapshot.task, &snapshot.records),
     };
     drop(snapshot);
     let journal = TaskJournal {
@@ -356,11 +359,12 @@ pub(super) fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> R
     let task = &snapshot.task;
     let previous = snapshot.last_scanned_message_id.unwrap_or(0);
     receipts::validate(task, snapshot.records.iter())?;
+    let active = super::daily::active(task, snapshot.records.len());
     // A source file or a staging marker cannot substitute for a delivery.
-    for record in snapshot
-        .records
-        .iter()
-        .filter(|r| r.status != "queued" && r.message_id > previous && r.message_id <= through)
+    for record in active
+        .clone()
+        .map(|i| &snapshot.records[i])
+        .filter(|r| r.message_id > previous && r.message_id <= through)
     {
         if record.publish_in_progress
             || needs_primary(record, &task.rules)
@@ -376,7 +380,7 @@ pub(super) fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> R
         return Ok(());
     }
     let cleanup = cleanup_enabled(&task.rules);
-    for record in snapshot.records.iter() {
+    for record in active.map(|i| &snapshot.records[i]) {
         if record.message_id <= previous
             || record.message_id > through
             || !matches!(record.status.as_str(), "downloaded" | "skipped")
