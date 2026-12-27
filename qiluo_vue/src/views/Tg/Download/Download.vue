@@ -1129,28 +1129,45 @@ onUnmounted(() => {
             · 每页 {{ pageSize }} 条</template
           >
         </span>
-        <span v-if="albumGroups.length"
+        <span v-if="albumGroups.length > 1"
           >相册 {{ albumGroups.length }} 组 ·
           {{ albumGroups.reduce((sum, group) => sum + group.records.length, 0) }} 项</span
         >
-      </div>
-      <div v-if="albumGroups.length" class="tg-download__album-panel">
-        <div class="tg-download__relation-heading">相册分组</div>
-        <div class="tg-download__album-groups">
+        <div
+          v-if="albumGroups.length"
+          class="tg-download__album-groups"
+          role="group"
+          aria-label="相册分组"
+        >
           <button
-            v-for="group in albumGroups"
+            v-for="(group, index) in albumGroups"
             :key="group.groupId"
             type="button"
             class="tg-download__album-chip"
-            :class="
+            :aria-pressed="
               detailRelationFilter?.type === 'album' && detailRelationFilter.value === group.groupId
-                ? 'is-active'
-                : ''
             "
             :title="`相册组 ${group.groupId}，${group.records.length} 项`"
             @click="filterByAlbum(group.groupId)"
           >
-            <span>相册 · {{ group.records.length }} 项</span>
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="6" y="3" width="15" height="15" rx="3" />
+              <path d="M6 14l4-4 4 4 3-3 4 4M3 7v11a3 3 0 0 0 3 3h11" />
+            </svg>
+            <span
+              >相册<template v-if="albumGroups.length > 1"> {{ index + 1 }}</template> ·
+              {{ group.records.length }} 项</span
+            >
             <small v-if="!detailIsForward">{{ formatFileSize(group.totalSize) }}</small>
           </button>
         </div>
@@ -1184,7 +1201,13 @@ onUnmounted(() => {
         >
         <BaseButton size="small" @click="detailRelationFilter = null">显示全部记录</BaseButton>
       </div>
-      <ElTable :data="pageRecords" stripe v-loading="detailLoading" class="tg-download__records">
+      <ElTable
+        :data="pageRecords"
+        stripe
+        v-loading="detailLoading"
+        size="small"
+        class="tg-download__records"
+      >
         <template #empty>
           <span v-if="!detailLoading">{{
             detailError
@@ -1204,27 +1227,27 @@ onUnmounted(() => {
                           : '暂无匹配记录'
           }}</span>
         </template>
-        <ElTableColumn prop="message_id" label="消息 ID" width="96" /><ElTableColumn
+        <ElTableColumn prop="message_id" label="消息 ID" width="78" /><ElTableColumn
           label="状态"
-          width="100"
+          width="88"
           ><template #default="{ row }"
             ><ElTag :type="recordStatusType(recordStatus(row))">{{
               recordStatusLabel(recordStatus(row))
             }}</ElTag></template
           ></ElTableColumn
-        ><ElTableColumn v-if="!detailIsForward" label="文件名" min-width="220" show-overflow-tooltip
+        ><ElTableColumn v-if="!detailIsForward" label="文件名" min-width="180" show-overflow-tooltip
           ><template #default="{ row }">{{
             displayFileName(row.file_name)
           }}</template></ElTableColumn
-        ><ElTableColumn label="类型" width="76"
+        ><ElTableColumn label="类型" width="60"
           ><template #default="{ row }">{{
             recordMediaTypeLabel(row.media_type)
           }}</template></ElTableColumn
-        ><ElTableColumn label="消息文字" min-width="158" show-overflow-tooltip
+        ><ElTableColumn label="消息文字" min-width="116" show-overflow-tooltip
           ><template #default="{ row }">{{ row.caption?.trim() || '—' }}</template></ElTableColumn
-        ><ElTableColumn v-if="!detailIsForward" label="大小" width="100"
+        ><ElTableColumn v-if="!detailIsForward" label="大小" width="88"
           ><template #default="{ row }">{{ formatFileSize(row.size) }}</template></ElTableColumn
-        ><ElTableColumn label="关联" min-width="137" show-overflow-tooltip
+        ><ElTableColumn label="关联" min-width="108" show-overflow-tooltip
           ><template #default="{ row }">
             <div class="tg-download__relation-cell">
               <ElTag
@@ -1255,13 +1278,14 @@ onUnmounted(() => {
         ><ElTableColumn
           v-if="detailTask?.rules?.publish_mode && detailTask.rules.publish_mode !== 'none'"
           :label="detailIsForward ? '转发回执' : '发布回执'"
-          min-width="112"
+          min-width="86"
           show-overflow-tooltip
           ><template #default="{ row }">{{ publishReceiptLabel(row) }}</template></ElTableColumn
         ><ElTableColumn
           v-if="!detailIsForward && detailTask?.rules?.preview_enabled"
           label="视频预览"
-          min-width="200"
+          min-width="190"
+          show-overflow-tooltip
           ><template #default="{ row }">
             <span v-if="row.media_type !== 'video'">—</span>
             <span v-else-if="row.preview_root_message_id">
@@ -1270,7 +1294,7 @@ onUnmounted(() => {
             </span>
             <span v-else>{{ row.publish_in_progress ? '待核对' : '未确认' }}</span>
           </template></ElTableColumn
-        ><ElTableColumn v-if="!detailIsForward" label="去重" width="80"
+        ><ElTableColumn v-if="!detailIsForward" label="去重" width="60"
           ><template #default="{ row }">{{
             row.deduplicated ? '是' : '否'
           }}</template></ElTableColumn
@@ -1396,12 +1420,10 @@ onUnmounted(() => {
 .tg-download__detail .el-dialog__header {
   flex: none;
   height: auto;
-  padding: 0 36px 14px 0;
+  padding: 0 36px 10px 0;
 }
 .tg-download__detail .el-dialog__body {
-  padding: 16px 4px 4px !important;
-}
-.tg-download__detail .el-dialog__body {
+  padding: 12px 4px 4px !important;
   overflow-y: auto;
   min-height: 0;
 }
@@ -1423,7 +1445,7 @@ onUnmounted(() => {
   color: var(--el-text-color-primary);
 }
 .tg-download__records-heading {
-  margin: 14px 0 10px;
+  margin: 10px 0 8px;
 }
 .tg-download__records-heading strong {
   font-size: 15px;
@@ -1432,6 +1454,10 @@ onUnmounted(() => {
 .tg-download__records {
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
+}
+.tg-download__records .cell {
+  padding: 0 8px;
+  font-size: 13px;
 }
 .tg-download__records .el-table__empty-block {
   min-height: 92px;
@@ -1463,7 +1489,6 @@ onUnmounted(() => {
     padding: 12px 0 0 !important;
   }
 }
-.tg-download__album-panel,
 .tg-download__reply-panel {
   padding: 10px 12px;
   margin-bottom: 10px;
@@ -1471,10 +1496,9 @@ onUnmounted(() => {
   border-radius: 6px;
   background: var(--el-fill-color-lighter);
 }
-.tg-download__relation-heading {
-  margin-bottom: 8px;
-  color: var(--el-text-color-regular);
-  font-weight: 600;
+.tg-download__album-groups {
+  flex: 1 1 160px;
+  min-width: 0;
 }
 .tg-download__album-groups,
 .tg-download__reply-list {
@@ -1485,16 +1509,21 @@ onUnmounted(() => {
 .tg-download__album-chip {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 6px;
+  padding: 4px 9px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--el-text-color-regular);
-  border: 1px solid var(--el-border-color);
-  border-radius: 16px;
-  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 7px;
+  background: var(--el-fill-color-lighter);
   cursor: pointer;
 }
+.tg-download__album-chip svg {
+  color: var(--el-color-primary);
+}
 .tg-download__album-chip:hover,
-.tg-download__album-chip.is-active {
+.tg-download__album-chip[aria-pressed='true'] {
   color: var(--el-color-primary);
   border-color: var(--el-color-primary);
 }

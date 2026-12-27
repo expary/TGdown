@@ -34,14 +34,6 @@ const confirmed = computed(() =>
 const downloaded = computed(() => props.task.downloaded_count ?? 0)
 const reused = computed(() => props.task.deduplicated_count ?? 0)
 const number = (value?: number) => (value == null ? '—' : value.toLocaleString('zh-CN'))
-const icons = {
-  group: 'M3 6h7l2 2h9v11H3z M3 6V4h7l2 2h7v2',
-  match: 'M3 5h18l-7 8v5l-4 2v-7z',
-  send: 'M3 10l18-7-7 18-3-8z M11 13L21 3',
-  wait: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 7v5l3 2',
-  download: 'M12 3v12m-5-5 5 5 5-5 M4 16v4h16v-4',
-  upload: 'M12 15V3m-5 5 5-5 5 5 M4 16v4h16v-4'
-}
 const sourceLabel = computed(() => (props.task.chat_type === 'channel' ? '来源频道' : '来源群'))
 const targetLabel = computed(() => {
   const kind =
@@ -102,7 +94,7 @@ const forwardNote = computed(() => {
     return '需要重新上传的媒体按文件下载，同一相册会一起发送。已确认的消息会跳过。'
   return 'Telegram 根据消息 ID 直接转发。限制直接转发的媒体会先下载，再重新上传。'
 })
-const resourceCard = (label: string, group?: TgResourceCounts | null, error?: string | null) => {
+const inventoryRow = (label: string, group?: TgResourceCounts | null, error?: string | null) => {
   const available =
     group &&
     [group.photos, group.videos, group.documents].every((n) => Number.isSafeInteger(n) && n >= 0)
@@ -111,23 +103,14 @@ const resourceCard = (label: string, group?: TgResourceCounts | null, error?: st
     value: available
       ? (group.inexact ? '约 ' : '') + number(group.photos + group.videos + group.documents)
       : '—',
-    icon: icons.group,
-    note: available
-      ? '照片 ' +
-        number(group.photos) +
-        ' · 视频 ' +
-        number(group.videos) +
-        ' · 文件 ' +
-        number(group.documents)
-      : props.resourcesLoading
-        ? '统计中…'
-        : error || '群统计暂不可用'
+    counts: available ? group : null,
+    note: props.resourcesLoading ? '统计中…' : error || '群统计暂不可用'
   }
 }
-const cards = computed(() => {
+const inventories = computed(() => {
   const info = props.resources
   const items = [
-    resourceCard(
+    inventoryRow(
       sourceLabel.value,
       info?.source_counts ?? (target.value ? null : info?.counts),
       info?.source_error
@@ -135,80 +118,18 @@ const cards = computed(() => {
   ]
   if (target.value) {
     items.push(
-      resourceCard(
+      inventoryRow(
         targetLabel.value,
         info?.counts,
         info?.target_error || (props.task.upload_mode === 'bot' ? 'Bot 无法读取群历史' : null)
       )
     )
   }
-  items.push({
-    label: '本任务匹配',
-    value: number(total.value),
-    icon: icons.match,
-    note:
-      props.task.rules?.download_mode === 'monitor'
-        ? '仅监听新消息'
-        : props.task.monitor
-          ? '历史与新增消息'
-          : '仅历史消息'
-  })
-  if (forward.value) {
-    const left =
-      total.value == null || confirmed.value == null
-        ? undefined
-        : Math.max(0, total.value - confirmed.value)
-    items.push(
-      {
-        label: '已转发',
-        value: number(confirmed.value),
-        icon: icons.send,
-        note: props.delivery.upload.total
-          ? '含重新上传 ' + number(props.delivery.upload.confirmed) + ' 条'
-          : targetLabel.value + '已确认'
-      },
-      {
-        label: '未确认转发',
-        value: number(left),
-        icon: icons.wait,
-        note:
-          props.delivery.uncertain || props.delivery.failed
-            ? '待核对 ' + props.delivery.uncertain + ' · 失败 ' + props.delivery.failed
-            : left === 0
-              ? '暂无待处理消息'
-              : '尚未收到回执'
-      }
-    )
-  } else {
-    items.push({
-      label: '已下载',
-      value: number(downloaded.value),
-      icon: icons.download,
-      note: '另有 ' + number(reused.value) + ' 项已去重'
-    })
-    if (mode.value === 'publish') {
-      items.push({
-        label: primary.value ? '已上传' : '已发布预览',
-        value: number(
-          primary.value ? confirmed.value : props.ready ? props.delivery.previews : undefined
-        ),
-        icon: icons.upload,
-        note: targetLabel.value + '已确认'
-      })
-    } else {
-      items.push({
-        label: '未完成',
-        value: number(
-          total.value == null
-            ? undefined
-            : Math.max(0, total.value - downloaded.value - reused.value)
-        ),
-        icon: icons.wait,
-        note: '下载失败 ' + number(props.ready ? props.delivery.failed : undefined) + ' 项'
-      })
-    }
-  }
   return items
+})
+const remaining = computed(() => {
+  const done = forward.value ? confirmed.value : downloaded.value + reused.value
+  return total.value == null || done == null ? undefined : Math.max(0, total.value - done)
 })
 </script>
 
@@ -216,12 +137,33 @@ const cards = computed(() => {
   <section class="board" aria-label="任务进度看板">
     <div class="route">
       <span class="peer">
-        {{ sourceLabel }} <b>{{ resources?.source_title || task.peer_id }}</b>
+        <span>{{ sourceLabel }}</span>
+        <b :title="resources?.source_title || undefined">{{
+          resources?.source_title || task.peer_id
+        }}</b>
         <small v-if="resources?.source_title">{{ task.peer_id }}</small>
         <small v-if="resources?.source_protected" class="protection">内容保护</small>
       </span>
+      <svg
+        v-if="target"
+        class="direction"
+        width="18"
+        height="16"
+        viewBox="0 0 18 16"
+        fill="none"
+        aria-hidden="true"
+      >
+        <path
+          d="M1 8h15m-5-5 5 5-5 5"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
       <span v-if="target" class="peer">
-        {{ targetLabel }} <b>{{ resources?.target_title || target }}</b>
+        <span>{{ targetLabel }}</span>
+        <b :title="resources?.target_title || undefined">{{ resources?.target_title || target }}</b>
         <small v-if="resources?.target_title">{{ target }}</small>
         <small v-if="resources?.target_protected" class="protection">内容保护</small>
       </span>
@@ -229,94 +171,124 @@ const cards = computed(() => {
         >模板 · {{ task.template_name }}</span
       >
     </div>
-    <div class="cards" :class="{ dual: target }" :aria-busy="resourcesLoading">
-      <div
-        v-for="card in cards"
-        :key="card.label"
-        class="stat"
-        :class="{
-          inventory: card.icon === icons.group,
-          match: card.icon === icons.match,
-          success: card.icon === icons.send || card.icon === icons.download,
-          waiting: card.icon === icons.wait
-        }"
-      >
-        <div class="stat-label">
+    <div class="overview">
+      <div class="inventories" :aria-busy="resourcesLoading">
+        <div v-for="item in inventories" :key="item.label" class="inventory">
+          <span class="inventory-name">{{ item.label }}</span>
+          <strong>{{ item.value }}</strong>
+          <span v-if="item.counts" class="breakdown">
+            <span
+              >照片 <b>{{ number(item.counts.photos) }}</b></span
+            >
+            <span
+              >视频 <b>{{ number(item.counts.videos) }}</b></span
+            >
+            <span
+              >文件 <b>{{ number(item.counts.documents) }}</b></span
+            >
+          </span>
+          <span v-else class="breakdown">{{ item.note }}</span>
+        </div>
+      </div>
+      <div class="meters" :aria-busy="!total && task.status === 'running'">
+        <template v-if="forward">
+          <ProgressMeter
+            :task-status="task.status"
+            label="转发进度"
+            stage="forward"
+            :done="confirmed"
+            :total="total"
+          />
+          <template v-if="showUpload">
+            <ProgressMeter
+              :task-status="task.status"
+              label="媒体下载"
+              :done="delivery.upload.downloaded"
+              :total="delivery.upload.total"
+            />
+            <ProgressMeter
+              :task-status="task.status"
+              label="重新上传"
+              :done="delivery.upload.confirmed"
+              :total="delivery.upload.total"
+              stage="upload"
+            />
+          </template>
+        </template>
+        <template v-else>
+          <ProgressMeter
+            :task-status="task.status"
+            :label="reused ? '下载进度（含去重）' : '下载进度'"
+            :done="downloaded + reused"
+            :total="total"
+          />
+          <ProgressMeter
+            :task-status="task.status"
+            v-if="primary"
+            label="上传进度"
+            :done="confirmed"
+            :total="ready && total != null ? Math.max(0, total - delivery.excluded) : undefined"
+            stage="upload"
+          />
+          <ProgressMeter
+            :task-status="task.status"
+            v-if="task.rules?.preview_enabled"
+            label="视频预览发布"
+            :done="delivery.previews"
+            :total="ready ? delivery.videos : undefined"
+            stage="preview"
+          />
+        </template>
+      </div>
+    </div>
+    <div class="foot">
+      <div class="summary">
+        <span class="matched">
           <svg
-            width="17"
-            height="17"
+            width="14"
+            height="14"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
+            stroke-width="2"
             stroke-linejoin="round"
             aria-hidden="true"
           >
-            <path :d="card.icon" />
+            <path d="M3 5h18l-7 8v5l-4 2v-7z" />
           </svg>
-          {{ card.label }}
-        </div>
-        <strong>{{ card.value }}</strong>
-        <span>{{ card.note }}</span>
-      </div>
-    </div>
-    <div class="meters" :aria-busy="!total && task.status === 'running'">
-      <template v-if="forward">
-        <ProgressMeter
-          :task-status="task.status"
-          label="转发进度"
-          :done="confirmed"
-          :total="total"
-        />
-        <template v-if="showUpload">
-          <ProgressMeter
-            :task-status="task.status"
-            label="媒体下载"
-            :done="delivery.upload.downloaded"
-            :total="delivery.upload.total"
-          />
-          <ProgressMeter
-            :task-status="task.status"
-            label="重新上传"
-            :done="delivery.upload.confirmed"
-            :total="delivery.upload.total"
-            upload
-          />
+          本任务匹配 <b>{{ number(total) }}</b>
+        </span>
+        <span v-if="task.rules?.download_mode === 'monitor'">仅监听新消息</span>
+        <span v-else-if="task.monitor">历史与新增消息</span>
+        <template v-if="forward">
+          <span
+            >已转发 <b>{{ number(confirmed) }}</b></span
+          >
+          <span v-if="delivery.upload.total"
+            >含重新上传 {{ number(delivery.upload.confirmed) }} 条</span
+          >
+          <span
+            >未确认转发 <b>{{ number(remaining) }}</b></span
+          >
+          <span v-if="delivery.uncertain || delivery.failed" class="warning"
+            >待核对 {{ delivery.uncertain }} · 失败 {{ delivery.failed }}</span
+          >
         </template>
-      </template>
-      <template v-else>
-        <ProgressMeter
-          :task-status="task.status"
-          :label="reused ? '下载进度（含去重）' : '下载进度'"
-          :done="downloaded + reused"
-          :total="total"
-        />
-        <ProgressMeter
-          :task-status="task.status"
-          v-if="primary"
-          label="上传进度"
-          :done="confirmed"
-          :total="ready && total != null ? Math.max(0, total - delivery.excluded) : undefined"
-          upload
-        />
-        <ProgressMeter
-          :task-status="task.status"
-          v-if="task.rules?.preview_enabled"
-          label="视频预览发布"
-          :done="delivery.previews"
-          :total="ready ? delivery.videos : undefined"
-          upload
-        />
-      </template>
-    </div>
-    <div class="foot">
-      <span v-if="forward" :class="{ warning: resources?.target_read_only }">{{
-        forwardNote
-      }}</span>
-      <span v-else-if="delivery.excluded"
-        >{{ delivery.excluded }} 项仅作封面或标题，未计入单独上传进度。</span
-      >
+        <template v-else>
+          <span v-if="reused">已下载 {{ number(downloaded) }}</span>
+          <span>已去重 {{ number(reused) }}</span>
+          <template v-if="mode === 'download'">
+            <span>未完成 {{ number(remaining) }}</span>
+            <span :class="{ warning: delivery.failed }"
+              >下载失败 {{ number(ready ? delivery.failed : undefined) }} 项</span
+            >
+          </template>
+          <span v-else
+            >{{ targetLabel }}已确认
+            {{ number(primary ? confirmed : ready ? delivery.previews : undefined) }} 项</span
+          >
+        </template>
+      </div>
       <span class="refresh">
         <span v-if="checkedAt && !resourcesLoading">资源更新于 {{ checkedAt }}</span>
         <button type="button" :disabled="resourcesLoading" @click="emit('refresh-resources')">
@@ -337,118 +309,159 @@ const cards = computed(() => {
         </button>
       </span>
     </div>
+    <p v-if="forward" class="notice" :class="{ warning: resources?.target_read_only }">{{
+      forwardNote
+    }}</p>
+    <p v-else-if="delivery.excluded" class="notice"
+      >{{ delivery.excluded }} 项仅作封面或标题，未计入单独上传进度。</p
+    >
     <TransferProgress :progress="task.transfer_progress" :task-status="task.status" />
   </section>
 </template>
 
 <style scoped lang="less">
 .board {
-  font-variant-numeric: tabular-nums;
-  margin-bottom: 16px;
-}
-.route {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
+  container: task-board / inline-size;
   margin-bottom: 12px;
+  color: var(--el-text-color-regular);
+  font-variant-numeric: tabular-nums;
   font-size: 13px;
-  color: var(--el-text-color-regular);
-}
-.peer {
-  display: flex;
-  gap: 6px;
-  align-items: baseline;
-  flex-wrap: wrap;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.peer small {
-  font-size: 12px;
-}
-.route b {
-  font-weight: 500;
-  color: var(--el-text-color-primary);
-}
-.template-name {
-  margin-left: auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cards {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-.cards.dual {
-  grid-template-columns: repeat(2, minmax(0, 1.4fr)) repeat(3, minmax(0, 1fr));
-}
-.stat {
-  display: grid;
-  gap: 7px;
-  align-content: start;
-  min-width: 0;
-  padding: 13px 14px;
-  border-radius: 9px;
-  border: 1px solid var(--el-border-color-lighter);
-  background: var(--el-fill-color-lighter);
-  color: var(--el-text-color-regular);
-}
-.stat-label {
-  display: flex;
-  gap: 7px;
-  align-items: center;
-  font-weight: 500;
-  font-size: 14px;
-}
-.stat svg {
-  color: var(--el-color-primary);
-}
-.stat.match svg {
-  color: #9381e5;
-}
-.stat.success svg,
-.stat.success strong {
-  color: var(--el-color-success-dark-2);
-}
-.stat.waiting svg {
-  color: var(--el-color-warning);
-}
-.stat strong {
-  font-size: 28px;
-  font-weight: 600;
-  line-height: 1.2;
-  color: var(--el-text-color-primary);
-  overflow-wrap: anywhere;
-}
-.stat > span,
-.foot {
-  color: var(--el-text-color-regular);
-  font-size: 12px;
   line-height: 1.5;
 }
-.meters {
-  display: grid;
-  gap: 14px;
-  margin-top: 18px;
-}
-.stat > span {
-  overflow-wrap: anywhere;
-}
+.route,
+.peer,
 .foot,
+.summary,
+.matched,
 .refresh,
 .refresh button {
   display: flex;
   align-items: center;
+}
+.route {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 1px 10px;
+}
+.peer {
   gap: 6px;
+  min-width: 0;
+  max-width: calc(50% - 22px);
+}
+.peer:only-child {
+  max-width: 100%;
+}
+.peer > span,
+.peer small,
+.direction {
+  flex-shrink: 0;
+}
+.peer b,
+.template-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.peer small,
+.direction,
+.template-name,
+.refresh {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.board b {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.template-name {
+  margin-left: auto;
+}
+.overview {
+  display: grid;
+  grid-template-columns: minmax(308px, 33%) minmax(0, 1fr);
+  align-items: center;
+  padding: 14px 0;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 12px;
+  background: var(--el-fill-color-lighter);
+}
+.inventories {
+  display: grid;
+  gap: 8px;
+  padding: 0 16px;
+  min-width: 0;
+}
+.inventory,
+.inventory-name,
+.breakdown {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.inventory,
+.breakdown {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  overflow-wrap: anywhere;
+}
+.inventory-name::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #509eff;
+}
+.inventory + .inventory .inventory-name::before {
+  background: #26c5a6;
+}
+.inventory strong {
+  color: var(--el-text-color-primary);
+  font-size: 18px;
+  font-weight: 600;
+}
+.breakdown {
+  font-size: 12px;
+  column-gap: 12px;
+  margin-left: auto;
+}
+.breakdown b {
+  font-weight: 500;
+}
+.meters {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  min-width: 0;
+  border-left: 1px solid var(--el-border-color);
+}
+.meters > * + * {
+  position: relative;
+}
+.meters > * + *::before {
+  content: '';
+  position: absolute;
+  inset: 14% auto 14% 0;
+  border-left: 1px solid var(--el-border-color-lighter);
+}
+.foot,
+.summary {
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  font-size: 12px;
 }
 .foot {
-  flex-wrap: wrap;
-  margin-top: 8px;
+  margin-top: 6px;
 }
-.foot > span:not(.refresh) {
-  flex: 1 1 340px;
+.summary > span + span {
+  border-left: 1px solid var(--el-border-color);
+  padding-left: 12px;
+  line-height: 1.1;
+}
+.matched {
+  gap: 5px;
+}
+.matched svg {
+  color: var(--el-text-color-secondary);
 }
 .refresh {
   margin-left: auto;
@@ -456,6 +469,7 @@ const cards = computed(() => {
 }
 .refresh button {
   padding: 4px 0;
+  gap: 4px;
   background: transparent;
   border: 0;
   font-size: inherit;
@@ -469,64 +483,99 @@ const cards = computed(() => {
   cursor: wait;
   color: var(--el-text-color-secondary);
 }
+.notice {
+  margin: 4px 0 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .warning,
-.protection {
+.peer .protection {
   color: var(--el-color-warning-dark-2);
 }
-.protection {
+.peer .protection {
   padding: 1px 6px;
   background: var(--el-color-warning-light-9);
   border-radius: 4px;
 }
 .board :deep(.tg-transfer-progress) {
   max-width: none;
-  padding: 12px 14px;
+  margin-top: 6px;
+  padding: 9px 12px;
   background: var(--el-fill-color-light);
   border-radius: 8px;
 }
-@media (max-width: 970px) {
-  .cards {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+@container task-board (min-width: 871px) {
+  .overview:has(.meters > :only-child) {
+    grid-template-columns: 1fr 1fr;
   }
-  .cards.dual {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+  .overview:has(.meters > :only-child) .inventories {
+    width: 100%;
+    max-width: 400px;
+    justify-self: center;
   }
-  .dual .stat {
-    grid-column: span 2;
+  .board :deep(.tg-transfer-progress) {
+    display: grid;
+    grid-template-columns: auto minmax(100px, 1fr) auto;
+    gap: 6px 15px;
+    align-items: center;
   }
-  .dual .inventory {
-    grid-column: span 3;
+  .board :deep(.tg-transfer-progress__summary),
+  .board :deep(.tg-transfer-progress__metrics) {
+    margin: 0;
   }
-  .stat {
-    gap: 4px;
-    text-wrap: pretty;
-    padding: 10px;
+  .board :deep(.tg-transfer-progress__notice) {
+    grid-column: 1 / -1;
+    margin: 0;
   }
-  .stat strong {
-    font-size: 23px;
+}
+@container task-board (max-width: 870px) {
+  .overview {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 10px 12px;
+    gap: 10px;
   }
+  .inventories {
+    padding: 0;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+    gap: 4px 20px;
+  }
+  .meters {
+    padding-top: 10px;
+    border-left: 0;
+    border-top: 1px solid var(--el-border-color-lighter);
+  }
+}
+@container task-board (max-width: 630px) {
   .route {
-    gap: 4px 6px;
-    margin-bottom: 10px;
+    gap: 4px;
+    margin-bottom: 8px;
     font-size: 12px;
   }
   .peer {
     width: 100%;
+    max-width: 100%;
+  }
+  .direction {
+    display: none;
   }
   .template-name {
     margin-left: 0;
   }
-}
-@media (max-width: 520px) {
-  .dual .stat:not(.inventory) {
-    padding: 9px 6px;
-  }
-  .dual .stat:not(.inventory) svg {
-    display: none;
-  }
-  .stat-label {
+  .inventory {
     font-size: 12px;
+  }
+  .breakdown {
+    column-gap: 8px;
+  }
+  .summary {
+    gap: 4px 10px;
+  }
+  .summary > span + span {
+    padding-left: 0;
+    border-left: 0;
+  }
+  .inventory strong {
+    font-size: 15px;
   }
   .refresh button {
     min-height: 32px;
