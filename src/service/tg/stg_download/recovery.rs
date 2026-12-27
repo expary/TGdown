@@ -3,7 +3,7 @@
 use super::registry::{self, DownloadTaskState};
 use super::runner;
 use super::source::check_monitor_destinations;
-use super::state::{completed_summary, seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
+use super::state::{seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
 use crate::common::error::Result;
 use crate::model::tg::args::atg_download::TgDownloadTask;
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
@@ -172,12 +172,16 @@ pub(super) fn normalize_snapshot(snapshot: DownloadSnapshot) -> DownloadSnapshot
 }
 
 pub(super) fn restore_snapshot(snapshot: DownloadSnapshot) -> DownloadTaskState {
+    // Hash the durable representation before legacy normalization. An interrupted
+    // transfer must not become eligible merely because recovery fixed its status.
+    let summary = super::archive::summarize(&snapshot);
+    let status = snapshot.task.status.clone();
     let mut snapshot = normalize_snapshot(snapshot);
-    if let Some(summary) = completed_summary(&snapshot) {
+    if let Some(summary) = summary.filter(|_| status == snapshot.task.status) {
         // Avoid building a transient message index just to throw it away.
         snapshot.records = Arc::default();
         let mut archived = DownloadTaskState::from_snapshot(snapshot);
-        archived.archive(summary);
+        drop(archived.archive(summary));
         return archived;
     }
     DownloadTaskState::from_snapshot(snapshot)
@@ -187,7 +191,10 @@ pub async fn restore_tasks() -> Result<()> {
     let loaded = TgDownloadPersistence::visit_saved(|snapshot| async move {
         // Normalize one task at a time before registration. No DB connection or
         // registry guard is held while rebuilding indexes and counting receipts.
-        registry::register(restore_snapshot(snapshot)).await
+        let state = tokio::task::spawn_blocking(move || restore_snapshot(snapshot))
+            .await
+            .map_err(|e| crate::common::error::Error::Message(format!("下载任务恢复中断: {e}")))?;
+        registry::register(state).await
     })
     .await?;
     if loaded == 0 {

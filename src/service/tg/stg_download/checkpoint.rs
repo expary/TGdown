@@ -3,7 +3,7 @@
 
 use super::records::{merge_batch, stage_page_at};
 use super::registry::{self, lock_task, DownloadTaskState};
-use super::state;
+use super::{archive, state};
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask, TgMediaItem};
 use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
@@ -21,11 +21,15 @@ pub(super) enum Write {
 
 // The application and failure-injection tests exercise exactly the same ordering.
 pub(super) trait SnapshotStore: Sync {
+    async fn load(&self, id: i64) -> Result<DownloadSnapshot>;
     async fn save(&self, reason: Write, snapshot: &DownloadSnapshot) -> Result<()>;
     async fn delete(&self, id: i64) -> Result<()>;
 }
 
 impl SnapshotStore for TgDownloadPersistence {
+    async fn load(&self, id: i64) -> Result<DownloadSnapshot> {
+        TgDownloadPersistence::load_one(id).await
+    }
     async fn save(&self, reason: Write, snapshot: &DownloadSnapshot) -> Result<()> {
         tracing::trace!(
             task_id = snapshot.task.task_id,
@@ -63,13 +67,44 @@ impl<S: SnapshotStore> Checkpoints<S> {
 
     pub(super) async fn control(&self, id: i64, pause: bool) -> Result<TgDownloadTask> {
         let writer = lock_task(id).await?;
+        let archived = writer
+            .update(|s| Ok(s.archived.map(|a| (a, s.task_view()))))
+            .await?;
+        if let Some((summary, task)) = archived {
+            if pause && task.status == "paused" {
+                return Ok(task);
+            }
+            if pause || !matches!(task.status.as_str(), "paused" | "error") {
+                return Err(Error::bad_request("任务当前不能执行该操作"));
+            }
+            let saved = archive::verify(self.0.load(id).await?, summary).await?;
+            let restored =
+                tokio::task::spawn_blocking(move || DownloadTaskState::from_snapshot(saved))
+                    .await
+                    .map_err(|e| Error::Message(format!("下载任务索引恢复中断: {e}")))?;
+            let next = state::pause_transition(&restored, false)?;
+            // Do not expose the records or admit a worker until resume itself is durable.
+            self.0.save(Write::Control, &next).await?;
+            return writer
+                .update(|s| {
+                    s.hydrate(restored);
+                    Ok(state::apply_control(s, next))
+                })
+                .await;
+        }
         let snapshot = writer.update(|s| state::pause_transition(s, pause)).await?;
         // Do not expose pending or cancel reads on a failed write. In-flight
         // transfers can finish during the save, so merge control fields only.
         self.0.save(Write::Control, &snapshot).await?;
-        writer
-            .update(|s| Ok(state::apply_control(s, snapshot)))
-            .await
+        let summary = archive::after_save(&snapshot).await;
+        let (task, retired) = writer
+            .update(|s| {
+                let task = state::apply_control(s, snapshot);
+                Ok((task, summary.map(|summary| s.archive(summary))))
+            })
+            .await?;
+        drop(retired);
+        Ok(task)
     }
 
     /// None stops this cycle before any transfer. A partial history page is
@@ -187,10 +222,11 @@ impl<S: SnapshotStore> Checkpoints<S> {
         let candidate = state::end_snapshot(snapshot, result, seeding);
         let saved = self.0.save(Write::Finish, &candidate).await;
         // Count receipts outside the registry, after the final save is confirmed.
-        let archive = saved
-            .as_ref()
-            .ok()
-            .and_then(|_| state::completed_summary(&candidate));
+        let archive = if saved.is_ok() {
+            archive::after_save(&candidate).await
+        } else {
+            None
+        };
         // Only a successful commit may publish a cursor and clear the frozen range.
         let retired = writer
             .update(|s| {

@@ -51,6 +51,11 @@ impl Store {
 }
 
 impl SnapshotStore for Store {
+    async fn load(&self, id: i64) -> Result<DownloadSnapshot> {
+        let saved = self.durable();
+        assert_eq!(id, saved.task.task_id);
+        Ok(saved)
+    }
     async fn save(&self, reason: Write, snapshot: &DownloadSnapshot) -> Result<()> {
         if self.delay_control && reason == Write::Control {
             self.entered.notify_one();
@@ -504,6 +509,151 @@ async fn only_a_confirmed_one_shot_completion_releases_the_record_index() {
             assert_eq!(cp.0.attempts(), [Write::Progress, Write::Finish]);
         }
         assert_eq!(cp.0.durable().records[0].published_message_ids, [501]);
+        remove(id).await;
+    }
+}
+
+fn stopped(id: i64, status: &str) -> DownloadSnapshot {
+    let mut snapshot = running_state().snapshot();
+    snapshot.task.task_id = id;
+    snapshot.task.monitor = true;
+    snapshot.task.rules.publish_mode = "individual".into();
+    snapshot.task.target_count = 65;
+    snapshot.task.downloaded_count = 65;
+    snapshot.task.status = status.into();
+    snapshot.task.error = (status == "error").then(|| "source unavailable".into());
+    snapshot.pause_requested = status == "paused";
+    snapshot.last_scanned_message_id = Some(65);
+    snapshot.records = Arc::new(
+        (1..=65)
+            .map(|n| download_record(n, None, "video", vec![n + 500]))
+            .collect(),
+    );
+    snapshot
+}
+
+#[test]
+fn frozen_or_unconfirmed_stopped_history_is_never_retired() {
+    for case in 0..10 {
+        let mut snapshot = stopped(881, "paused");
+        let record = &mut Arc::make_mut(&mut snapshot.records)[53];
+        match case {
+            0 => record.published_message_ids.clear(),
+            1 => record.publish_in_progress = true,
+            2 => snapshot.pending_scan_through = Some(68),
+            3 => record.preview_frames_sent = 1,
+            4 => snapshot.task.rules.preview_enabled = true,
+            5 => record.published_message_ids = vec![501],
+            6 => record.status = "failed".into(),
+            7 => record.message_id = 40,
+            8 => record.record_id = 20,
+            _ => snapshot.last_scanned_message_id = Some(64),
+        }
+        let restored = restore_snapshot(snapshot);
+        assert!(restored.archived.is_none(), "case {case}");
+        assert_eq!(restored.records.len(), 65);
+    }
+}
+
+#[tokio::test]
+async fn paused_and_failed_monitors_validate_the_whole_history_before_manual_resume() {
+    for (id, status) in [(-88001, "paused"), (-88002, "error")] {
+        let cp = Checkpoints(Store::default());
+        let original = stopped(id, status);
+        cp.0.save(Write::Finish, &original).await.unwrap();
+        let restored = restore_snapshot(original.clone());
+        assert!(restored.archived.is_some() && restored.records.is_empty());
+        let version = restored.record_version.token;
+        insert(id, restored).await;
+        assert!(cp.progress(id).await.is_err());
+        if status == "paused" {
+            assert_eq!(cp.control(id, true).await.unwrap().status, "paused");
+        }
+        for case in 0..6 {
+            let mut changed = original.clone();
+            match case {
+                0 => changed.task.account_id += 1,
+                1 => changed.last_scanned_message_id = Some(66),
+                2 => Arc::make_mut(&mut changed.records).reverse_from(1),
+                3 => Arc::make_mut(&mut changed.records)[55].published_message_ids = vec![9911],
+                4 => changed.task.target_chat_id = Some("-10123".into()),
+                _ => changed.task.created_at = "another time".into(),
+            }
+            cp.0.save(Write::Finish, &changed).await.unwrap();
+            assert!(cp.control(id, false).await.is_err(), "{case}");
+            assert_eq!(cp.0.durable().records, changed.records);
+            registry::read(id, |s| {
+                assert!(s.archived.is_some() && s.records.is_empty());
+                assert_eq!(s.task.status, status);
+                assert_eq!(s.task.error, original.task.error);
+                assert_eq!(s.record_version.token, version);
+                assert!(!state::can_start(s));
+            })
+            .await
+            .unwrap();
+        }
+        cp.0.save(Write::Finish, &original).await.unwrap();
+        cp.0.fail(Write::Control, Fault::Reject);
+        assert!(cp.control(id, false).await.is_err());
+        assert!(registry::read(id, |s| s.archived.is_some()).await.unwrap());
+        assert_eq!(cp.control(id, false).await.unwrap().status, "pending");
+        registry::read(id, |s| {
+            assert!(s.archived.is_none() && state::can_start(s));
+            assert_eq!(s.record_version.token, version);
+            assert_eq!(s.records, original.records);
+            assert_eq!(s.record_positions[&65], 64);
+            assert_eq!(s.next_record_id, 66);
+            assert_eq!(s.last_scanned_message_id, Some(65));
+            assert!(s.records.iter().all(|r| !needs_primary(r, &s.task.rules)));
+        })
+        .await
+        .unwrap();
+        assert_eq!(cp.0.durable().records, original.records);
+        cp.delete(id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_successfully_saved_idle_pauses_and_monitor_errors_release_history() {
+    for (id, fail, pause) in [
+        (-88003, false, true),
+        (-88004, true, true),
+        (-88005, false, false),
+        (-88006, true, false),
+    ] {
+        let cp = Checkpoints(Store::default());
+        let original = stopped(id, if pause { "monitoring" } else { "running" });
+        let mut state = DownloadTaskState::from_snapshot(original.clone());
+        state.running = !pause;
+        insert(id, state).await;
+        if fail {
+            cp.0.fail(
+                if pause { Write::Control } else { Write::Finish },
+                Fault::Reject,
+            );
+        }
+        let result = if pause {
+            cp.control(id, true).await.map(drop)
+        } else {
+            cp.finish(
+                id,
+                Err(Error::Message("source unavailable".into())),
+                false,
+                |_, _| Ok(()),
+            )
+            .await
+        };
+        assert_eq!(result.is_err(), fail);
+        registry::read(id, |s| {
+            assert_eq!(s.archived.is_none(), fail);
+            if fail {
+                assert_eq!(s.records, original.records);
+            } else {
+                assert!(s.records.is_empty());
+            }
+        })
+        .await
+        .unwrap();
         remove(id).await;
     }
 }

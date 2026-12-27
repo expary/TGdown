@@ -1,5 +1,6 @@
 //! Download service entry points used by the router and application startup.
 
+mod archive;
 mod checkpoint;
 mod commands;
 mod delivery;

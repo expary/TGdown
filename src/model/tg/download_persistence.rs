@@ -32,6 +32,28 @@ pub struct DownloadSnapshot {
     pub pause_requested: bool,
 }
 
+impl DownloadSnapshot {
+    // Include rules, sender and destination, cursors, ordering and every receipt.
+    // A durable replacement can have identical counts and a valid storage checksum.
+    pub(crate) fn fingerprint(&self) -> Result<[u8; 32]> {
+        let mut header = self.clone();
+        header.records = Default::default();
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&header)?);
+        for (rows, cached) in self.records.sqlite_groups() {
+            let digest = match cached.get() {
+                Some(d) => *d,
+                None => {
+                    let bytes = serde_json::to_vec(rows)?;
+                    *cached.get_or_init(|| Sha256::digest(bytes).into())
+                }
+            };
+            hash.update(digest);
+        }
+        Ok(hash.finalize().into())
+    }
+}
+
 // Keep existing TEXT rows readable. MySQL 5.7 also limits the size of a single
 // packet, so a wider column alone cannot safely hold long-running monitors.
 const INLINE_BYTES: usize = u16::MAX as usize;

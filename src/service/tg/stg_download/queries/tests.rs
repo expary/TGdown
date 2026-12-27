@@ -237,3 +237,67 @@ async fn sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten(
     commands::delete(id + 1).await.unwrap();
     assert!(list_tasks().await.list.is_empty());
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+#[ignore = "run alone with lowmem and TGDOWN_DATABASE_URL=sqlite::memory:"]
+async fn sqlite_idle_monitor_details_and_resume_use_the_same_durable_version() {
+    use super::super::{checkpoint::CHECKPOINTS, recovery::restore_snapshot};
+    let db = &crate::config::APPCOFIG.databases;
+    assert!(db.len() == 1 && db[0].uri == "sqlite::memory:");
+    assert!(TgDownloadPersistence::load_all().await.unwrap().is_empty());
+    let id = 88007;
+    let mut original = sample(id, "2026-01-01T01:10:00Z", "paused").snapshot();
+    original.task.monitor = true;
+    original.task.rules.publish_mode = "individual".into();
+    original.task.target_count = 65;
+    original.task.downloaded_count = 65;
+    original.pause_requested = true;
+    original.last_scanned_message_id = Some(65);
+    original.records = Arc::new(
+        (1..=65)
+            .map(|i| download_record(i, None, "video", vec![i + 500]))
+            .collect(),
+    );
+    TgDownloadPersistence::save_state(&original).await.unwrap();
+    let saved = TgDownloadPersistence::load_one(id).await.unwrap();
+    registry::register(restore_snapshot(saved)).await.unwrap();
+    assert!(registry::read(id, |s| s.archived.is_some()).await.unwrap());
+    let mut bad = original.clone();
+    Arc::make_mut(&mut bad.records)[8].published_message_ids = vec![9001];
+    TgDownloadPersistence::save_state(&bad).await.unwrap();
+    assert!(detail(id).await.is_err());
+    assert!(CHECKPOINTS.control(id, false).await.is_err());
+    assert_eq!(
+        TgDownloadPersistence::load_one(id).await.unwrap().records,
+        bad.records
+    );
+    TgDownloadPersistence::save_state(&original).await.unwrap();
+    let (a, b) = tokio::join!(detail(id), detail(id));
+    assert_eq!(a.unwrap().records, original.records);
+    assert_eq!(b.unwrap().records, original.records);
+    assert!(registry::read(id, |s| s.records.is_empty()).await.unwrap());
+    let writer = registry::lock_task(id).await.unwrap();
+    let mut resume = Box::pin(CHECKPOINTS.control(id, false));
+    assert!(futures::poll!(&mut resume).is_pending());
+    let mut late = Box::pin(detail(id));
+    assert!(futures::poll!(&mut late).is_pending());
+    assert_eq!(list_tasks().await.list[0].task.status, "paused");
+    drop(writer);
+    assert_eq!(resume.await.unwrap().status, "pending");
+    assert!(late.await.is_err());
+    assert_eq!(detail(id).await.unwrap().records, original.records);
+    assert_eq!(
+        CHECKPOINTS.control(id, true).await.unwrap().status,
+        "paused"
+    );
+    let writer = registry::lock_task(id).await.unwrap();
+    let mut deletion = Box::pin(CHECKPOINTS.delete(id));
+    assert!(futures::poll!(&mut deletion).is_pending());
+    let mut late = Box::pin(detail(id));
+    assert!(futures::poll!(&mut late).is_pending());
+    drop(writer);
+    deletion.await.unwrap();
+    assert!(late.await.is_err());
+    assert!(list_tasks().await.list.is_empty());
+}

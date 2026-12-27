@@ -1,7 +1,7 @@
 //! Task eligibility, pause requests, recovery guards and cursor transitions.
 
 use super::records::{needs_batch, transfer_pending};
-use super::registry::{CompletedSummary, DownloadTaskState, ReceiptCounts};
+use super::registry::DownloadTaskState;
 use super::source::check_monitor_destinations;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::TgDownloadTask;
@@ -165,31 +165,6 @@ pub(super) fn can_start(state: &DownloadTaskState) -> bool {
         && state.archived.is_none()
         && !state.pause_requested
         && should_schedule_task(&state.task.status, state.task.monitor)
-}
-
-// Only a durable, terminal, one-shot task may release its record index. Never
-// turn an interrupted, frozen or uncertain task into a read-only summary.
-pub(super) fn completed_summary(snapshot: &DownloadSnapshot) -> Option<CompletedSummary> {
-    if snapshot.task.status != "completed"
-        || snapshot.task.monitor
-        || snapshot.pause_requested
-        || snapshot.history_scan.is_some()
-        || snapshot.pending_scan_through.is_some()
-        || snapshot.records.is_empty()
-        || snapshot
-            .records
-            .iter()
-            .any(|r| transfer_pending(r) || r.publish_in_progress)
-    {
-        return None;
-    }
-    Some(CompletedSummary {
-        record_count: snapshot.records.len(),
-        receipts: ReceiptCounts::read(
-            &snapshot.records,
-            snapshot.task.rules.publish_mode == "cover_reply",
-        ),
-    })
 }
 
 pub(super) fn end_snapshot(

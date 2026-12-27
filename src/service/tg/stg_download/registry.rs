@@ -80,15 +80,15 @@ impl RecordVersion {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CompletedSummary {
-    pub(super) record_count: usize,
-    pub(super) receipts: ReceiptCounts,
-}
+type RetiredHistory = (
+    Arc<RecordHistory>,
+    HashMap<i32, usize>,
+    std::result::Result<receipts::Index, String>,
+);
 
 pub(super) struct DownloadTaskState {
-    // A completed one-shot task is read-only. Its records remain in storage.
-    pub(super) archived: Option<CompletedSummary>,
+    // A durable terminal or idle stopped task has no writable records until reloaded.
+    pub(super) archived: Option<super::archive::Summary>,
     pub(super) record_version: RecordVersion,
     pub(super) created_instant: Option<chrono::DateTime<chrono::FixedOffset>>,
     pub(super) resources: Arc<resources::ResourceCache>,
@@ -167,12 +167,24 @@ impl DownloadTaskState {
     }
 
     /// Retire the large allocations outside the registry guard after a successful save.
-    pub(super) fn archive(&mut self, summary: CompletedSummary) -> Arc<RecordHistory> {
+    pub(super) fn archive(&mut self, summary: super::archive::Summary) -> RetiredHistory {
         self.archived = Some(summary);
         self.record_version.counts = Arc::new(std::sync::OnceLock::from(summary.receipts));
-        self.record_positions = HashMap::new();
-        self.receipt_index = Ok(Default::default());
-        std::mem::take(&mut self.records)
+        (
+            std::mem::take(&mut self.records),
+            std::mem::take(&mut self.record_positions),
+            std::mem::replace(&mut self.receipt_index, Ok(Default::default())),
+        )
+    }
+
+    // Install only the hydrated history. The registry identity, resource cache,
+    // version and task writer belong to the original entry and must survive.
+    pub(super) fn hydrate(&mut self, loaded: Self) {
+        self.archived = None;
+        self.records = loaded.records;
+        self.receipt_index = loaded.receipt_index;
+        self.record_positions = loaded.record_positions;
+        self.next_record_id = loaded.next_record_id;
     }
 
     #[cfg(test)]
@@ -182,9 +194,7 @@ impl DownloadTaskState {
 
     pub(super) fn writable_snapshot(&self) -> Result<DownloadSnapshot> {
         if self.archived.is_some() {
-            return Err(Error::Message(
-                "已完成任务仅保留摘要，不能覆盖历史记录".into(),
-            ));
+            return Err(Error::Message("任务仅保留摘要，不能覆盖历史记录".into()));
         }
         Ok(DownloadSnapshot {
             task: self.task.clone(),

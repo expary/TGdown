@@ -1,9 +1,8 @@
 //! Projections for the download page, analysis page and paged workplace.
 //! Keep transfer lookups and receipt counting out of the registry guard.
-use super::recovery::normalize_snapshot;
+use super::archive;
 use super::registry::{self, DownloadTaskState, ReceiptCounts};
 use super::resources;
-use super::state::completed_summary;
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::*;
 use crate::model::tg::download_persistence::TgDownloadPersistence;
@@ -232,21 +231,16 @@ pub(super) async fn detail(task_id: i64) -> Result<TgDownloadTaskDetail> {
         // Serialize reads of a cold task with deletion, without blocking the
         // registry or a hot task's downloads. Reject replacement after ID reuse.
         let _writer = registry::lock_task(task_id).await?;
-        let current = registry::read(task_id, |s| s.record_version.token.to_string()).await?;
-        if task.record_version.as_ref() != Some(&current) {
+        let current = registry::read(task_id, |s| {
+            (s.record_version.token.to_string(), s.archived)
+        })
+        .await?;
+        if task.record_version.as_ref() != Some(&current.0) || current.1 != Some(expected) {
             return Err(Error::not_found("下载任务已变更，请刷新列表"));
         }
-        let saved = normalize_snapshot(TgDownloadPersistence::load_one(task_id).await?);
-        if saved.task.account_id != task.account_id
-            || saved.task.peer_id != task.peer_id
-            || saved.task.created_at != task.created_at
-            || completed_summary(&saved) != Some(expected)
-        {
-            return Err(Error::Message(
-                "下载任务历史与摘要不一致，请核对快照".into(),
-            ));
-        }
-        saved.records
+        archive::verify(TgDownloadPersistence::load_one(task_id).await?, expected)
+            .await?
+            .records
     } else {
         records
     };
