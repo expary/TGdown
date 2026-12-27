@@ -2,13 +2,13 @@
 import {
   ElDivider,
   ElInput,
-  ElInputNumber,
   ElOption,
   ElRadio,
   ElRadioGroup,
   ElSelect,
   ElSwitch
 } from 'element-plus'
+import CoverOptions from './CoverOptions.vue'
 import { BaseButton } from '@/components/Button'
 import type { TgTemplateRules } from '@/api/tgdownload'
 
@@ -73,29 +73,6 @@ const rules = defineModel<TgTemplateRules>({ required: true })
   </div>
   <template v-if="rules.publish_mode === 'cover_reply'">
     <ElDivider content-position="left">封面</ElDivider>
-    <div class="tg-template__field">
-      <span>封面来源</span>
-      <ElSelect v-model="rules.cover_source" aria-label="封面来源">
-        <ElOption label="优先原图，缺少时从视频截图" value="auto" />
-        <ElOption label="来源中的原始图片" value="original" />
-        <ElOption label="从视频取帧，忽略同组图片" value="video" />
-        <ElOption label="不生成封面" value="none" />
-      </ElSelect>
-    </div>
-    <template v-if="rules.cover_source !== 'none'">
-      <div class="tg-template__field">
-        <span>封面画布比例</span>
-        <ElSelect v-model="rules.cover_layout">
-          <ElOption label="横屏 16:9（竖屏多帧拼图）" value="landscape" />
-          <ElOption label="方形 1:1（不裁剪，深色留边）" value="square" />
-          <ElOption label="竖屏 9:16（不裁剪，深色留边）" value="portrait" />
-          <ElOption label="保持原始比例" value="original" />
-        </ElSelect>
-      </div>
-      <div class="tg-template__field">
-        <span>封面数量</span>
-        <ElInputNumber v-model="rules.cover_count" :min="1" :max="12" :precision="0" />
-      </div>
-    </template>
+    <CoverOptions v-model="rules" />
   </template>
 </template>

@@ -235,6 +235,14 @@ function harness(overrides = {}, query = {}) {
     assert.equal(label(image), '未单独发布')
     assert.equal(label({ ...image, published_message_ids: [8] }), '历史封面，待核对')
     assert.equal(label({ ...image, cover_image_confirmed: true, published_message_ids: [9] }), '9')
+    const reply = { ...image, cover_image_reply: true }
+    assert.equal(label(reply), '原图待回复')
+    assert.equal(label({ ...reply, publish_in_progress: true }), '待核对')
+    const delivered = { ...reply, published_message_ids: [10] }
+    assert.equal(label(delivered), '原图回复 10')
+    h.state.detailRecords.value = [image, reply, delivered]
+    assert.equal(h.state.delivery.value.excluded, 1)
+    assert.equal(h.state.delivery.value.confirmed, 1)
     assert.equal(label({ ...image, media_type: 'video' }), '仅确认封面或标题')
     assert.equal(label({ ...image, media_type: 'video', publish_in_progress: true }), '待核对')
     h.unmount()

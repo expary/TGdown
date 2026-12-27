@@ -70,7 +70,8 @@ export function useTaskDetail() {
         rules?.publish_mode === 'cover_reply' &&
         row.media_type !== 'video' &&
         row.cover_published &&
-        !row.cover_image_confirmed
+        !row.cover_image_confirmed &&
+        !row.cover_image_reply
       if (coverOnly) excluded++
       else if (hasReceipt(row)) confirmed++
       if (row.forward_via_upload) {
@@ -336,6 +337,10 @@ export function useTaskDetail() {
 
   const publishReceiptLabel = (row: Partial<TgDownloadRecord>) => {
     if (row.status === 'queued') return '—'
+    if (row.cover_image_reply) {
+      if (hasReceipt(row)) return '原图回复 ' + row.published_message_ids?.join('、')
+      return row.publish_in_progress ? '待核对' : '原图待回复'
+    }
     if (detailIsForward.value) return row.published_message_ids?.join('、') || '—'
     if (
       detailTask.value?.rules?.publish_mode === 'cover_reply' &&

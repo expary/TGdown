@@ -20,7 +20,7 @@ pub(super) fn has_cleanup_receipt(rules: &TgTemplateRules, record: &TgDownloadRe
     if rules.publish_mode == "cover_reply" && record.media_type != "video" {
         return record.media_type == "image"
             && record.cover_published
-            && record.cover_image_confirmed;
+            && (record.cover_image_confirmed || record.cover_image_reply);
     }
     !rules.preview_enabled || record.media_type != "video" || receipts::preview_confirmed(record)
 }
@@ -99,6 +99,7 @@ pub(super) fn merge_batch(
             || current.source_media != record.source_media
             || current.source_tg_video != record.source_tg_video
             || current.source_cover_cached != record.source_cover_cached
+            || (current.cover_image_reply && !record.cover_image_reply)
             || (current.sent_as_document && !record.sent_as_document)
             || current.media_type != record.media_type
             || current.grouped_id != record.grouped_id
@@ -267,6 +268,7 @@ pub(super) fn stage_page_at(
                 cover_published: false,
                 without_cover: false,
                 cover_image_confirmed: false,
+                cover_image_reply: false,
                 cover_frames_sent: 0,
                 publish_in_progress: false,
                 preview_published: false,

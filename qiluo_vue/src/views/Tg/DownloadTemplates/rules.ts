@@ -88,6 +88,29 @@ export const normalizeRules = (value?: TgTemplateRules | null): TgTemplateRules 
   caption_replacements: value?.caption_replacements?.map((item) => ({ ...item })) || []
 })
 
+export const coverSummary = (rules: TgTemplateRules) => {
+  const count = rules.cover_count
+  switch (rules.cover_source) {
+    case 'none':
+      return '不使用图片封面'
+    case 'original':
+      return '仅用原图 · 最多 ' + count + ' 张'
+    case 'video':
+      return '生成 ' + count + ' 张新封面 · 不发原图'
+    case 'video_reply':
+      return (
+        '生成 ' +
+        count +
+        ' 张新封面 · ' +
+        (rules.cover_reply_image_limit
+          ? '回复前 ' + rules.cover_reply_image_limit + ' 张原图'
+          : '回复全部原图')
+      )
+    default:
+      return '优先原图 · 最多 ' + count + ' 张 · 无图时从视频取帧'
+  }
+}
+
 // 表单保留各用途的草稿。保存时只带上当前用途实际使用的设置。
 export function rulesForSave(draft: TgTemplateRules): TgTemplateRules {
   const mode = taskMode(draft)
@@ -133,6 +156,9 @@ export function rulesForSave(draft: TgTemplateRules): TgTemplateRules {
     }
   }
   const rules = normalizeRules(draft)
+  if (rules.publish_mode !== 'cover_reply' || rules.cover_source !== 'video_reply') {
+    delete rules.cover_reply_image_limit
+  }
   rules.checksum = checksumMode(draft)
   if (rules.upload_mode !== 'bot') rules.bot_api_url = defaults.bot_api_url
   if (rules.publish_mode !== 'cover_reply' || rules.cover_source === 'none') {

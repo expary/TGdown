@@ -39,6 +39,9 @@ pub struct TgTemplateRules {
     /// Cover canvas layout. Non-original layouts letterbox media without cropping.
     pub cover_layout: String,
     pub cover_count: u8,
+    /// Only for video_reply. Absence keeps all original images as replies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_reply_image_limit: Option<u8>,
     pub publish_mode: String,
     pub video_send_mode: String,
     pub image_send_mode: String,
@@ -103,6 +106,7 @@ impl Default for TgTemplateRules {
             cover_source: "auto".into(),
             cover_layout: "landscape".into(),
             cover_count: 4,
+            cover_reply_image_limit: None,
             publish_mode: "none".into(),
             video_send_mode: "video".into(),
             image_send_mode: "photo".into(),
@@ -132,6 +136,14 @@ impl Default for TgTemplateRules {
 }
 
 impl TgTemplateRules {
+    pub fn can_sample_cover(&self) -> bool {
+        matches!(self.cover_source.as_str(), "video" | "video_reply" | "auto")
+    }
+
+    pub fn reply_with_images(&self) -> bool {
+        self.publish_mode == "cover_reply" && self.cover_source == "video_reply"
+    }
+
     pub fn daily_limit(&self) -> Option<usize> {
         (self.publish_mode != "none" || self.preview_enabled)
             .then(|| usize::from(self.daily_forward_limit.unwrap_or(50)))
@@ -186,7 +198,7 @@ impl TgTemplateRules {
             (
                 "cover_source",
                 &self.cover_source,
-                &["original", "video", "auto", "none"],
+                &["original", "video", "video_reply", "auto", "none"],
             ),
             (
                 "cover_layout",
@@ -298,11 +310,17 @@ impl TgTemplateRules {
             return Err("视频质量或图片质量参数超出范围".into());
         }
         if !(1..=12).contains(&self.cover_count)
-            || self.send_interval_secs > 3600
+            || self
+                .cover_reply_image_limit
+                .is_some_and(|n| !(1..=12).contains(&n))
+        {
+            return Err("封面数量和回复原图上限必须在 1 到 12 张之间".into());
+        }
+        if self.send_interval_secs > 3600
             || self.retry_limit > 20
             || self.preview_send_interval_secs > 3600
         {
-            return Err("封面数量、发送间隔或重试次数超出范围".into());
+            return Err("发送间隔或重试次数超出范围".into());
         }
         if self.filename_mode == "template" && self.filename_template.trim().is_empty() {
             return Err("文件名模板不能为空".into());

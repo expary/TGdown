@@ -6,6 +6,43 @@ use crate::service::tg::test_fixtures::{download_record, filter_task};
 use std::sync::Arc;
 
 #[test]
+fn cover_image_replies_need_independent_receipts_after_restart() {
+    use crate::service::tg::receipts;
+    let mut task = filter_task();
+    task.rules.publish_mode = "cover_reply".into();
+    task.rules.cover_source = "video_reply".into();
+    let mut batch = vec![
+        download_record(16, Some(8), "video", vec![501]),
+        download_record(17, Some(8), "image", vec![502]),
+        download_record(18, Some(8), "image", vec![]),
+        download_record(19, Some(8), "image", vec![]),
+    ];
+    for r in &mut batch {
+        r.publish_root_message_id = Some(500);
+        r.cover_published = true;
+    }
+    batch[0].cover_message_ids = vec![500];
+    batch[1].cover_image_reply = true;
+    batch[2].cover_image_reply = true;
+    let mut restored = super::restored_album(&task, &batch);
+    let counts = registry::ReceiptCounts::read(&restored.clone().into(), &task);
+    assert_eq!((counts.confirmed, counts.excluded), (2, 1));
+    assert!(records::has_cleanup_receipt(&task.rules, &restored[1]));
+    assert!(!records::has_cleanup_receipt(&task.rules, &restored[2]));
+    assert!(records::needs_batch(&task, &restored[2]));
+    assert!(!records::needs_batch(&task, &restored[3]));
+    for invalid in [500, 501, 502] {
+        restored[2].published_message_ids = vec![invalid];
+        assert!(receipts::validate(&task, &restored).is_err());
+    }
+    restored[2].published_message_ids = vec![503];
+    receipts::validate(&task, &restored).unwrap();
+    assert!(delivery::publish_batches(&task, &restored.clone().into()).is_empty());
+    let counts = registry::ReceiptCounts::read(&restored.into(), &task);
+    assert_eq!((counts.confirmed, counts.excluded), (3, 1));
+}
+
+#[test]
 fn task_list_counts_confirmed_forwarded_records_once() {
     let mut task = filter_task();
     task.downloaded_count = 3;

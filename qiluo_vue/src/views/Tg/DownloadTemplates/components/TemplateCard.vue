@@ -4,6 +4,7 @@ import type { TgDownloadTemplate } from '@/api/tgdownload'
 import { BaseButton } from '@/components/Button'
 import { Icon } from '@/components/Icon'
 import { dailyLimit, modeLabel, rangeLabel } from '../../task-mode'
+import { coverSummary } from '../rules'
 
 defineProps<{
   item: TgDownloadTemplate
@@ -49,6 +50,10 @@ defineEmits<{
       <div>
         <dt>标题关键词</dt>
         <dd>{{ item.caption_keywords.join('、') || '不限' }}</dd>
+      </div>
+      <div v-if="item.rules?.publish_mode === 'cover_reply'" class="tg-template-card__cover">
+        <dt>封面设置</dt>
+        <dd>{{ coverSummary(item.rules) }}</dd>
       </div>
     </dl>
     <div class="tg-template-card__actions">
@@ -120,6 +125,10 @@ defineEmits<{
     margin: 4px 0 0;
     color: var(--el-text-color-primary);
   }
+}
+
+.tg-template-card__cover {
+  grid-column: 1 / -1;
 }
 
 .tg-template-card__actions {

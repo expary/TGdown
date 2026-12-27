@@ -18,7 +18,11 @@ pub(super) fn confirmed(ids: &[i32]) -> bool {
 }
 
 pub(super) fn associated(r: &Record, cover_reply: bool) -> bool {
-    cover_reply && r.media_type != "video" && r.cover_published && !r.cover_image_confirmed
+    cover_reply
+        && r.media_type != "video"
+        && r.cover_published
+        && !r.cover_image_confirmed
+        && !r.cover_image_reply
 }
 
 pub(super) fn preview_confirmed(r: &Record) -> bool {
@@ -77,9 +81,26 @@ fn conflict(source: i32) -> Error {
     ))
 }
 
+// A selected original may be pending. Its own receipt must be distinct
+// from the cover, even for old snapshots that have no cover owner.
+fn valid_image_reply(r: &Record) -> bool {
+    if !r.cover_image_reply {
+        return true;
+    }
+    if r.media_type != "image" || r.cover_image_confirmed {
+        return false;
+    }
+    match r.published_message_ids.as_slice() {
+        [] => true,
+        [id] => r.cover_published && r.publish_root_message_id.is_some_and(|root| root != *id),
+        _ => false,
+    }
+}
+
 fn check_record(r: &Record, preview: bool) -> Result<()> {
     if (!r.published_message_ids.is_empty() && !confirmed(&r.published_message_ids))
         || (r.cover_image_confirmed && r.published_message_ids.is_empty())
+        || !valid_image_reply(r)
         || r.publish_root_message_id.is_some_and(|id| id <= 0)
         || r.preview_root_message_id.is_some_and(|id| id <= 0)
         || (preview

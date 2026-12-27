@@ -339,6 +339,10 @@ pub struct TgDownloadRecord {
     /// an explicit per-image receipt proves that this file was uploaded.
     #[serde(default)]
     pub cover_image_confirmed: bool,
+    /// Selected for a separate reply before submitting the cover. Only a
+    /// published_message_ids receipt confirms delivery of this original.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cover_image_reply: bool,
     #[serde(default)]
     pub cover_frames_sent: usize,
     #[serde(default)]

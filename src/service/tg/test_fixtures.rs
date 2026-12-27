@@ -29,6 +29,7 @@ pub(super) fn download_record(
         cover_published: false,
         without_cover: false,
         cover_image_confirmed: false,
+        cover_image_reply: false,
         cover_frames_sent: 0,
         publish_in_progress: false,
         preview_published: false,

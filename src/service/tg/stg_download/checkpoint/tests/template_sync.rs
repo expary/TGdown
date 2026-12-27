@@ -284,6 +284,38 @@ fn changed_preview_destination_scopes_old_receipts_and_does_not_extend_a_settled
 }
 
 #[test]
+fn enabling_original_replies_does_not_requeue_skipped_photos() {
+    let mut snapshot = album(-31014);
+    snapshot.task.rules.publish_mode = "cover_reply".into();
+    snapshot.task.rules.cover_source = "video".into();
+    for (index, row) in Arc::make_mut(&mut snapshot.records).iter_mut().enumerate() {
+        row.cover_published = true;
+        row.cover_frames_sent = 1;
+        row.publish_root_message_id = Some(108);
+        if index == 0 {
+            row.cover_message_ids = vec![108];
+        } else {
+            row.media_type = "image".into();
+            row.published_message_ids.clear();
+            row.preview_published = false;
+            row.preview_root_message_id = None;
+        }
+    }
+    let mut change = edited(&snapshot, "both");
+    change.media_types.push("image".into());
+    change.rules.cover_source = "video_reply".into();
+    change.rules.cover_count = 2;
+    change.rules.cover_reply_image_limit = Some(3);
+    template_sync::apply(&mut snapshot, &change).unwrap();
+    let restored = recovery::normalize_snapshot(snapshot);
+    assert_eq!(restored.task.status, "monitoring");
+    assert_eq!(restored.task.rules, change.rules);
+    assert!(delivery::plan_batches(&restored.task, &restored.records).is_empty());
+    let counts = registry::ReceiptCounts::read(&restored.records, &restored.task);
+    assert_eq!((counts.confirmed, counts.excluded), (1, 4));
+}
+
+#[test]
 fn newly_enabled_previews_ignore_earlier_downloads_after_restart() {
     let mut snapshot = album(-31011);
     let change = edited(&snapshot, "both");

@@ -237,6 +237,14 @@ flowchart TD
 | `individual / album` | 按实际发送子批次记录主回执，逐次提交。另有预览时还须完成预览 | 仅清理已授权、已确认、属于本任务的文件 |
 | `cover_reply / text_reply` | 分别判断是否需要根消息、封面图、帧和每个回复的回执 | 保留仍需回复的上下文。不能凭一条视频回执虚构封面或根消息 |
 
+### 封面与图片回复
+
+[封面模块](../src/service/tg/media_pipeline/cover_replies.rs)负责选图、生成封面、发送标题和保存根消息回执。两条上传路径使用相同的选择结果。[封面设置弹窗](../qiluo_vue/src/views/Tg/DownloadTemplates/components/CoverOptions.vue)维护独立草稿。两个入口都只写模板字段，创建任务时无需另选。操作示例见[封面和原图回复](TELEGRAM_TRANSFERS.md#封面和原图回复)。
+
+- `cover_source` 沿用 `auto`、`original`、`video`、`none`，新增 `video_reply`。取帧策略 `video` 和 `video_reply` 都不使用同组照片做封面。`cover_count` 控制每组封面数量。只有 `video_reply` 读取 `cover_reply_image_limit`，缺省时保留全部原图。两个数量显式指定时均为 1–12。
+- 首次提交根消息前将入选图片标为 `cover_image_reply`。它与图片实际作为封面发出后的 `cover_image_confirmed` 互斥。前者仅标记选择结果，回复必须另有 `published_message_ids`，且不能复用根消息 ID。旧记录没有这个标记，修改模板也不会补发历史原图。
+- `cover_published` 和 `publish_root_message_id` 由整组共享。生成的图片回执保存在对应视频的 `cover_message_ids`。恢复时已确认的视频和选中的原图独立判断，图片回复没有回执时仍待发送。清理需等待整组完成且每份原件都有自己的回执。
+
 ### 文件所有权
 
 1. 下载前核对会话、消息、媒体身份、相册、类型与已知大小。照片和文档的 ID 属于不同类型。消息被编辑替换附件时，不得覆盖已冻结的另一份原件。

@@ -141,6 +141,7 @@ export interface TgDownloadRecord {
   publish_in_progress?: boolean
   cover_published?: boolean
   cover_image_confirmed?: boolean
+  cover_image_reply?: boolean
   cover_frames_sent?: number
   preview_published?: boolean
   preview_root_message_id?: number | null
@@ -284,9 +285,10 @@ export interface TgTemplateRules {
   caption_replacements: TgCaptionReplacement[]
   hashtag_mode?: 'preserve' | 'remove' | 'only' | 'normalize'
   upload_mode?: 'account' | 'bot'
-  cover_source: 'original' | 'video' | 'auto' | 'none'
+  cover_source: 'original' | 'video' | 'auto' | 'none' | 'video_reply'
   cover_layout?: 'landscape' | 'square' | 'portrait' | 'original'
   cover_count: number
+  cover_reply_image_limit?: number
   publish_mode: 'none' | 'album' | 'individual' | 'cover_reply' | 'text_reply' | 'forward'
   video_send_mode: 'video' | 'document'
   image_send_mode: 'photo' | 'document'

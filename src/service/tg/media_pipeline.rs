@@ -26,9 +26,12 @@ use tokio::process::Command;
 mod bot_upload;
 use bot_upload::BotUpload;
 mod captions;
+mod cover_replies;
 #[cfg(test)]
 use captions::process_hashtags;
 use captions::{render_caption, rendered_file_name};
+#[cfg(test)]
+use cover_replies::prepare_covers;
 mod local;
 pub(super) use local::interruptible;
 mod integrity;
@@ -64,9 +67,7 @@ pub(super) trait Journal: Sync {
 pub(super) fn needs_primary(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
     rules.publish_mode != "none"
         && record.published_message_ids.is_empty()
-        && !(rules.publish_mode == "cover_reply"
-            && record.media_type != "video"
-            && record.cover_published)
+        && !receipts::associated(record, rules.publish_mode == "cover_reply")
 }
 
 pub(super) fn needs_preview(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
@@ -1596,75 +1597,6 @@ async fn publisher(task: &TgDownloadTask) -> Result<Publisher> {
     Ok(publisher)
 }
 
-async fn prepare_covers(
-    media: &[PreparedMedia],
-    rules: &TgTemplateRules,
-) -> DeliveryResult<Vec<PreparedMedia>> {
-    let mut cover_paths: Vec<PathBuf> = Vec::new();
-    let mut image_sources = Vec::new();
-    if rules.publish_mode == "cover_reply"
-        && matches!(rules.cover_source.as_str(), "original" | "auto")
-    {
-        for item in media
-            .iter()
-            .filter(|item| item.media_type == "image")
-            .take(rules.cover_count as usize)
-        {
-            cover_paths.push(
-                layout_cover(
-                    item.processed_path.clone(),
-                    &rules.cover_layout,
-                    image_sources.len() + 1,
-                )
-                .await
-                .map_err(|err| DeliveryFailure::preparing(item.message_id, err))?,
-            );
-            image_sources.push(item.message_id);
-        }
-    }
-    if rules.publish_mode == "cover_reply"
-        && cover_paths.is_empty()
-        && matches!(rules.cover_source.as_str(), "video" | "auto")
-    {
-        let videos: Vec<_> = media
-            .iter()
-            .filter(|item| item.media_type == "video")
-            .collect();
-        let total = rules.cover_count as usize;
-        let video_count = videos.len();
-        for (index, video) in videos.into_iter().take(total).enumerate() {
-            let count = total / video_count + usize::from(index < total % video_count);
-            let frames = extract_video_covers(
-                &video.processed_path,
-                video.message_id,
-                count,
-                &rules.cover_layout,
-            )
-            .await
-            .map_err(|err| DeliveryFailure::preparing(video.message_id, err))?;
-            image_sources.extend(std::iter::repeat_n(video.message_id, frames.len()));
-            cover_paths.extend(frames);
-        }
-    }
-    Ok(cover_paths
-        .into_iter()
-        .zip(image_sources)
-        .map(|(path, message_id)| PreparedMedia {
-            // The original video owns its frames; only image sources get photo receipts.
-            message_id,
-            file_name: file_stem_or_default(&path).to_owned(),
-            processed_size: None,
-            processed_path: path,
-            source_cover: None,
-            video: None,
-            media_type: "image".into(),
-            caption: String::new(),
-            checksum: None,
-            checksum_algorithm: None,
-        })
-        .collect())
-}
-
 struct Destination<'a> {
     publisher: &'a Publisher,
     account: i64,
@@ -1729,14 +1661,6 @@ impl Destination<'_> {
     }
 }
 
-fn record_cover(batch: &mut [TgDownloadRecord], root: i32, sent: usize, complete: bool) {
-    for record in batch {
-        record.publish_root_message_id = Some(root);
-        record.cover_frames_sent = sent;
-        record.cover_published = complete;
-    }
-}
-
 async fn publish_primary(
     target: &Destination<'_>,
     batch: &mut [TgDownloadRecord],
@@ -1746,12 +1670,19 @@ async fn publish_primary(
     let rules = target.rules;
     let mode = rules.publish_mode.as_str();
     let scope = receipts::Scope::new(rules, Some(target.chat_id));
+    cover_replies::select_image_replies(batch, rules);
     // A bad video must fail before a separate cover or title is posted.
     // Classify only the send copy so persisted records stay resumable.
     let mut pending = batch
         .iter()
         .enumerate()
-        .filter(|(_, record)| needs_primary(record, rules))
+        .filter(|(_, record)| {
+            // Root photos are prepared separately, never send them again as replies.
+            needs_primary(record, rules)
+                && (mode != "cover_reply"
+                    || record.media_type == "video"
+                    || record.cover_image_reply)
+        })
         .map(|(index, record)| prepared_for(media, record).map(|item| (index, item.clone())))
         .collect::<Result<Vec<_>>>()?;
     let reply = matches!(mode, "cover_reply" | "text_reply");
@@ -1764,12 +1695,7 @@ async fn publish_primary(
         .as_ref()
         .map(|(_, text)| text.as_str())
         .unwrap_or_default();
-    for (index, item) in &mut pending {
-        // Cover mode only replies with videos. Selected (possibly normalized)
-        // cover images are checked below; unused originals are never uploaded.
-        if mode == "cover_reply" && batch[*index].media_type != "video" {
-            continue;
-        }
+    for (_, item) in &mut pending {
         if reply && item.caption == title {
             item.caption.clear();
         }
@@ -1781,111 +1707,27 @@ async fn publish_primary(
             .await
             .map_err(|e| attachment_failure(item.message_id, &item.file_name, "预检", e))?;
     }
-    let mut root = batch.iter().find_map(|r| r.publish_root_message_id);
-    if matches!(mode, "cover_reply" | "text_reply") {
-        let cover_sent = batch.iter().any(|r| r.cover_published);
-        if cover_sent && root.is_none() {
-            return Err(
-                pipeline_error("历史封面已发但回复目标未知，请先在目标群组手动核对").into(),
-            );
-        }
-        let sent = batch.iter().map(|r| r.cover_frames_sent).max().unwrap_or(0);
-        if !cover_sent && (root.is_none() || sent > 0) {
-            let mut covers = prepare_covers(media, rules).await?;
-            if let Some((id, _)) = &title_item {
-                if sent == 0 {
-                    captions::check_length(*id, title, covers.is_empty())?;
-                }
-            }
-            if sent > covers.len() || (sent > 0 && root.is_none()) {
-                return Err(pipeline_error("封面进度与当前文件不符，请核对发布记录").into());
-            }
-            if let Some((title_source, _)) = title_item.as_ref().filter(|_| covers.is_empty()) {
-                let sources = [*title_source];
-                if !journal
-                    .begin(batch, &sources, rules.send_interval_secs)
-                    .await?
-                {
-                    return Ok(false);
-                }
-                let id = target
-                    .send(&[], title, None)
-                    .await
-                    .map_err(|e| e.for_sources("标题发送", &sources))?[0];
-                receipts::check_new(batch, &[id], false, scope)
-                    .map_err(|e| SendFailure::submitted(e).for_sources("标题发送", &sources))?;
-                if let Some(owner) = batch.iter_mut().find(|r| r.message_id == sources[0]) {
-                    owner.cover_message_ids.push(id);
-                }
-                root = Some(id);
-                record_cover(batch, id, 0, true);
-                journal.confirm_delivery(batch, &sources).await?;
-            } else if covers.is_empty()
-                && mode == "cover_reply"
-                && media.iter().any(|m| m.media_type != "video")
-            {
-                return Err(
-                    pipeline_error("没有可用的封面或标题，未发布非视频媒体，已保留原件").into(),
-                );
-            }
-            if mode == "cover_reply" && covers.is_empty() && title.is_empty() {
-                for record in &mut *batch {
-                    record.without_cover = true;
-                }
-            }
-            let mut done = sent;
-            for cover in &mut covers[sent..] {
-                target.preflight(cover).await.map_err(|e| {
-                    attachment_failure(cover.message_id, &cover.file_name, "封面预检", e)
-                })?;
-            }
-            let remaining = &covers[sent..];
-            let groups = account_publish::compatible_album_ranges(remaining, |m| {
-                account_publish::album_class(&m.media_type, media_send_mode(m, rules), &m.file_name)
-            });
-            for range in groups {
-                let chunk = &remaining[range];
-                let sources: Vec<_> = chunk.iter().map(|m| m.message_id).collect();
-                if !journal
-                    .begin(batch, &sources, rules.send_interval_secs)
-                    .await?
-                {
-                    return Ok(false);
-                }
-                let ids = target
-                    .send(chunk, if done == 0 { title } else { "" }, root)
-                    .await
-                    .map_err(|e| e.for_sources("封面发送", &sources))?;
-                receipts::check_new(batch, &ids, false, scope)
-                    .map_err(|e| SendFailure::submitted(e).for_sources("封面发送", &sources))?;
-                let id = *root.get_or_insert(ids[0]);
-                done += ids.len();
-                for (cover, receipt) in chunk.iter().zip(ids) {
-                    if let Some(record) = batch
-                        .iter_mut()
-                        .find(|r| r.media_type == "image" && r.message_id == cover.message_id)
-                    {
-                        record_upload(record, cover, rules, receipt);
-                        record.cover_image_confirmed = true;
-                    } else if let Some(owner) =
-                        batch.iter_mut().find(|r| r.message_id == cover.message_id)
-                    {
-                        owner.cover_message_ids.push(receipt);
-                    }
-                }
-                record_cover(batch, id, done, done == covers.len());
-                journal.confirm_delivery(batch, &sources).await?;
-            }
-        }
+    if reply
+        && !cover_replies::publish_root(target, batch, media, journal, title_item.as_ref()).await?
+    {
+        return Ok(false);
     }
-    // Cover delivery may have confirmed some of the original photos.
-    pending.retain(|(index, _)| needs_primary(&batch[*index], rules));
-    let limit = if matches!(mode, "album" | "forward") {
+    let mut root = batch.iter().find_map(|r| r.publish_root_message_id);
+    let photo_replies = rules.reply_with_images();
+    if photo_replies {
+        // Keep videos as individual replies and group compatible originals
+        // under the same root. Preserve source order within both sets.
+        pending.sort_by_key(|(index, _)| batch[*index].cover_image_reply);
+    }
+    let limit = if matches!(mode, "album" | "forward") || photo_replies {
         ALBUM_ITEM_LIMIT
     } else {
         1
     };
-    let groups = account_publish::compatible_album_ranges(&pending, |(_, item)| {
+    let groups = account_publish::compatible_album_ranges(&pending, |(index, item)| {
+        if photo_replies && (!batch[*index].cover_image_reply || !item.caption.trim().is_empty()) {
+            return account_publish::AlbumClass::Standalone;
+        }
         account_publish::album_class(
             &item.media_type,
             media_send_mode(item, rules),
@@ -2395,6 +2237,7 @@ mod delivery_tests {
 
     include!("media_pipeline/delivery_cases.rs");
     include!("media_pipeline/tests/attachments.rs");
+    include!("media_pipeline/tests/cover_replies.rs");
     include!("media_pipeline/tests/playback.rs");
     include!("media_pipeline/bot_upload_cases.rs");
     include!("media_pipeline/caption_cases.rs");

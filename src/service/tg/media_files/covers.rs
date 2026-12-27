@@ -66,7 +66,7 @@ pub(in crate::service::tg) fn confirmed(
         }
         return paths;
     }
-    if !matches!(rules.cover_source.as_str(), "video" | "auto") {
+    if !rules.can_sample_cover() {
         return paths;
     }
     let videos = records.iter().filter(|r| r.media_type == "video");
