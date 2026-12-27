@@ -76,6 +76,11 @@ async fn title_resume_uses_frozen_first_caption_and_keeps_distinct_reply_text() 
             .zip(["FIRST-TITLE", "UNIQUE-DETAIL", "FIRST-TITLE"])
         {
             r.caption = caption.into();
+            r.caption_entities = serde_json::from_value(json!([{
+                "type": if caption == "FIRST-TITLE" { "bold" } else { "code" },
+                "offset": 0, "length": caption.len()
+            }]))
+            .unwrap();
         }
         let media = prepare_media(&task, &batch).await.unwrap();
         let replies = if mode == "text_reply" {
@@ -108,8 +113,11 @@ async fn title_resume_uses_frozen_first_caption_and_keeps_distinct_reply_text() 
         .unwrap());
         let requests = requests.lock().unwrap();
         assert!(requests[0].1.contains("FIRST-TITLE"));
+        assert!(requests[0].1.contains(r#""type":"bold""#));
         let (method, payload) = requests.last().unwrap();
         assert_eq!(method, "sendMediaGroup");
+        assert!(payload.contains(r#""type":"code""#));
+        assert!(!payload.contains(r#""type":"bold""#));
         assert!(payload.contains("name=\"reply_to_message_id\"\r\n\r\n1\r\n"));
         assert!(requests
             .iter()
@@ -176,7 +184,9 @@ fn preview_shares_only_an_unambiguous_source_album_caption_and_honors_filters() 
         .map(|id| download_record(id, Some(44), "video", vec![]))
         .collect::<Vec<_>>();
     let render = |rules: &TgTemplateRules, batch: &[TgDownloadRecord], own: &str| {
-        captions::preview_caption(rules, &batch[0], own, batch).into_owned()
+        captions::preview_caption(rules, &batch[0], &Caption::plain(own), batch)
+            .into_owned()
+            .text
     };
     assert_eq!(render(&rules, &batch, ""), "");
     batch[4].caption = "#旅行".into();
@@ -237,6 +247,8 @@ async fn five_videos_with_only_the_last_caption_publish_one_album_title_and_five
         })
         .collect::<Vec<_>>();
     batch[4].caption = "#旅行".into();
+    let entities = json!([{"type":"underline", "offset":1, "length":2}]);
+    batch[4].caption_entities = serde_json::from_value(entities.clone()).unwrap();
     let media = prepare_media(&task, &batch).await.unwrap();
     let replies = std::iter::once(album(501..506))
         .chain((601..606).map(|id| reply(id).replace("-123", "-12345")))
@@ -281,6 +293,7 @@ async fn five_videos_with_only_the_last_caption_publish_one_album_title_and_five
     let album: Vec<Value> = serde_json::from_str(media_json).unwrap();
     assert_eq!(album.len(), 5);
     assert_eq!(album[0]["caption"], "#旅行");
+    assert_eq!(album[0]["caption_entities"], entities);
     assert!(album
         .iter()
         .skip(1)
@@ -288,6 +301,7 @@ async fn five_videos_with_only_the_last_caption_publish_one_album_title_and_five
     for (method, body) in &log[1..] {
         assert_eq!(method, "sendVideo");
         assert_eq!(body.matches("#旅行").count(), 1);
+        assert!(body.contains(&entities.to_string()));
     }
     server.abort();
 }

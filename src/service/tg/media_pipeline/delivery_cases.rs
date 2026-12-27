@@ -85,7 +85,10 @@ async fn bot_album_uses_one_unique_file_part_per_photo() {
         chat_type: "group",
         rules: &task.rules,
     };
-    let ids = target.send(&media, Some("album"), None).await.unwrap();
+    let ids = target
+        .send(&media, Some(&Caption::plain("album")), None)
+        .await
+        .unwrap();
     assert_eq!(ids, vec![701, 702]);
     let log = requests.lock().unwrap();
     assert_eq!(log.len(), 1);
@@ -119,7 +122,7 @@ async fn photo_classifier_keeps_wide_images_as_documents() {
         video: None,
         file_name: "panorama.jpg".into(),
         media_type: "image".into(),
-        caption: String::new(),
+        caption: Caption::default(),
         checksum: None,
         checksum_algorithm: None,
     };
@@ -943,9 +946,16 @@ async fn bot_checks_destination_on_text_and_every_album_member() {
     assert!(err.to_string().contains("核对"));
     assert!(batch.iter().all(|r| r.published_message_ids.is_empty()));
     assert!(journal.saved.lock().unwrap().is_empty());
-    assert!(publish_text(&publisher, 2, "-123", "group", "title", None)
-        .await
-        .is_err());
+    assert!(publish_text(
+        &publisher,
+        2,
+        "-123",
+        "group",
+        &Caption::plain("title"),
+        None
+    )
+    .await
+    .is_err());
     handle.abort();
 }
 

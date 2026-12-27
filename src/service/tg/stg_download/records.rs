@@ -276,6 +276,7 @@ pub(super) fn stage_page_at(
                 preview_frames_sent: 0,
                 media_type: item.media_type,
                 caption: item.caption,
+                caption_entities: item.caption_entities,
                 size: item.size,
                 grouped_id: item.grouped_id,
                 reply_to_message_id: item.reply_to_message_id,

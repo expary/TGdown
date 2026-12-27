@@ -553,6 +553,56 @@ async function run(origin) {
       await page.setViewportSize({ width: 375, height: 812 })
       assert.ok(await bar.evaluate((el) => el.scrollWidth <= el.clientWidth))
     })
+    await test('copy source code spans after an emoji on HTTPS and legacy HTTP', async ({ page, open }) => {
+      const task = {
+        task_id: '78', account_id: 'A', peer_id: '-123', monitor: false, order: 'asc',
+        downloaded_count: 2, target_count: 2, status: 'completed', rules: { publish_mode: 'album' }
+      }
+      const code = 'TG_2026'
+      const pre = '# 说明\n第二行   保留空格'
+      const text = '🎬 影片说明\n复制码　' + code + '\n' + pre + '\n<b>纯文本</b>'
+      const span = (type, part) => ({ type, offset: text.indexOf(part), length: part.length })
+      const record = {
+        message_id: 17, file_name: 'sample.mp4', media_type: 'video', status: 'downloaded',
+        caption: text,
+        caption_entities: [span('bold','影片说明'), span('code',code), { ...span('pre',pre), language: 'markdown' }]
+      }
+      const plain = { ...record, message_id: 18, caption_entities: undefined, caption: '普通原文' }
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { configurable:true, value:{ writeText: async (s) => { window.copiedSource = s } } })
+      })
+      await open('download', async (url) => {
+        if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+        if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records: [record,plain] } }
+      })
+      await page.getByRole('button', { name: '下载记录', exact: true }).click()
+      await page.getByText('普通原文',{exact:true}).waitFor()
+      const preview = page.locator('.tg-caption-preview')
+      await page.locator('.tg-caption-trigger').click()
+      await preview.getByText('影片说明',{exact:true}).waitFor()
+      assert.equal(await preview.locator('b').count(), 0)
+      await preview.getByTitle('复制行内代码').click()
+      assert.equal(await page.evaluate(() => window.copiedSource),code)
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { value:undefined })
+        document.execCommand = (command) => {
+          if (command !== 'copy') throw new Error('unexpected command')
+          const field = document.activeElement
+          window.copiedSource = field.value.slice(field.selectionStart, field.selectionEnd)
+          return true
+        }
+      })
+      await preview.getByTitle('复制代码块').click()
+      assert.equal(await page.evaluate(() => window.copiedSource),pre)
+      await page.setViewportSize({width:375,height:760})
+      await delay(350)
+      if (!await preview.isVisible()) await page.locator('.tg-caption-trigger').click()
+      await preview.waitFor()
+      await delay(350)
+      const bounds=await preview.boundingBox()
+      assert.ok(bounds.x>=0 && bounds.x+bounds.width<=375)
+      if(process.env.TG_QA_OUTPUT)await page.screenshot({animations:'disabled',path:path.join(process.env.TG_QA_OUTPUT,'source-caption.png')})
+    })
     await test('preview receipts and cancel resume', async ({ page, open, calls }) => {
       const task = {
         task_id: '76',

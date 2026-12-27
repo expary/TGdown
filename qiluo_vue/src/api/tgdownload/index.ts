@@ -18,6 +18,25 @@ export enum TgDownloadApi {
   DeleteKeywordLibrary = '/tg/download/keyword-libraries/delete'
 }
 
+/** Telegram offsets use UTF-16 units, as do JavaScript string slices. */
+export interface TgCaptionEntity {
+  offset: number
+  length: number
+  type:
+    | 'bold'
+    | 'italic'
+    | 'underline'
+    | 'strikethrough'
+    | 'spoiler'
+    | 'code'
+    | 'pre'
+    | 'text_link'
+    | 'blockquote'
+    | 'expandable_blockquote'
+  language?: string
+  url?: string
+}
+
 export interface TgMediaItem {
   message_id: number
   file_name: string
@@ -26,6 +45,7 @@ export interface TgMediaItem {
   grouped_id?: string | null
   reply_to_message_id?: number | null
   caption: string
+  caption_entities?: TgCaptionEntity[]
   date: string
   downloaded: boolean
 }
@@ -121,6 +141,7 @@ export interface TgDownloadRecord {
   file_name: string
   media_type: string
   caption?: string
+  caption_entities?: TgCaptionEntity[]
   size?: number | null
   grouped_id?: string | null
   reply_to_message_id?: number | null

@@ -4,7 +4,7 @@ fn upload_item(record: &TgDownloadRecord) -> PreparedMedia {
         processed_path: PathBuf::from(record.local_path.as_ref().unwrap()),
         file_name: format!("upload-{}.bin", record.message_id),
         media_type: record.media_type.clone(),
-        caption: record.caption.clone(),
+        caption: Caption::source(record),
         source_cover: None,
         video: None,
         processed_size: None,
@@ -168,7 +168,14 @@ async fn bot_upload_waits_for_single_and_album_receipts_then_releases_every_scop
                 let rules = TgTemplateRules::default();
                 if count == 1 {
                     send_one(
-                        &client, &base, "fixture", "-123", &items[0], "", None, &rules,
+                        &client,
+                        &base,
+                        "fixture",
+                        "-123",
+                        &items[0],
+                        Caption::empty(),
+                        None,
+                        &rules,
                     )
                     .await
                     .map(|id| vec![id])

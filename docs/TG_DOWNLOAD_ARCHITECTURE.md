@@ -75,6 +75,9 @@ src/service/tg/
 ├── media_files.rs            共享的路径、文件名、校验和归属规则
 ├── download_scheduler.rs     已有的排队去重和并发名额
 ├── transfer.rs               已有的传输配额和实时进度
+├── formatted_text.rs         Telegram 文案实体的读取、校验与账号发送转换
+├── media_pipeline/captions.rs    模板展开、标题选择和文案过滤
+├── media_pipeline/captions/edits.rs  替换和删除后重算 UTF-16 范围
 ├── media_pipeline.rs         媒体准备、分组发布、预览与回执协议
 ├── media_pipeline/integrity.rs  上传前检查文件结构、摘要、音视频解码结果
 ├── account_publish.rs        已有的账号上传与转发
@@ -240,6 +243,8 @@ flowchart TD
 ### 封面与图片回复
 
 [封面模块](../src/service/tg/media_pipeline/cover_replies.rs)负责选图、生成封面、发送标题和保存根消息回执。两条上传路径使用相同的选择结果。[封面设置弹窗](../qiluo_vue/src/views/Tg/DownloadTemplates/components/CoverOptions.vue)维护独立草稿。两个入口都只写模板字段，创建任务时无需另选。操作示例见[封面和原图回复](TELEGRAM_TRANSFERS.md#封面和原图回复)。
+
+文案按原文和 `caption_entities` 一起冻结。偏移量和长度使用 UTF-16 代码单元，跳过越界和切断代理对的实体。模板每插入一次原文就复制并平移对应实体。替换和过滤按 UTF-8 字节位置匹配，再映射实体边界。账号使用 MTProto 实体，机器人使用 `entities` 或 `caption_entities`。两者都不启用 Markdown 解析。后台只渲染文本节点，代码复制直接取原文范围。
 
 - `cover_source` 沿用 `auto`、`original`、`video`、`none`，新增 `video_reply`。取帧策略 `video` 和 `video_reply` 都不使用同组照片做封面。`cover_count` 控制每组封面数量。只有 `video_reply` 读取 `cover_reply_image_limit`，缺省时保留全部原图。两个数量显式指定时均为 1–12。
 - 两种回复模式在附件预检后通过 `reply_ranges` 规划发送。只有同一非空 `grouped_id` 的视频才能合并，按单条消息处理时不合并。用来源记录区分视频和原图回复，再由实际上传类型与单批上限划分兼容区间。视频按来源顺序回复，原图另行回复。已确认视频不参与重试。

@@ -2,9 +2,9 @@
 //! to the first confirmed message, even when a cover spans multiple requests.
 use super::{
     account_publish, attachment_failure, captions, extract_video_covers, file_stem_or_default,
-    layout_cover, media_send_mode, pipeline_error, receipts, record_upload, DeliveryFailure,
-    DeliveryResult, Destination, Journal, PreparedMedia, SendFailure, TgDownloadRecord,
-    TgTemplateRules,
+    layout_cover, media_send_mode, pipeline_error, receipts, record_upload, Caption,
+    DeliveryFailure, DeliveryResult, Destination, Journal, PreparedMedia, SendFailure,
+    TgDownloadRecord, TgTemplateRules,
 };
 use std::path::PathBuf;
 
@@ -64,7 +64,8 @@ pub(super) fn reply_ranges(
         album[start..].sort_by_key(|item| !is_video(item));
         for part in album.chunk_by(|a, b| is_video(a) == is_video(b)) {
             let groups = account_publish::compatible_album_ranges(part, |row @ (i, item)| {
-                let group_photo = batch[*i].cover_image_reply && item.caption.trim().is_empty();
+                let group_photo =
+                    batch[*i].cover_image_reply && item.caption.text.trim().is_empty();
                 if !is_video(row) && !group_photo {
                     return account_publish::AlbumClass::Standalone;
                 }
@@ -140,7 +141,7 @@ pub(super) async fn prepare_covers(
             source_cover: None,
             video: None,
             media_type: "image".into(),
-            caption: String::new(),
+            caption: Caption::default(),
             checksum: None,
             checksum_algorithm: None,
         })
@@ -154,7 +155,7 @@ pub(super) async fn publish_root(
     batch: &mut [TgDownloadRecord],
     media: &[PreparedMedia],
     journal: &impl Journal,
-    title_item: Option<&(i32, String)>,
+    title_item: Option<&(i32, Caption)>,
 ) -> DeliveryResult<bool> {
     let rules = target.rules;
     let mode = rules.publish_mode.as_str();
@@ -173,12 +174,12 @@ pub(super) async fn publish_root(
         return Ok(true);
     }
     let title = title_item
-        .map(|(_, text)| text.as_str())
-        .unwrap_or_default();
+        .map(|(_, caption)| caption)
+        .unwrap_or(Caption::empty());
     let mut covers = prepare_covers(media, rules).await?;
     if let Some((id, _)) = title_item {
         if sent == 0 {
-            captions::check_length(*id, title, covers.is_empty())?;
+            captions::check_length(*id, &title.text, covers.is_empty())?;
         }
     }
     if sent > covers.len() || (sent > 0 && root.is_none()) {
@@ -210,7 +211,7 @@ pub(super) async fn publish_root(
     {
         return Err(pipeline_error("没有可用的封面或标题，未发布非视频媒体，已保留原件").into());
     }
-    if mode == "cover_reply" && covers.is_empty() && title.is_empty() {
+    if mode == "cover_reply" && covers.is_empty() && title.text.is_empty() {
         for record in &mut *batch {
             record.without_cover = true;
         }
@@ -236,7 +237,11 @@ pub(super) async fn publish_root(
             return Ok(false);
         }
         let ids = target
-            .send(chunk, Some(if done == 0 { title } else { "" }), root)
+            .send(
+                chunk,
+                Some(if done == 0 { title } else { Caption::empty() }),
+                root,
+            )
             .await
             .map_err(|e| e.for_sources("封面发送", &sources))?;
         receipts::check_new(batch, &ids, false, scope)

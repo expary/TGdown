@@ -8,7 +8,7 @@ use crate::model::tg::args::atg_download::{TgDownloadTask, TgMediaItem, TgMediaS
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::download_persistence::HistoryScan;
 use crate::model::tg::model::mtg_account::TgAccountModel;
-use crate::service::tg::{login_pool, task_chat};
+use crate::service::tg::{formatted_text, login_pool, task_chat};
 use validator::Validate;
 
 // `limit` is the number of media items requested by the UI. Telegram history
@@ -489,6 +489,7 @@ pub(super) async fn scan_batch(
                 grouped_id: message_group_id,
                 reply_to_message_id: message.reply_to_message_id(),
                 caption: message.text().to_string(),
+                caption_entities: formatted_text::capture(&message),
                 date: message.date().to_string(),
                 downloaded: false,
             })

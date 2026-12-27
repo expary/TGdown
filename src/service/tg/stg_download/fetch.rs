@@ -16,7 +16,7 @@ use crate::service::tg::media_files::{
     record_path, source_directory, source_file_name,
 };
 use crate::service::tg::transfer::{Phase, TransferScope};
-use crate::service::tg::{login_pool, task_chat, transfer};
+use crate::service::tg::{formatted_text, login_pool, task_chat, transfer};
 use futures::{stream::FuturesUnordered, StreamExt};
 use grammers_client::media::Media;
 use grammers_mtsender::InvocationError;
@@ -343,6 +343,7 @@ pub(super) async fn download_impl(
             grouped_id: message.grouped_id(),
             reply_to_message_id: message.reply_to_message_id(),
             caption: message.text().to_string(),
+            caption_entities: formatted_text::capture(&message),
             date: message.date().to_string(),
             downloaded: true,
         },

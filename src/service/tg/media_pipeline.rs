@@ -5,6 +5,7 @@
 //! accepted a message, and blindly retrying would create duplicates.
 
 use super::delivery_error::{DeliveryFailure, DeliveryResult, SendFailure, SendResult};
+use super::formatted_text::Caption;
 use super::media_files::{self, bounded_file_name, covers};
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
@@ -97,7 +98,7 @@ struct PreparedMedia {
     video: Option<Video>,
     file_name: String,
     media_type: String,
-    caption: String,
+    caption: Caption,
     checksum: Option<String>,
     checksum_algorithm: Option<String>,
 }
@@ -866,10 +867,13 @@ async fn send_text(
     api_url: &str,
     token: &str,
     chat_id: &str,
-    text: &str,
+    text: &Caption,
     reply_to: Option<i32>,
 ) -> Result<i32> {
-    let mut body = json!({ "chat_id": chat_id, "text": text });
+    let mut body = json!({ "chat_id": chat_id, "text": text.text });
+    if !text.entities.is_empty() {
+        body["entities"] = json!(text.entities);
+    }
     if let Some(fields) = reply_fields(reply_to).as_object() {
         for (key, value) in fields {
             body[key] = value.clone();
@@ -1014,7 +1018,7 @@ async fn send_one(
     token: &str,
     chat_id: &str,
     item: &PreparedMedia,
-    caption: &str,
+    caption: &Caption,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
 ) -> SendResult<i32> {
@@ -1036,8 +1040,11 @@ async fn send_one(
     };
     let mut upload = BotUpload::new(api_url);
     let mut form = Form::new().text("chat_id", chat_id.to_string());
-    if !caption.is_empty() {
-        form = form.text("caption", caption.to_string());
+    if !caption.text.is_empty() {
+        form = form.text("caption", caption.text.clone());
+        if !caption.entities.is_empty() {
+            form = form.text("caption_entities", json!(caption.entities).to_string());
+        }
     }
     if let Some(reply_to) = reply_to {
         form = form.text("reply_to_message_id", reply_to.to_string());
@@ -1063,7 +1070,7 @@ async fn send_album(
     token: &str,
     chat_id: &str,
     items: &[PreparedMedia],
-    caption: Option<&str>,
+    caption: Option<&Caption>,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
 ) -> SendResult<Vec<i32>> {
@@ -1087,8 +1094,11 @@ async fn send_album(
         };
         let mut entry = json!({ "type": media_type, "media": attachment });
         let caption = account_publish::album_caption(caption, index, &item.caption);
-        if !caption.is_empty() {
-            entry["caption"] = json!(caption);
+        if !caption.text.is_empty() {
+            entry["caption"] = json!(caption.text);
+            if !caption.entities.is_empty() {
+                entry["caption_entities"] = json!(caption.entities);
+            }
         }
         if use_video {
             form = video_fields(form, item, Some((&mut entry, index)))
@@ -1179,7 +1189,7 @@ async fn publish_text(
     account_id: i64,
     chat_id: &str,
     chat_type: &str,
-    text: &str,
+    text: &Caption,
     reply_to: Option<i32>,
 ) -> SendResult<i32> {
     match publisher {
@@ -1203,7 +1213,7 @@ async fn publish_one(
     chat_id: &str,
     chat_type: &str,
     item: &PreparedMedia,
-    caption: &str,
+    caption: &Caption,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
 ) -> SendResult<i32> {
@@ -1242,7 +1252,7 @@ async fn publish_album(
     chat_id: &str,
     chat_type: &str,
     items: &[PreparedMedia],
-    caption: Option<&str>,
+    caption: Option<&Caption>,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
 ) -> SendResult<Vec<i32>> {
@@ -1621,7 +1631,7 @@ impl Destination<'_> {
     async fn send(
         &self,
         items: &[PreparedMedia],
-        caption: Option<&str>,
+        caption: Option<&Caption>,
         reply_to: Option<i32>,
     ) -> SendResult<Vec<i32>> {
         local::admitted(Box::pin(self.send_admitted(items, caption, reply_to))).await
@@ -1630,7 +1640,7 @@ impl Destination<'_> {
     async fn send_admitted(
         &self,
         items: &[PreparedMedia],
-        caption: Option<&str>,
+        caption: Option<&Caption>,
         reply_to: Option<i32>,
     ) -> SendResult<Vec<i32>> {
         let Self {
@@ -1643,7 +1653,7 @@ impl Destination<'_> {
         let ids = match items {
             [] => {
                 let title = caption
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.text.trim().is_empty())
                     .ok_or_else(|| pipeline_error("不能发送空标题"))?;
                 vec![publish_text(publisher, *account, chat_id, chat_type, title, reply_to).await?]
             }
@@ -1704,14 +1714,14 @@ async fn publish_primary(
     };
     let title = title_item
         .as_ref()
-        .map(|(_, text)| text.as_str())
+        .map(|(_, caption)| caption.text.as_str())
         .unwrap_or_default();
     for (_, item) in &mut pending {
-        if reply && item.caption == title {
-            item.caption.clear();
+        if reply && item.caption.text == title {
+            item.caption = Caption::default();
         }
         if mode != "album" {
-            captions::check_length(item.message_id, &item.caption, false)?;
+            captions::check_length(item.message_id, &item.caption.text, false)?;
         }
         target
             .preflight(item)
@@ -1741,16 +1751,16 @@ async fn publish_primary(
     let album_title = |range: &std::ops::Range<usize>| {
         items[range.clone()]
             .iter()
-            .find(|item| !item.caption.trim().is_empty())
+            .find(|item| !item.caption.text.trim().is_empty())
     };
     if mode == "album" {
         for item in groups.iter().filter_map(album_title) {
-            captions::check_length(item.message_id, &item.caption, false)?;
+            captions::check_length(item.message_id, &item.caption.text, false)?;
         }
     }
     for range in groups {
         let caption =
-            (mode == "album").then(|| album_title(&range).map_or("", |m| m.caption.as_str()));
+            (mode == "album").then(|| album_title(&range).map_or(Caption::empty(), |m| &m.caption));
         let chunk = &items[range.clone()];
         let sources: Vec<_> = chunk.iter().map(|m| m.message_id).collect();
         if !journal
@@ -1873,7 +1883,7 @@ async fn publish_previews(
                 video: None,
                 file_name: format!("preview-{}-frame-{}.jpg", item.message_id, sent + i + 1),
                 media_type: "image".into(),
-                caption: String::new(),
+                caption: Caption::default(),
                 checksum: None,
                 checksum_algorithm: None,
             })
@@ -1893,7 +1903,7 @@ async fn publish_previews(
                 return Ok(false);
             }
             let ids = target
-                .send(chunk, Some(""), Some(root))
+                .send(chunk, Some(Caption::empty()), Some(root))
                 .await
                 .map_err(|e| e.for_sources("预览帧发送", &sources))?;
             receipts::check_new(batch, &ids, true, scope)
@@ -1942,7 +1952,7 @@ fn forward_media(
                 video: None,
                 file_name,
                 media_type: record.media_type.clone(),
-                caption: record.caption.clone(),
+                caption: Caption::source(record),
                 checksum: None,
                 checksum_algorithm: None,
             })
@@ -2084,7 +2094,7 @@ async fn publish_prepared(
         {
             let item = prepared_for(media, record)?;
             let caption = captions::preview_caption(rules, record, &item.caption, batch);
-            captions::check_length(item.message_id, &caption, false)?;
+            captions::check_length(item.message_id, &caption.text, false)?;
         }
     }
     let account = task.upload_account_id.unwrap_or(task.account_id);
@@ -2234,6 +2244,7 @@ mod delivery_tests {
     include!("media_pipeline/tests/playback.rs");
     include!("media_pipeline/bot_upload_cases.rs");
     include!("media_pipeline/caption_cases.rs");
+    include!("media_pipeline/tests/formatting.rs");
 
     #[derive(Default)]
     struct Checkpoints {
@@ -2439,7 +2450,7 @@ mod delivery_tests {
         let media = forward_media(&task, &batch).unwrap();
         assert_eq!(media.len(), 2);
         assert_eq!(media[0].file_name, "IMG_22.jpg");
-        assert_eq!(media[1].caption, "原始说明 23");
+        assert_eq!(media[1].caption.text, "原始说明 23");
         assert_eq!(
             std::fs::read(&media[1].processed_path).unwrap(),
             std::fs::read(dir.0.join("source-23.bin")).unwrap()
@@ -2702,7 +2713,7 @@ mod delivery_tests {
         assert_eq!(media.len(), 1);
         assert_eq!(media[0].message_id, 19);
         assert_eq!(media[0].file_name, "item-2.bin");
-        assert_eq!(media[0].caption, "position-2-second");
+        assert_eq!(media[0].caption.text, "position-2-second");
         assert!(
             publish_prepared(&task, &publisher, &mut restored, &media, &journal)
                 .await

@@ -32,6 +32,11 @@ const rules = defineModel<TgTemplateRules>({ required: true })
       placeholder="{original_caption}"
     />
   </div>
+  <p class="tg-template__hint">
+    <template v-if="rules.caption_mode === 'template'">用 {original_caption} 插入原文，</template>
+    <template v-else>新消息会</template>保留原文的加粗、引用和代码格式。行内代码和代码块可在
+    Telegram 中复制。
+  </p>
   <p v-if="rules.publish_mode === 'album'" class="tg-template__hint">
     每组相册只显示一次标题，使用组内第一条非空的发布文案。整组没有原文时，可用文案模板指定标题。
   </p>
@@ -62,6 +67,9 @@ const rules = defineModel<TgTemplateRules>({ required: true })
     <span>移除文案中的链接</span>
     <ElSwitch v-model="rules.block_links" />
   </div>
+  <p v-if="rules.block_links" class="tg-template__hint"
+    >文字链接只保留显示的文字，移除点击跳转地址。</p
+  >
   <div class="tg-template__field">
     <span>文案中的 # 标签</span>
     <ElSelect v-model="rules.hashtag_mode">

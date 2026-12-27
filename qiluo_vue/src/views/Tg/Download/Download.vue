@@ -28,6 +28,7 @@ import {
 import { ContentWrap } from '@/components/ContentWrap'
 import TaskBoard from './components/TaskBoard.vue'
 import FileProgress from './components/FileProgress.vue'
+import SourceCaption from './components/SourceCaption.vue'
 import ProgressMeter from './components/ProgressMeter.vue'
 import TransferProgress from './components/TransferProgress.vue'
 import { useTaskDetail } from './useTaskDetail'
@@ -1563,7 +1564,15 @@ onUnmounted(() => {
             recordMediaTypeLabel(row.media_type)
           }}</template></ElTableColumn
         ><ElTableColumn label="消息文字" min-width="116" show-overflow-tooltip
-          ><template #default="{ row }">{{ row.caption?.trim() || '—' }}</template></ElTableColumn
+          ><template #default="{ row }">
+            <SourceCaption
+              v-if="row.caption && row.caption_entities?.length"
+              :key="row.message_id"
+              :text="row.caption"
+              :entities="row.caption_entities"
+            />
+            <template v-else>{{ row.caption?.trim() || '—' }}</template>
+          </template></ElTableColumn
         ><ElTableColumn v-if="!detailIsForward" label="大小" width="88"
           ><template #default="{ row }">{{ formatFileSize(row.size) }}</template></ElTableColumn
         ><ElTableColumn label="关联" min-width="108" show-overflow-tooltip

@@ -37,6 +37,7 @@ pub(super) fn download_record(
         preview_frames_sent: 0,
         media_type: media_type.into(),
         caption: String::new(),
+        caption_entities: Vec::new(),
         size: None,
         grouped_id,
         reply_to_message_id: None,
@@ -97,6 +98,7 @@ pub(super) fn media_item(message_id: i32, caption: &str) -> TgMediaItem {
         grouped_id: None,
         reply_to_message_id: None,
         caption: caption.into(),
+        caption_entities: Vec::new(),
         date: String::new(),
         downloaded: false,
     }

@@ -1,3 +1,4 @@
+use super::atg_caption::TgCaptionEntity;
 use super::atg_download_template::TgTemplateRules;
 use crate::model::prelude::*;
 use crate::model::tg::record_history::RecordHistory;
@@ -356,6 +357,8 @@ pub struct TgDownloadRecord {
     pub preview_frames_sent: usize,
     pub media_type: String,
     pub caption: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caption_entities: Vec<TgCaptionEntity>,
     pub size: Option<u64>,
     #[serde(with = "option_string_or_i64")]
     pub grouped_id: Option<i64>,
@@ -391,6 +394,8 @@ pub struct TgMediaItem {
     pub grouped_id: Option<i64>,
     pub reply_to_message_id: Option<i32>,
     pub caption: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub caption_entities: Vec<TgCaptionEntity>,
     pub date: String,
     pub downloaded: bool,
 }

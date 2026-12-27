@@ -4,7 +4,11 @@ use super::{
     TgDownloadRecord, TgDownloadTask, TgTemplateRules,
 };
 
+use crate::model::tg::args::atg_caption::TgCaptionKind;
+use crate::service::tg::formatted_text::Caption;
 use std::borrow::Cow;
+
+mod edits;
 
 const MEDIA_LIMIT: usize = 1024;
 const TEXT_LIMIT: usize = 4096;
@@ -26,7 +30,8 @@ fn render_template(
     template: &str,
     record: &TgDownloadRecord,
     batch: &[TgDownloadRecord],
-) -> String {
+    source: &Caption,
+) -> Caption {
     let videos = batch
         .iter()
         .filter(|item| item.media_type == "video")
@@ -37,7 +42,7 @@ fn render_template(
         .count();
     let total_size = batch.iter().filter_map(|item| item.size).sum::<u64>();
     let variables = [
-        ("{original_caption}", record.caption.clone()),
+        ("{original_caption}", source.text.clone()),
         ("{original_filename}", record.original_file_name.clone()),
         ("{video_count}", videos.to_string()),
         ("{image_count}", images.to_string()),
@@ -54,20 +59,35 @@ fn render_template(
     ];
     // Only the template is syntax. Substitution values are literal text, even
     // when a Telegram caption or filename contains another variable name.
-    let mut output = String::with_capacity(template.len());
+    let mut output = Caption {
+        text: String::with_capacity(template.len()),
+        entities: vec![],
+    };
+    let mut previous = 0;
+    let mut units = 0;
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        output.push_str(&rest[..open]);
+        output.text.push_str(&rest[..open]);
         rest = &rest[open..];
         if let Some((key, value)) = variables.iter().find(|(key, _)| rest.starts_with(key)) {
-            output.push_str(value);
+            if *key == "{original_caption}" && !source.entities.is_empty() {
+                units += output.text[previous..].encode_utf16().count() as i32;
+                previous = output.text.len();
+                output
+                    .entities
+                    .extend(source.entities.iter().cloned().map(|mut entity| {
+                        entity.offset += units;
+                        entity
+                    }));
+            }
+            output.text.push_str(value);
             rest = &rest[key.len()..];
         } else {
-            output.push('{');
+            output.text.push('{');
             rest = &rest[1..];
         }
     }
-    output.push_str(rest);
+    output.text.push_str(rest);
     output
 }
 
@@ -77,11 +97,12 @@ fn tag_char(ch: char) -> bool {
 
 // Transform only tag spans. Separators (including CJK punctuation, newlines
 // and repeated spaces) belong to the original text, not to the tag.
-pub(super) fn process_hashtags(caption: &str, mode: &str) -> String {
+fn filter_hashtags(value: &mut Caption, mode: &str) {
     if !matches!(mode, "remove" | "only" | "normalize") {
-        return caption.to_owned();
+        return;
     }
-    let mut output = String::with_capacity(caption.len());
+    let caption = &value.text;
+    let mut changes = Vec::new();
     let mut start = 0;
     for (offset, _) in caption.match_indices('#') {
         if offset < start || caption[..offset].ends_with(|ch| tag_char(ch) || ch == '#') {
@@ -93,24 +114,33 @@ pub(super) fn process_hashtags(caption: &str, mode: &str) -> String {
             continue;
         }
         let end = caption.len() - tail.len() + len;
-        if mode == "only" {
-            if !output.is_empty() {
-                output.push(' ');
+        match mode {
+            "only" => {
+                if offset > start {
+                    changes.push((start..offset, if start == 0 { "" } else { " " }));
+                }
             }
-            output.push_str(&caption[offset..end]);
-        } else {
-            output.push_str(&caption[start..offset]);
-            if mode == "normalize" {
-                output.push('#');
-                output.push_str(&tail[..len]);
+            "normalize" => {
+                let last_hash = caption.len() - tail.len() - 1;
+                if last_hash > offset {
+                    changes.push((offset..last_hash, ""));
+                }
             }
+            _ => changes.push((offset..end, "")),
         }
         start = end;
     }
-    if mode != "only" {
-        output.push_str(&caption[start..]);
+    if mode == "only" && start < caption.len() {
+        changes.push((start..caption.len(), ""));
     }
-    output
+    edits::apply(value, changes);
+}
+
+#[cfg(test)]
+pub(super) fn process_hashtags(text: &str, mode: &str) -> String {
+    let mut caption = Caption::plain(text);
+    filter_hashtags(&mut caption, mode);
+    caption.text
 }
 
 // A Telegram album may have just one caption on any member. A preview is
@@ -119,29 +149,29 @@ pub(super) fn process_hashtags(caption: &str, mode: &str) -> String {
 pub(super) fn preview_caption<'a>(
     rules: &TgTemplateRules,
     record: &TgDownloadRecord,
-    own: &'a str,
+    own: &'a Caption,
     batch: &[TgDownloadRecord],
-) -> Cow<'a, str> {
+) -> Cow<'a, Caption> {
     if rules.preview_caption_mode != "original" {
-        return Cow::Borrowed("");
+        return Cow::Borrowed(Caption::empty());
     }
     if rules.publish_mode != "album"
         || rules.group_mode == "message"
         || rules.caption_mode != "original"
         || record.grouped_id.is_none()
         || !record.caption.trim().is_empty()
-        || !own.trim().is_empty()
+        || !own.text.trim().is_empty()
     {
         return Cow::Borrowed(own);
     }
     // Never reintroduce a caption removed by the template's filters or
     // assign another video's description when the group has multiple titles.
-    let mut shared: Option<String> = None;
+    let mut shared: Option<Caption> = None;
     for source in batch.iter().filter(|source| {
         source.grouped_id == record.grouped_id && !source.caption.trim().is_empty()
     }) {
         let text = render(rules, source, batch);
-        if text.trim().is_empty() {
+        if text.text.trim().is_empty() {
             continue;
         }
         if shared.as_ref().is_some_and(|title| title != &text) {
@@ -158,7 +188,7 @@ pub(super) fn reply_title(
     batch: &[TgDownloadRecord],
     media: &[PreparedMedia],
     rules: &TgTemplateRules,
-) -> Option<(i32, String)> {
+) -> Option<(i32, Caption)> {
     batch.iter().find_map(|record| {
         let caption = if let Some(item) = media.iter().find(|m| m.message_id == record.message_id) {
             item.caption.clone()
@@ -167,7 +197,7 @@ pub(super) fn reply_title(
         } else {
             return None;
         };
-        (!caption.trim().is_empty()).then_some((record.message_id, caption))
+        (!caption.text.trim().is_empty()).then_some((record.message_id, caption))
     })
 }
 
@@ -175,7 +205,7 @@ pub(super) fn render_caption(
     task: &TgDownloadTask,
     record: &TgDownloadRecord,
     batch: &[TgDownloadRecord],
-) -> String {
+) -> Caption {
     render(&task.rules, record, batch)
 }
 
@@ -183,25 +213,33 @@ fn render(
     rules: &TgTemplateRules,
     record: &TgDownloadRecord,
     batch: &[TgDownloadRecord],
-) -> String {
+) -> Caption {
+    let source = Caption::source(record);
     let mut caption = if rules.caption_mode == "template" {
-        render_template(&rules.caption_template, record, batch)
+        render_template(&rules.caption_template, record, batch, &source)
     } else {
-        record.caption.clone()
+        source
     };
     for replacement in &rules.caption_replacements {
-        if !replacement.from.is_empty() {
-            caption = caption.replace(&replacement.from, &replacement.to);
+        if replacement.from.is_empty() || replacement.from == replacement.to {
+            continue;
+        }
+        if caption.entities.is_empty() {
+            caption.text = caption.text.replace(&replacement.from, &replacement.to);
+        } else {
+            let changes = caption
+                .text
+                .match_indices(&replacement.from)
+                .map(|(offset, s)| (offset..offset + s.len(), replacement.to.as_str()))
+                .collect();
+            edits::apply(&mut caption, changes);
         }
     }
     if rules.block_links {
-        caption = block_links(&caption);
+        block_links(&mut caption);
     }
-    if rules.hashtag_mode == "preserve" {
-        caption
-    } else {
-        process_hashtags(&caption, &rules.hashtag_mode)
-    }
+    filter_hashtags(&mut caption, &rules.hashtag_mode);
+    caption
 }
 
 pub(super) fn rendered_file_name(
@@ -210,15 +248,26 @@ pub(super) fn rendered_file_name(
     batch: &[TgDownloadRecord],
 ) -> String {
     let name = if task.rules.filename_mode == "template" {
-        render_template(&task.rules.filename_template, record, batch)
+        render_template(
+            &task.rules.filename_template,
+            record,
+            batch,
+            &Caption::source(record),
+        )
+        .text
     } else {
         record.original_file_name.clone()
     };
     sanitized_name(&name)
 }
 
-fn block_links(caption: &str) -> String {
-    let mut out = String::with_capacity(caption.len());
+fn block_links(value: &mut Caption) {
+    // An inline link can have a harmless-looking label and no URL in the text.
+    value
+        .entities
+        .retain(|e| !matches!(e.kind, TgCaptionKind::TextLink { .. }));
+    let caption = &value.text;
+    let mut changes = Vec::new();
     let mut start = 0;
     for (offset, _) in caption.char_indices() {
         if offset < start {
@@ -249,12 +298,10 @@ fn block_links(caption: &str) -> String {
         if link.len() <= prefix.len() {
             continue;
         }
-        out.push_str(&caption[start..offset]);
-        out.push_str("[链接已屏蔽]");
         start = offset + link.len();
+        changes.push((offset..start, "[链接已屏蔽]"));
     }
-    out.push_str(&caption[start..]);
-    out
+    edits::apply(value, changes);
 }
 
 #[cfg(test)]
@@ -284,7 +331,7 @@ mod tests {
         ] {
             record.caption = source.into();
             assert_eq!(
-                render_caption(&task, &record, std::slice::from_ref(&record)),
+                render_caption(&task, &record, std::slice::from_ref(&record)).text,
                 expected
             );
         }
@@ -301,7 +348,7 @@ mod tests {
         task.rules.caption_template =
             "{original_caption}/{index}{index}/{video_count}/{unknown}".into();
         assert_eq!(
-            render_caption(&task, &record, &batch),
+            render_caption(&task, &record, &batch).text,
             "源 {original_caption} {index} {video_count}/22/1/{unknown}"
         );
         task.rules.filename_mode = "template".into();

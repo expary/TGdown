@@ -369,6 +369,7 @@ fn template_filters_media_types_and_caption_keywords() {
         grouped_id: None,
         reply_to_message_id: None,
         caption: caption.into(),
+        caption_entities: Vec::new(),
         date: String::new(),
         downloaded: false,
     };
@@ -390,4 +391,28 @@ fn template_filters_media_types_and_caption_keywords() {
         "teaser",
         false
     ));
+}
+
+#[test]
+fn caption_entities_stay_with_the_original_message_across_a_frozen_scan() {
+    use crate::model::tg::args::atg_caption::{TgCaptionEntity, TgCaptionKind};
+    let mut state = running_state();
+    let mut item = media_item(50, "🌏 COPY");
+    let code = TgCaptionEntity {
+        offset: 3,
+        length: 4,
+        kind: TgCaptionKind::Code,
+    };
+    item.caption_entities.push(code.clone());
+    records::stage_downloads(&mut state, vec![item], Some(50), false).unwrap();
+    let bytes = serde_json::to_vec(&state.snapshot()).unwrap();
+    let restored: crate::model::tg::download_persistence::DownloadSnapshot =
+        serde_json::from_slice(&bytes).unwrap();
+    let record = restored
+        .records
+        .iter()
+        .find(|r| r.message_id == 50)
+        .unwrap();
+    assert_eq!(record.caption, "🌏 COPY");
+    assert_eq!(record.caption_entities, [code]);
 }

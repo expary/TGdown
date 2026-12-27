@@ -4,6 +4,7 @@
 //! the task orchestrator remains responsible for batching, retries and persistence.
 
 use super::delivery_error::{SendFailure, SendResult};
+use super::formatted_text::Caption;
 use super::media_pipeline::video::Video;
 use crate::common::error::{Error, Result};
 use crate::model::tg::model::mtg_account::TgAccountModel;
@@ -87,7 +88,7 @@ pub struct AccountUploadItem {
     pub file_name: String,
     /// image, video, or file
     pub media_type: String,
-    pub caption: String,
+    pub(crate) caption: Caption,
     /// photo, video, or document
     pub send_mode: String,
 }
@@ -226,7 +227,7 @@ pub(super) async fn send_account_text(
     account_id: i64,
     chat_id: &str,
     chat_type: &str,
-    text: &str,
+    text: &Caption,
     reply_to: Option<i32>,
 ) -> SendResult<i32> {
     let (client, session) = authorized_client(account_id).await?;
@@ -235,7 +236,8 @@ pub(super) async fn send_account_text(
         .send_message(
             peer,
             InputMessage::new()
-                .text(text.to_string())
+                .text(&text.text)
+                .fmt_entities(text.account_entities())
                 .reply_to(reply_to),
         )
         .await
@@ -276,7 +278,7 @@ pub(super) async fn send_account_one(
     chat_id: &str,
     chat_type: &str,
     item: &AccountUploadItem,
-    caption: &str,
+    caption: &Caption,
     reply_to: Option<i32>,
     send_mode: &str,
 ) -> SendResult<i32> {
@@ -288,7 +290,8 @@ pub(super) async fn send_account_one(
         .send_message(
             peer,
             InputMessage::new()
-                .text(caption.to_owned())
+                .text(&caption.text)
+                .fmt_entities(caption.account_entities())
                 .reply_to(reply_to)
                 .media(media),
         )
@@ -302,13 +305,13 @@ pub(super) async fn send_account_one(
 // Replies and re-uploaded forwards retain each item's caption. An explicit album
 // title belongs only on the first message, even if its source had no caption.
 pub(super) fn album_caption<'a>(
-    caption: Option<&'a str>,
+    caption: Option<&'a Caption>,
     index: usize,
-    source: &'a str,
-) -> &'a str {
+    source: &'a Caption,
+) -> &'a Caption {
     match caption {
         Some(first) if index == 0 => first,
-        Some(_) => "",
+        Some(_) => Caption::empty(),
         None => source,
     }
 }
@@ -328,7 +331,7 @@ pub(super) async fn send_account_album(
     chat_id: &str,
     chat_type: &str,
     items: &[AccountUploadItem],
-    caption: Option<&str>,
+    caption: Option<&Caption>,
     reply_to: Option<i32>,
     send_mode: &str,
 ) -> SendResult<Vec<i32>> {
@@ -377,10 +380,12 @@ pub(super) async fn send_account_album(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Telegram 已确认相册文件，等待整组发送"
         );
+        let caption = album_caption(caption, index, &item.caption);
         medias.push(
             InputMedia::new()
                 .media(media)
-                .caption(album_caption(caption, index, &item.caption))
+                .caption(&caption.text)
+                .fmt_entities(caption.account_entities())
                 .reply_to(reply_to),
         );
         scopes.push(scope);
@@ -492,11 +497,16 @@ mod tests {
     #[test]
     fn account_album_places_the_shared_title_once_and_does_not_change_forwards() {
         let sources = ["", "", "", "", "#旅行"];
-        let captions = |title| {
+        let captions = |title: Option<&str>| {
+            let title = title.map(super::Caption::plain);
             sources
                 .iter()
                 .enumerate()
-                .map(|(index, text)| super::album_caption(title, index, text))
+                .map(|(index, text)| {
+                    super::album_caption(title.as_ref(), index, &super::Caption::plain(text))
+                        .text
+                        .clone()
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(captions(Some("#旅行")), ["#旅行", "", "", "", ""]);
