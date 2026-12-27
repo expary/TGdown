@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio_util::io::ReaderStream;
 
+mod bot_upload;
+use bot_upload::BotUpload;
 mod captions;
 #[cfg(test)]
 use captions::process_hashtags;
@@ -835,51 +836,6 @@ async fn telegram_client() -> Result<reqwest::Client> {
         .map_err(|error| pipeline_error(format!("创建 Bot API 客户端失败: {error}")))
 }
 
-fn upload_limit(api_url: &str) -> u64 {
-    if api_url.starts_with("http://") || api_url.starts_with("https://") {
-        if api_url.contains("api.telegram.org") {
-            CLOUD_UPLOAD_LIMIT
-        } else {
-            LOCAL_UPLOAD_LIMIT
-        }
-    } else {
-        CLOUD_UPLOAD_LIMIT
-    }
-}
-
-fn ensure_upload_size(path: &Path, api_url: &str) -> Result<u64> {
-    let size = std::fs::metadata(path)?.len();
-    let limit = upload_limit(api_url);
-    if size > limit {
-        return Err(pipeline_error(format!(
-            "文件 {} 大小 {} 字节超过当前 Bot API 上限 {} 字节。大型视频请配置支持大文件的本地 Bot API 服务",
-            path.display(), size, limit
-        )));
-    }
-    Ok(size)
-}
-
-async fn file_part(item: &PreparedMedia) -> Result<Part> {
-    let path = &item.processed_path;
-    let name = &item.file_name;
-    let mime = item
-        .video
-        .as_ref()
-        .map(|info| info.mime)
-        .or_else(|| mime_guess::from_path(name).first_raw())
-        .unwrap_or("application/octet-stream");
-    let file = tokio::fs::File::open(path).await?;
-    let file_length = file.metadata().await?.len();
-    let file = transfer::ProgressReader::tracked(file, Some(file_length));
-    Ok(Part::stream_with_length(
-        reqwest::Body::wrap_stream(ReaderStream::new(file)),
-        file_length,
-    )
-    .file_name(name.to_string())
-    .mime_str(mime)
-    .map_err(|_| pipeline_error("上传文件 MIME 类型无效"))?)
-}
-
 async fn send_form(
     client: &reqwest::Client,
     api_url: &str,
@@ -1089,7 +1045,7 @@ async fn send_one(
     } else {
         "document"
     };
-    ensure_upload_size(&item.processed_path, api_url)?;
+    let mut upload = BotUpload::new(api_url);
     let mut form = Form::new().text("chat_id", chat_id.to_string());
     if !caption.is_empty() {
         form = form.text("caption", caption.to_string());
@@ -1103,7 +1059,7 @@ async fn send_one(
     if !use_video && !use_photo {
         form = form.text("disable_content_type_detection", "true");
     }
-    form = form.part(field, file_part(item).await?);
+    form = form.part(field, upload.part(item).await?);
     let response = send_form(client, api_url, token, method, form)
         .await
         .map_err(SendFailure::submitted)?;
@@ -1126,10 +1082,10 @@ async fn send_album(
     if let Some(reply_to) = reply_to {
         form = form.text("reply_to_message_id", reply_to.to_string());
     }
+    let mut upload = BotUpload::new(api_url);
     let mut media = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let preparing = |error| SendFailure::preparing(index, error);
-        ensure_upload_size(&item.processed_path, api_url).map_err(preparing)?;
         let attachment = format!("attach://file{index}");
         let use_photo = item.media_type == "image" && rules.image_send_mode == "photo";
         let use_video = item.media_type == "video" && rules.video_send_mode == "video";
@@ -1155,7 +1111,7 @@ async fn send_album(
         media.push(entry);
         form = form.part(
             format!("file{index}"),
-            file_part(item).await.map_err(preparing)?,
+            upload.part(item).await.map_err(preparing)?,
         );
     }
     form = form.text("media", serde_json::to_string(&media).map_err(Error::from)?);
@@ -1693,6 +1649,16 @@ struct Destination<'a> {
 }
 
 impl Destination<'_> {
+    async fn preflight(&self, item: &mut PreparedMedia) -> Result<()> {
+        let bot = if let Publisher::BotApi { api_url, .. } = self.publisher {
+            BotUpload::new(api_url).preflight(item).await?;
+            true
+        } else {
+            false
+        };
+        preflight(item, self.rules, bot).await
+    }
+
     async fn send(
         &self,
         items: &[PreparedMedia],
@@ -1746,7 +1712,6 @@ async fn publish_primary(
     let rules = target.rules;
     let mode = rules.publish_mode.as_str();
     let scope = receipts::Scope::new(rules, Some(target.chat_id));
-    let bot = matches!(target.publisher, Publisher::BotApi { .. });
     // A bad video must fail before a separate cover or title is posted.
     // Classify only the send copy so persisted records stay resumable.
     let mut pending = batch
@@ -1755,8 +1720,14 @@ async fn publish_primary(
         .filter(|(_, record)| needs_primary(record, rules))
         .map(|(index, record)| prepared_for(media, record).map(|item| (index, item.clone())))
         .collect::<Result<Vec<_>>>()?;
-    for (_, item) in &mut pending {
-        preflight(item, rules, bot)
+    for (index, item) in &mut pending {
+        // Cover mode only replies with videos. Selected (possibly normalized)
+        // cover images are checked below; unused originals are never uploaded.
+        if mode == "cover_reply" && batch[*index].media_type != "video" {
+            continue;
+        }
+        target
+            .preflight(item)
             .await
             .map_err(|e| DeliveryFailure::preparing(item.message_id, e))?;
     }
@@ -1812,7 +1783,8 @@ async fn publish_primary(
             }
             let mut done = sent;
             for cover in &mut covers[sent..] {
-                preflight(cover, rules, bot)
+                target
+                    .preflight(cover)
                     .await
                     .map_err(|e| DeliveryFailure::preparing(cover.message_id, e))?;
             }
@@ -1956,13 +1928,7 @@ async fn publish_previews(
                     file_name: format!("preview-{}.mp4", item.message_id),
                     ..item.clone()
                 };
-                preflight(
-                    &mut preview,
-                    rules,
-                    matches!(target.publisher, Publisher::BotApi { .. }),
-                )
-                .await
-                .map_err(preparing)?;
+                target.preflight(&mut preview).await.map_err(preparing)?;
                 if !journal
                     .begin(batch, &sources, rules.preview_send_interval_secs)
                     .await?
@@ -2012,13 +1978,7 @@ async fn publish_previews(
             })
             .collect::<Vec<_>>();
         for frame in &mut remaining {
-            preflight(
-                frame,
-                rules,
-                matches!(target.publisher, Publisher::BotApi { .. }),
-            )
-            .await
-            .map_err(preparing)?;
+            target.preflight(frame).await.map_err(preparing)?;
         }
         let groups = account_publish::compatible_album_ranges(&remaining, |m| {
             account_publish::album_class(&m.media_type, media_send_mode(m, rules))
@@ -2351,6 +2311,7 @@ mod delivery_tests {
     use std::sync::{Arc, Mutex};
 
     include!("media_pipeline/delivery_cases.rs");
+    include!("media_pipeline/bot_upload_cases.rs");
 
     #[derive(Default)]
     struct Checkpoints {

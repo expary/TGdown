@@ -340,28 +340,11 @@ fn progress_at(task_id: i64, now: Instant) -> Option<TgTransferProgress> {
 pub struct ProgressReader<R> {
     reader: R,
     handle: Option<ProgressHandle>,
-    _scope: Option<TransferScope>,
 }
 
 impl<R> ProgressReader<R> {
     pub fn new(reader: R, handle: Option<ProgressHandle>) -> Self {
-        Self {
-            reader,
-            handle,
-            _scope: None,
-        }
-    }
-    pub fn tracked(reader: R, total: Option<u64>) -> Self {
-        let scope = current_scope(TransferDirection::Upload, total);
-        if let Some(scope) = &scope {
-            scope.start();
-        }
-        let handle = scope.as_ref().map(TransferScope::handle);
-        Self {
-            reader,
-            handle,
-            _scope: scope,
-        }
+        Self { reader, handle }
     }
 }
 
@@ -888,7 +871,9 @@ mod tests {
     async fn reader_reports_bytes_and_scope_is_removed_after_completion() {
         let task_id = -1001;
         in_task(task_id, async {
-            let mut reader = ProgressReader::tracked(&b"upload bytes"[..], Some(12));
+            let scope = current_scope(TransferDirection::Upload, Some(12)).unwrap();
+            scope.start();
+            let mut reader = ProgressReader::new(&b"upload bytes"[..], Some(scope.handle()));
             assert_eq!(progress(task_id).unwrap().phase, "uploading");
             let mut buffer = Vec::new();
             reader.read_to_end(&mut buffer).await.unwrap();
@@ -896,6 +881,8 @@ mod tests {
             assert_eq!(state.transferred_bytes, 12);
             assert_eq!(state.total_bytes, Some(12));
             drop(reader);
+            assert_eq!(progress(task_id).unwrap().bytes_per_second, 0);
+            drop(scope);
             assert!(progress(task_id).is_none());
         })
         .await;
