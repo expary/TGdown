@@ -31,9 +31,9 @@ export function usesHistoryCount(rules: Rules) {
   return rules?.download_mode !== 'monitor' && (rules?.backfill_mode ?? 'count') === 'count'
 }
 
-export function rangeLabel(rules: Rules, limit: number) {
+export function rangeLabel(rules: Rules, limit?: number) {
   if (rules?.download_mode === 'monitor') return '仅监听新消息'
-  let history = `最近 ${limit} 条`
+  let history = limit == null ? '历史消息' : `最近 ${limit} 条`
   if (rules?.backfill_mode === 'all') history = '全部历史'
   if (rules?.backfill_mode === 'date') history = `从 ${rules.backfill_date} 起`
   return rules?.download_mode === 'history' ? history : history + '，持续监听'

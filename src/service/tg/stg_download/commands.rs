@@ -51,9 +51,12 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         .as_ref()
         .map(|item| item.rules.clone())
         .unwrap_or_default();
-    let initial_limit = arg
-        .limit
-        .or_else(|| template.as_ref().map(|item| item.initial_limit))
+    // Older clients sent a form default even when a template was selected.
+    // Keep explicit limits for non-template API clients only.
+    let initial_limit = template
+        .as_ref()
+        .map(|item| item.initial_limit)
+        .or(arg.limit)
         .unwrap_or(50);
     let order = task_order(
         arg.order.as_deref(),

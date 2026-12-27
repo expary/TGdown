@@ -16,7 +16,6 @@ import {
   ElDialog,
   ElEmpty,
   ElInput,
-  ElInputNumber,
   ElMessage,
   ElMessageBox,
   ElOption,
@@ -33,13 +32,7 @@ import FileProgress from './components/FileProgress.vue'
 import ProgressMeter from './components/ProgressMeter.vue'
 import TransferProgress from './components/TransferProgress.vue'
 import { useTaskDetail } from './useTaskDetail'
-import {
-  confirmationSummary,
-  modeLabel,
-  rangeLabel,
-  taskMode,
-  usesHistoryCount
-} from '../task-mode'
+import { confirmationSummary, modeLabel, rangeLabel, taskMode } from '../task-mode'
 import { BaseButton } from '@/components/Button'
 import { GetTgAccountList } from '@/api/tgaccount'
 import type { TgAccountType } from '@/api/tgaccount'
@@ -88,7 +81,6 @@ const uploadGroups = ref<TgChatItem[]>([])
 const uploadGroupsLoading = ref(false)
 const templates = ref<TgDownloadTemplate[]>([])
 const selectedTemplateId = ref('')
-const taskLimit = ref(50)
 const taskOrder = ref<'asc' | 'desc'>('desc')
 const creatingTask = ref(false)
 const tasksLoading = ref(false)
@@ -201,10 +193,13 @@ const previewAccountMissing = computed(
     !accounts.value.some((account) => account.id === previewAccountId.value)
 )
 const taskMonitors = computed(() => templateRules.value?.download_mode !== 'history')
-const showHistoryCount = computed(() => usesHistoryCount(templateRules.value))
 const taskModeDescription = computed(() => {
-  const range = rangeLabel(templateRules.value, taskLimit.value || 0)
-  const ending = taskMonitors.value ? '每 15 秒检查一次' : '处理完成后结束'
+  const range = rangeLabel(templateRules.value)
+  const ending = !taskMonitors.value
+    ? '处理完成后结束，不监听新消息'
+    : templateRules.value?.download_mode === 'monitor'
+      ? '仅处理启动后收到的消息'
+      : '完成回溯后每 15 秒检查新消息'
   return `${modeLabel(templateRules.value)} · ${range}，${ending}。`
 })
 const isForwardTask = (task: TgDownloadTask | null) => taskMode(task?.rules) === 'forward'
@@ -246,8 +241,6 @@ const canCreateTask = computed(
     !taskGroupsLoading.value &&
     Boolean(taskSelectedGroup.value) &&
     accounts.value.some((account) => account.id === taskAccountId.value) &&
-    (!showHistoryCount.value ||
-      (Number.isInteger(taskLimit.value) && taskLimit.value >= 1 && taskLimit.value <= 5000)) &&
     (!needsSender.value ||
       (usesAccountSender.value
         ? accounts.value.some((account) => account.id === effectiveAccountId.value)
@@ -595,7 +588,6 @@ const openTaskDialog = async (preferredTemplateId?: string, listsReady = false) 
   taskGroupKey.value = ''
   uploadGroups.value = []
   targetChats.value = []
-  taskLimit.value = 50
   taskOrder.value = 'desc'
   selectedBotId.value = ''
   uploadAccountId.value = ''
@@ -628,7 +620,6 @@ const applySelectedTemplate = (templateId?: string) => {
   const wasForward = isForwardMode.value
   const wasBot = needsSender.value && !usesAccountSender.value
   selectedTemplateId.value = templateId || ''
-  taskLimit.value = template?.initial_limit ?? 50
   taskOrder.value = template?.order ?? 'desc'
   // 原样转发需要明确选择目标，避免默认选中来源群组。
   const bot = needsSender.value && !usesAccountSender.value
@@ -669,7 +660,6 @@ const createTask = async () => {
         needsSender.value && usesAccountSender.value ? effectiveAccountId.value : undefined,
       peer_id: taskSelectedGroup.value.peer_id,
       chat_type: taskSelectedGroup.value.chat_type,
-      limit: showHistoryCount.value ? taskLimit.value : undefined,
       order: taskOrder.value,
       monitor: taskMonitors.value,
       template_id: reviewed?.id,
@@ -1292,16 +1282,6 @@ onUnmounted(() => {
           ><ElAvatar :size="36" :src="sourceAvatar">{{ groupInitial(taskSelectedGroup) }}</ElAvatar
           ><strong>{{ taskSelectedGroup?.title || '未命名' }}</strong></div
         >
-        <div v-if="!templateMissing && showHistoryCount" class="tg-download__dialog-field"
-          ><span class="tg-download__dialog-label">首次回溯数量</span
-          ><ElInputNumber
-            :disabled="taskDialogInitializing || creatingTask"
-            v-model="taskLimit"
-            :min="1"
-            :max="5000"
-            :precision="0"
-            controls-position="right"
-        /></div>
         <div v-if="!templateMissing" class="tg-download__dialog-field tg-download__dialog-order"
           ><span class="tg-download__dialog-label">{{
             isForwardMode ? '转发顺序' : '下载顺序'

@@ -731,7 +731,6 @@ function harness(overrides = {}, query = {}) {
     await result
     assert.equal(s.taskAccountId.value, 'account-current')
     assert.equal(s.selectedTemplateId.value, 'history')
-    assert.equal(s.taskLimit.value, 45)
     assert.equal(s.taskMonitors.value, false)
     assert.equal(s.taskDialogInitializing.value, false)
     assert.ok(
@@ -1272,10 +1271,8 @@ function harness(overrides = {}, query = {}) {
     assert.equal(s.isForwardMode.value, true)
     assert.equal(s.needsTarget.value, true)
     assert.equal(s.canCreateTask.value, false)
-    assert.equal(s.showHistoryCount.value, false)
     assert.match(s.taskModeDescription.value, /原样转发.*仅监听新消息/)
     assert.doesNotMatch(s.taskModeDescription.value, /下载|上传|历史/)
-    s.taskLimit.value = undefined
     s.targetGroupKey.value = 'dest:supergroup'
     assert.equal(s.canCreateTask.value, true)
     await s.createTask()
@@ -1290,7 +1287,7 @@ function harness(overrides = {}, query = {}) {
     assert.deepEqual(h.messages, [['success', '转发任务已创建，已启用持续监听']])
     h.unmount()
   })
-  await test('history count only applies to templates using a quantity', async () => {
+  await test('creation never overrides the template or default history count', async () => {
     const h = harness({
       GetTgDownloadTemplates: async () =>
         list([
@@ -1304,23 +1301,25 @@ function harness(overrides = {}, query = {}) {
         ])
     })
     const s = h.state
-    await s.openTaskDialog('recent')
-    s.taskLimit.value = 0
-    assert.equal(s.canCreateTask.value, false)
-    assert.equal(s.showHistoryCount.value, true)
-    s.applySelectedTemplate('all')
-    s.taskLimit.value = 0
-    assert.equal(s.canCreateTask.value, true)
-    assert.equal(s.showHistoryCount.value, false)
-    assert.match(s.taskModeDescription.value, /全部历史/)
-    s.applySelectedTemplate('date')
-    assert.equal(s.showHistoryCount.value, false)
-    assert.match(s.taskModeDescription.value, /2024-10-20/)
-    await s.createTask()
-    const [, payload] = h.calls.find(([name]) => name === 'create')
-    assert.equal(payload.limit, undefined)
-    assert.equal(payload.upload_account_id, undefined)
-    assert.equal(payload.target_chat_id, undefined)
+    assert.equal('taskLimit' in s, false)
+    for (const [id, range, monitor] of [
+      ['recent', /历史消息.*不监听新消息/, false],
+      ['all', /全部历史.*不监听新消息/, false],
+      ['date', /2024-10-20.*检查新消息/, true],
+      ['', /持续监听/, true]
+    ]) {
+      await s.openTaskDialog(id)
+      assert.equal(s.canCreateTask.value, true)
+      assert.match(s.taskModeDescription.value, range)
+      assert.doesNotMatch(s.taskModeDescription.value, /最近 \d+ 条/)
+      await s.createTask()
+      const [, payload] = h.calls.filter(([name]) => name === 'create').at(-1)
+      assert.equal('limit' in payload, false)
+      assert.equal(payload.template_id, id || undefined)
+      assert.equal(payload.monitor, monitor)
+      assert.equal(payload.upload_account_id, undefined)
+      assert.equal(payload.target_chat_id, undefined)
+    }
     h.unmount()
   })
   await test('group totals never block details or leak between two dialogs', async () => {

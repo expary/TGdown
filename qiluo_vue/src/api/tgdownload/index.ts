@@ -188,7 +188,7 @@ export interface TgDownloadTaskDetail extends Partial<TaskRecordPage> {
   records: TgDownloadRecord[]
 }
 
-export interface TgDownloadTaskPayload extends TgMediaQuery {
+export interface TgDownloadTaskPayload extends Omit<TgMediaQuery, 'limit'> {
   monitor: boolean
   template_id?: string
   template_revision?: string

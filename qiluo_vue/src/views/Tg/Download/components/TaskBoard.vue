@@ -319,6 +319,9 @@ const cards = computed(() => {
       <span v-else-if="delivery.excluded"
         >{{ delivery.excluded }} 项仅作封面或标题，未计入单独上传进度。</span
       >
+      <span v-if="task.status === 'completed' && task.monitor === false">
+        仅处理历史消息，刷新资源只更新统计。要自动处理新消息，请选用监听模板新建任务。
+      </span>
       <span class="refresh">
         <span v-if="checkedAt && !resourcesLoading">资源更新于 {{ checkedAt }}</span>
         <button type="button" :disabled="resourcesLoading" @click="emit('refresh-resources')">

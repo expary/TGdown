@@ -186,11 +186,22 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       await dialog.waitFor({ state: 'hidden' })
     }
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await dialog.waitFor()
+    assert.equal(await dialog.getByText('首次回溯数量').count(), 0)
+    assert.equal(await dialog.getByRole('spinbutton').count(), 0)
     await choose('任务模板', '个人发送')
+    assert.equal(await dialog.getByRole('spinbutton').count(), 0)
+    await dialog.getByText(/不监听新消息/).waitFor()
+    if (process.env.TG_QA_OUTPUT)
+      await page.screenshot({
+        animations: 'disabled',
+        path: path.join(process.env.TG_QA_OUTPUT, 'task-create.png')
+      })
     await choose('上传账号', '青山')
     await field('发布目标').getByText('群组-22').waitFor()
     assert.match(await field('来源账号').innerText(), /小林/)
     await create()
+    assert.ok(!('limit' in payloads[0]))
     assert.equal(payloads[0].upload_account_id, 'B')
     assert.equal(payloads[0].account_id, 'A')
     assert.equal(payloads[0].target_chat_id, '-22')
@@ -329,6 +340,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       peer_id: '-100',
       target_chat_id: '-200',
       status: step === 3 ? 'completed' : 'running',
+      monitor: false,
       downloaded_count: 5,
       target_count: 5,
       order: 'asc',
@@ -404,5 +416,6 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     step = 3
     await detail.locator('.tg-file-progress').first().getByText('100%').waitFor()
     assert.equal(await bar.getAttribute('aria-valuenow'), '100')
+    await detail.getByText(/刷新资源只更新统计/).waitFor()
   })
 }

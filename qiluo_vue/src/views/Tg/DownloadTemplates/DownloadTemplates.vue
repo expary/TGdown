@@ -435,6 +435,18 @@ onMounted(() => {
               <ElRadioButton value="both">历史并持续监听</ElRadioButton>
             </ElRadioGroup>
           </div>
+          <p class="tg-template__hint">
+            <template v-if="rules.download_mode === 'history'"
+              >历史处理完即结束，后续新消息不会自动下载或转发。</template
+            >
+            <template v-else-if="rules.download_mode === 'monitor'"
+              >从任务首次启动时的最新消息开始监听，跳过此前已有的消息。</template
+            >
+            <template v-else
+              >先按下方范围处理历史，再持续检查新消息。新任务不会继承旧任务的发布回执。</template
+            >
+            模板修改仅对新任务生效。
+          </p>
           <template v-if="rules.download_mode !== 'monitor'">
             <div class="tg-template__field">
               <span>历史回溯</span>
