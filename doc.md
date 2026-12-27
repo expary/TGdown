@@ -17,7 +17,7 @@
 2. 从 [下载服务](src/service/tg/stg_download.rs) 区分手动操作与后台任务。后台任务的并发由 [调度器](src/service/tg/download_scheduler.rs) 控制，文件读写由 [传输模块](src/service/tg/transfer.rs) 限流。
 3. 对照 [媒体流水线](src/service/tg/media_pipeline.rs) 的发送步骤和 [任务快照](src/model/tg/download_persistence.rs)。查重启问题时从 [启动入口](src/app.rs) 反向核对。
 
-[#21](https://github.com/expary/TGdown/issues/21) 的模块已拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，七类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。遇到控制请求报错，先核对数据库和调度状态，再决定是否重试。数据库提交成功后响应丢失，可能导致两者不一致。详见[故障复现与验收](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
+[#21](https://github.com/expary/TGdown/issues/21) 的模块已拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，八类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。遇到控制请求报错，先核对数据库和调度状态，再决定是否重试。数据库提交成功后响应丢失，可能导致两者不一致。详见[故障复现与验收](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
 
 ## 本地开发与构建
 

@@ -19,7 +19,7 @@
 | 1 共享文件规则 | 提取 `media_files`、测试夹具及其调用点 | 原件路径、UTF-8 长文件名、旧共享路径、文件长度处理一致。生产流水线不再反向引用 `stg_download` | 同时回退共享函数和两侧调用方 |
 | 2 接口分离 | 提取 `http / commands / queries`，保留父模块导出 | 路由方法、输入、错误响应和 ID 类型一致。创建与继续仍使用正确规则 | 入口重新指向原实现，不改客户端 |
 | 3 状态与恢复 | 提取 `state / records / recovery`，维持原快照与状态字符串 | 表驱动覆盖允许与拒绝转换。旧快照读取后再写、再读，调度资格和逐项回执等价 | 回退转换逻辑，保留原始快照 |
-| 4 注册表与提交 | 提取 `registry / checkpoint`，每次迁移一种写入原因。先控制，再冻结和进度，最后发送与收尾 | 检查[七处保存](TG_DOWNLOAD_ARCHITECTURE.md#七处保存与失败处理)及删除失败。对照写入顺序、内存与数据库两侧结果 | 回退对应调用方和提交策略。一次操作只保留一条实际写入路径 |
+| 4 注册表与提交 | 提取 `registry / checkpoint`，每次迁移一种写入原因。先控制，再冻结和进度，最后发送与收尾 | 检查[八类保存](TG_DOWNLOAD_ARCHITECTURE.md#保存与失败处理)及删除失败。对照写入顺序、内存与数据库两侧结果 | 回退对应调用方和提交策略。一次操作只保留一条实际写入路径 |
 | 5 执行与交付 | 按 `scanning → fetch → delivery → runner` 分次移动。保留 `Journal`、调度器与传输额度 | 相册跨边界、暂停、在途操作、部分回执、重启及清理矩阵通过 | 按移动的逆序回退。不得同时运行两个执行器 |
 | 6 有证据的优化 | 分开提交活跃索引、启动分批读取、摘要读取和持久化优化 | 相同输入下的语义对照、资源曲线和失败恢复。涉及存储格式时另附升级和降级演练 | 格式变更与结构迁移独立发布，保留可读版本 |
 
@@ -47,6 +47,7 @@
 | 冻结恢复 | `frozen_album_resumes_original_selection_before_new_arrivals` | 到达新消息或修改模板后，仍按已冻结的顺序和规则恢复 |
 | 回执一致性 | `journal_rejects_a_bad_second_item_without_changing_the_first` | 第二项身份错误、回执重复或不全，第一项原有回执不被替换 |
 | 预览与清理 | `cleanup_requires_durable_receipts_and_ignores_unowned_files` | 主发布成功、预览中断、回执保存失败、删文件后断电分别测试。逐图确认与旧共享路径互不干扰 |
+| 模板与账号 | `sqlite_template_sync_and_live_account_names_survive_restart` | 编辑模板与引用词库后从原游标恢复，重启后任务名称与账号资料一致 |
 | 最终提交 | `sqlite_worker_resumes_frozen_files_across_failed_cursor_commit` | 写入失败与响应丢失分别重启，对照已提交边界、冻结边界和发送次数 |
 | 兼容性 | `sqlite_large_snapshot_recovers_cursor_and_receipts_amid_bad_rows` | 同库混合有效和异常行，其他任务仍可读取。新旧快照往返保留回执和状态 |
 
@@ -131,6 +132,7 @@ set -e
 for scenario in lowmem_profile_loads_one_pool_and_bounded_workers \
   sqlite_worker_resumes_frozen_files_across_failed_cursor_commit \
   sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot \
+  sqlite_template_sync_and_live_account_names_survive_restart \
   sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten \
   sqlite_idle_monitor_details_and_resume_use_the_same_durable_version \
   overview_uses_the_correct_account_and_keeps_task_state \
