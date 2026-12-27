@@ -436,3 +436,184 @@ fn unsafe_monitor_destinations_are_blocked_before_staging_and_after_restart() {
         assert_eq!(state.records[0].message_id, 16);
     }
 }
+
+#[cfg(all(feature = "sqlite", unix))]
+#[tokio::test]
+#[ignore = "run alone with lowmem, sqlite::memory: and FFmpeg"]
+async fn sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot() {
+    use super::super::checkpoint::CHECKPOINTS;
+    use crate::model::tg::download_persistence::TgDownloadPersistence as Storage;
+    use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+    use tokio::time::{timeout, Duration};
+    // Give only the child test process a private PATH, without changing the
+    // parent test runner's environment or injecting hooks into the worker.
+    const FIXTURE: &str = "TGDOWN_PAUSE_TEST_DIR";
+    let Some(base) = env::var_os(FIXTURE) else {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let wrapper = dir.join("ffmpeg");
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=96x64:d=1:r=10",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1"
+            ])
+            .arg(dir.join("source.mp4"))
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+set -eu
+echo started >> "$TGDOWN_PAUSE_TEST_DIR/started"
+if [ ! -f "$TGDOWN_PAUSE_TEST_DIR/resume" ]; then
+  for output do :; done
+  printf partial > "$output"
+  echo $$ > "$TGDOWN_PAUSE_TEST_DIR/pid"
+  exec sleep 60
+fi
+PATH="$TGDOWN_PAUSE_ORIGINAL_PATH" exec ffmpeg "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = env::var_os("PATH").unwrap();
+        let paths = std::iter::once(dir.to_owned()).chain(env::split_paths(&path));
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(FIXTURE, dir)
+            .env("PATH", env::join_paths(paths).unwrap())
+            .env("TGDOWN_PAUSE_ORIGINAL_PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let dir = PathBuf::from(base);
+    let id = -7400000 - i64::from(std::process::id());
+    let databases = &crate::config::APPCOFIG.databases;
+    assert!(databases.len() == 1 && databases[0].uri == "sqlite::memory:");
+    assert!(Storage::load_all().await.unwrap().is_empty());
+    let mut state = running_state();
+    state.task.task_id = id;
+    state.task.account_id = id;
+    state.task.rules.video_mode = "remux".into();
+    state.task.rules.group_mode = "album".into();
+    let items = (21..24)
+        .map(|n| {
+            let mut item = media_item(n, "test");
+            item.grouped_id = Some(74);
+            item
+        })
+        .collect();
+    records::stage_downloads(&mut state, items, Some(25), false).unwrap();
+    let original = fs::read(dir.join("source.mp4")).unwrap();
+    for row in Arc::make_mut(&mut state.records).iter_mut() {
+        let file = dir.join(&row.file_name);
+        fs::write(&file, &original).unwrap();
+        row.local_path = Some(file.display().to_string());
+        row.size = Some(original.len() as u64);
+        row.status = "downloaded".into();
+    }
+    state.task.downloaded_count = 3;
+    state.task.status = "pending".into();
+    state.running = false;
+    Storage::save_state(&state.snapshot()).await.unwrap();
+    registry::test_tasks().await.insert(id, state);
+    let scheduler = DownloadScheduler::new(std::num::NonZeroU16::new(1));
+    let first = scheduler.schedule(id, runner::run_task_once).unwrap();
+    timeout(Duration::from_secs(8), async {
+        while !dir.join("pid").is_file() {
+            assert!(
+                !first.is_finished(),
+                "{:?}",
+                registry::task_snapshot(id).await.unwrap().task.error
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let queued = scheduler.schedule(id - 1, |_, _| async {}).unwrap();
+    assert!(!queued.is_finished());
+    assert_eq!(
+        CHECKPOINTS.control(id, true).await.unwrap().status,
+        "pausing"
+    );
+    timeout(Duration::from_secs(5), queued)
+        .await
+        .unwrap()
+        .unwrap();
+    first.await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("started"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let paused = Storage::load_all().await.unwrap().pop().unwrap();
+    assert_eq!(paused.task.status, "paused", "{:?}", paused.task.error);
+    assert_eq!(
+        (paused.last_scanned_message_id, paused.pending_scan_through),
+        (Some(15), Some(25))
+    );
+    for row in paused.records.iter() {
+        assert!(row.processed_path.is_none() && row.error.is_none());
+        assert_eq!(
+            fs::read(row.local_path.as_ref().unwrap()).unwrap(),
+            original
+        );
+    }
+    let interrupted = dir.join("processed").join(id.to_string()).join("21");
+    assert_eq!(fs::read_dir(interrupted).unwrap().count(), 0);
+    // Rebuild the task from the durable snapshot and finish all three items.
+    registry::test_tasks()
+        .await
+        .insert(id, recovery::restore_snapshot(paused));
+    fs::write(dir.join("resume"), b"ok").unwrap();
+    CHECKPOINTS.control(id, false).await.unwrap();
+    scheduler
+        .schedule(id, runner::run_task_once)
+        .unwrap()
+        .await
+        .unwrap();
+    let done = Storage::load_all().await.unwrap().pop().unwrap();
+    assert_eq!(done.task.status, "monitoring", "{:?}", done.task.error);
+    assert_eq!(
+        (done.last_scanned_message_id, done.pending_scan_through),
+        (Some(25), None)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("started"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    for row in done.records.iter() {
+        assert!(std::path::Path::new(row.processed_path.as_ref().unwrap()).is_file());
+        assert_eq!(
+            fs::read(row.local_path.as_ref().unwrap()).unwrap(),
+            original
+        );
+    }
+}

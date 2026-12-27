@@ -30,6 +30,8 @@ mod captions;
 #[cfg(test)]
 use captions::process_hashtags;
 use captions::{render_caption, rendered_file_name};
+mod local;
+pub(super) use local::interruptible;
 mod photo;
 pub(super) mod video;
 use video::Video;
@@ -279,6 +281,7 @@ impl Drop for PendingCopy {
 async fn media_io<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    local::check()?;
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| pipeline_error(format!("媒体处理线程异常: {error}")))?
@@ -585,10 +588,7 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
     {
         command.args(["-movflags", "+faststart"]);
     }
-    let output = command
-        .arg(destination)
-        .kill_on_drop(true)
-        .output()
+    let output = local::output(command.arg(destination))
         .await
         .map_err(|error| pipeline_error(format!("无法启动 ffmpeg，视频原件已保留: {error}")))?;
     if !output.status.success() {
@@ -689,6 +689,7 @@ async fn prepare_media(
         {
             continue;
         }
+        local::check()?;
         let item = prepare_item(task, records, record)
             .await
             .map_err(|err| DeliveryFailure::preparing(record.message_id, err))?;
@@ -1295,12 +1296,13 @@ async fn extract_cover_at(
     timestamp: f64,
     index: usize,
 ) -> Result<()> {
-    let temporary = destination.with_extension("part.jpg");
+    let temp = PendingCopy(destination.with_extension("part.jpg"));
+    let temporary = &temp.0;
     // A one-frame clip or a seek beyond the final PTS can yield a successful
     // command with no file. Retry from the start of this exact video only.
     let mut seek = timestamp;
     loop {
-        if let Err(error) = tokio::fs::remove_file(&temporary).await {
+        if let Err(error) = tokio::fs::remove_file(temporary).await {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(error.into());
             }
@@ -1308,36 +1310,36 @@ async fn extract_cover_at(
         // Be explicit about JPEG's full range. FFmpeg 8 can reject the
         // default limited-range input when a seek yields no decoded frames.
         let filter = info.jpeg_filter(4096);
-        let output = ffmpeg_seek(video, seek)
-            .args([
-                "-map",
-                &info.mapping(),
-                "-vf",
-                &filter,
-                "-frames:v",
-                "1",
-                "-q:v",
-                "3",
-            ])
-            .arg(&temporary)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|error| {
-                pipeline_error(format!("无法启动 ffmpeg 截取封面，原视频已保留: {error}"))
-            })?;
-        if seek > 0.0 && !media_files::file_complete(&temporary, None) {
+        let output = local::output(
+            ffmpeg_seek(video, seek)
+                .args([
+                    "-map",
+                    &info.mapping(),
+                    "-vf",
+                    &filter,
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                ])
+                .arg(temporary),
+        )
+        .await
+        .map_err(|error| {
+            pipeline_error(format!("无法启动 ffmpeg 截取封面，原视频已保留: {error}"))
+        })?;
+        if seek > 0.0 && !media_files::file_complete(temporary, None) {
             seek = 0.0;
             continue;
         }
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&temporary).await;
+            let _ = tokio::fs::remove_file(temporary).await;
             return Err(pipeline_error(format!(
                 "视频封面截取失败（视频 {}），原视频已保留",
                 index + 1
             )));
         }
-        return finish_generated_file(&temporary, destination).await;
+        return finish_generated_file(temporary, destination).await;
     }
 }
 
@@ -1439,36 +1441,37 @@ async fn finish_generated_file(temporary: &Path, destination: &Path) -> Result<(
 async fn create_preview_video(source: &Path, destination: &Path, duration_secs: u16) -> Result<()> {
     // Old files may have been interrupted partway through encoding. Only use
     // the output of this successful invocation, in the per-message directory.
-    let temporary = destination.with_extension("part.mp4");
+    let temp = PendingCopy(destination.with_extension("part.mp4"));
+    let temporary = &temp.0;
     let info = Video::probe(source).await?;
-    let output = ffmpeg(source)
-        .args([
-            "-t",
-            &duration_secs.to_string(),
-            "-map",
-            &info.mapping(),
-            "-vf",
-            &info.encode_filter(0),
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "28",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&temporary)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| pipeline_error(format!("无法启动 ffmpeg 生成预览视频: {error}")))?;
+    let output = local::output(
+        ffmpeg(source)
+            .args([
+                "-t",
+                &duration_secs.to_string(),
+                "-map",
+                &info.mapping(),
+                "-vf",
+                &info.encode_filter(0),
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "28",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(temporary),
+    )
+    .await
+    .map_err(|error| pipeline_error(format!("无法启动 ffmpeg 生成预览视频: {error}")))?;
     if !output.status.success() {
-        let _ = tokio::fs::remove_file(&temporary).await;
+        let _ = tokio::fs::remove_file(temporary).await;
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(pipeline_error(format!(
             "生成预览视频失败: {}",
@@ -1479,7 +1482,7 @@ async fn create_preview_video(source: &Path, destination: &Path, duration_secs: 
             }
         )));
     }
-    finish_generated_file(&temporary, destination).await
+    finish_generated_file(temporary, destination).await
 }
 
 fn preview_timestamps(
@@ -1647,6 +1650,15 @@ impl Destination<'_> {
     }
 
     async fn send(
+        &self,
+        items: &[PreparedMedia],
+        caption: &str,
+        reply_to: Option<i32>,
+    ) -> SendResult<Vec<i32>> {
+        local::admitted(Box::pin(self.send_admitted(items, caption, reply_to))).await
+    }
+
+    async fn send_admitted(
         &self,
         items: &[PreparedMedia],
         caption: &str,

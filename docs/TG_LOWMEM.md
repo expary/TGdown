@@ -75,6 +75,12 @@ environment=lowmem TOKIO_WORKER_THREADS=1 ./qiluo
 | `data/web/`、`data/static/` | 示例的前端成品和静态资源目录。可交给现有代理托管，核对 API 和静态资源路径。 |
 | `data/upload/`、`data/log/` | 示例的上传和日志目录。保留上传文件，设置日志留存期。 |
 
+## 任务暂停与本地处理
+
+[#74](https://github.com/expary/TGdown/issues/74) 暂停请求保存成功后，停止本组后续的本地作业，并中止准备阶段正在等待的 FFmpeg 或 FFprobe。已开始的图片处理和文件复制会先收尾。已进入发送流程的请求仍要等响应并保存回执。界面处于“暂停中”时请等待，避免因手工重发产生重复消息。继续时从已保存的批次恢复，尚未记账的处理副本会重新生成，确认整组完成才提交游标。
+
+可在临时 SQLite 环境单独执行 `cargo test --lib sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot -- --ignored --test-threads=1`。测试为子进程设置独立命令目录，模拟首个 FFmpeg 写入部分文件后停止响应，验证暂停释放唯一调度名额、原件完整、游标未推进，再恢复三条真实转封装任务。环境变量与 [CI](../.github/workflows/ci.yml) 中的隔离测试相同。
+
 ## SQLite 部署
 
 [默认构建](../Cargo.toml)已启用业务库的 SQLite 驱动。Linux 构建机需准备 `pkg-config` 和 SQLite 开发库，使用系统 SQLite，避免与 Telegram 会话依赖内置的 SQLite 产生重复链接符号。目标机也要有兼容的运行库。

@@ -52,6 +52,7 @@ jobs:
         run: |
           set -o pipefail
           for scenario in sqlite_worker_resumes_frozen_files_across_failed_cursor_commit \
+            sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot \
             sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten \
             sqlite_idle_monitor_details_and_resume_use_the_same_durable_version \
             overview_uses_the_correct_account_and_keeps_task_state; do

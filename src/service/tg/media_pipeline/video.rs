@@ -244,21 +244,21 @@ impl Video {
     pub(crate) async fn probe(path: &Path) -> Result<Self> {
         let output = timeout(
             Duration::from_secs(30),
-            ffprobe()
-                .kill_on_drop(true)
-                .args([
-                    "-v",
-                    "error",
-                    "-protocol_whitelist",
-                    "file,pipe",
-                    "-show_entries",
-                    PROBE_FIELDS,
-                    "-of",
-                    "json",
-                    "-i",
-                ])
-                .arg(path)
-                .output(),
+            super::local::output(
+                ffprobe()
+                    .args([
+                        "-v",
+                        "error",
+                        "-protocol_whitelist",
+                        "file,pipe",
+                        "-show_entries",
+                        PROBE_FIELDS,
+                        "-of",
+                        "json",
+                        "-i",
+                    ])
+                    .arg(path),
+            ),
         )
         .await
         .map_err(|_| pipeline_error("读取视频信息超时，已保留原件"))?
@@ -359,29 +359,26 @@ impl Video {
     ) -> Result<Option<RgbImage>> {
         let output = timeout(
             Duration::from_secs(30),
-            ffmpeg_seek(path, seconds)
-                .args([
-                    "-map",
-                    &format!("0:{track}"),
-                    "-frames:v",
-                    "1",
-                    "-an",
-                    "-sn",
-                    "-dn",
-                    "-vf",
-                    &format!("scale={w}:{h},setsar=1"),
-                    "-c:v",
-                    "rawvideo",
-                    "-threads:v",
-                    "1",
-                    "-pix_fmt",
-                    "rgb24",
-                    "-f",
-                    "rawvideo",
-                    "pipe:1",
-                ])
-                .kill_on_drop(true)
-                .output(),
+            super::local::output(ffmpeg_seek(path, seconds).args([
+                "-map",
+                &format!("0:{track}"),
+                "-frames:v",
+                "1",
+                "-an",
+                "-sn",
+                "-dn",
+                "-vf",
+                &format!("scale={w}:{h},setsar=1"),
+                "-c:v",
+                "rawvideo",
+                "-threads:v",
+                "1",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])),
         )
         .await
         .map_err(|_| pipeline_error("视频封面取帧超时"))?
