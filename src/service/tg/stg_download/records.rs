@@ -98,6 +98,7 @@ pub(super) fn merge_batch(
             || current.forward_via_upload != record.forward_via_upload
             || current.source_media != record.source_media
             || current.source_cover_cached != record.source_cover_cached
+            || (current.sent_as_document && !record.sent_as_document)
             || current.media_type != record.media_type
             || current.grouped_id != record.grouped_id
             || !record
@@ -255,6 +256,7 @@ pub(super) fn stage_page_at(
                 checksum: None,
                 checksum_algorithm: None,
                 published_message_ids: Vec::new(),
+                sent_as_document: false,
                 cover_message_ids: Vec::new(),
                 preview_frame_message_ids: Vec::new(),
                 publish_root_message_id: None,

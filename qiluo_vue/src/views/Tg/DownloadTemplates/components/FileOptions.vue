@@ -25,12 +25,13 @@ const rules = defineModel<TgTemplateRules>({ required: true })
     <span>文件名模板</span>
     <div>
       <ElInput v-model="rules.filename_template" placeholder="{date}_{index}_{original_filename}" />
-      <span class="tg-template__hint">自动保留或补全文件扩展名</span>
+      <span class="tg-template__hint">按实际格式补全或纠正扩展名，模板中可省略后缀</span>
     </div>
   </div>
   <div class="tg-template__field">
     <span>视频处理</span>
     <ElSelect v-model="rules.video_mode" aria-label="视频处理">
+      <ElOption v-if="rules.publish_mode !== 'none'" label="兼容播放（推荐）" value="compatible" />
       <ElOption label="保留原视频" value="original" />
       <ElOption label="重新封装（不转码）" value="remux" />
       <ElOption label="转码为 MP4" value="transcode" />
@@ -94,11 +95,14 @@ const rules = defineModel<TgTemplateRules>({ required: true })
   </div>
   <div class="tg-template__field">
     <span>校验和</span>
-    <ElSelect v-model="rules.checksum_mode" aria-label="校验和">
-      <ElOption label="不计算校验和" value="none" />
-      <ElOption label="计算 MD5" value="md5" />
-      <ElOption label="计算 SHA-256" value="sha256" />
-    </ElSelect>
+    <div>
+      <ElSelect v-model="rules.checksum_mode" aria-label="校验和">
+        <ElOption label="不计算校验和" value="none" />
+        <ElOption label="计算 MD5" value="md5" />
+        <ElOption label="计算 SHA-256" value="sha256" />
+      </ElSelect>
+      <div class="tg-template__hint">校验和只用于检查文件。旧模板的哈希修改选项已停用。</div>
+    </div>
   </div>
   <div class="tg-template__field">
     <span>下载失败重试次数</span>

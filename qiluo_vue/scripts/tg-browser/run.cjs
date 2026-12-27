@@ -235,10 +235,12 @@ async function run(origin) {
       await page.getByPlaceholder('模板名称').fill('兼容性验证')
       await text('下载后发布').click()
       await page.getByRole('tab', { name: '发布设置' }).click()
-      await text('兼容播放（推荐）').first().waitFor()
+      await page.getByRole('tabpanel', { name: '发布设置' }).getByText('兼容播放（推荐）', { exact: true }).first().waitFor()
       await page.getByText('静态 WebP 可转为 JPEG').waitFor()
+      await page.getByText('JPEG 不保留透明度').waitFor()
       await page.getByRole('tab', { name: '文件处理' }).click()
       await text('计算 SHA-256').first().waitFor()
+      await page.getByText('旧模板的哈希修改选项已停用').waitFor()
       assert.equal(await text('修改文件哈希').count(), 0)
       await text('保存模板').click()
       await page.getByText('模板已保存').first().waitFor()
@@ -766,8 +768,8 @@ async function run(origin) {
         monitor: false,
         order: 'asc',
         limit: 5,
-        downloaded_count: 3,
-        target_count: 3,
+        downloaded_count: 4,
+        target_count: 4,
         status: 'completed',
         rules: { publish_mode: 'cover_reply' }
       }
@@ -787,6 +789,14 @@ async function run(origin) {
           file_name: 'c.bin',
           media_type: 'file',
           published_message_ids: []
+        },
+        {
+          ...file,
+          message_id: 4,
+          file_name: 'vp9.webm',
+          media_type: 'video',
+          sent_as_document: true,
+          published_message_ids: [502]
         }
       ]
       await open('download', async (url) => {
@@ -797,11 +807,14 @@ async function run(origin) {
       for (const [name, receipt] of [
         ['a.jpg', '501'],
         ['b.jpg', '历史封面，待核对'],
-        ['c.bin', '未单独发布']
+        ['c.bin', '未单独发布'],
+        ['vp9.webm', '502'],
+        ['vp9.webm', '按文件发送']
       ]) {
         const row = page.getByRole('row').filter({ hasText: name })
         await row.getByText(receipt, { exact: true }).first().waitFor()
       }
+      assert.equal(await page.getByText('按文件发送', { exact: true }).count(), 1)
     })
     await test('proxy load failure prevents accidental save', async ({ page, open, calls }) => {
       await open('proxy', async (url) =>

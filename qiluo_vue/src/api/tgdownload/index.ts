@@ -127,6 +127,7 @@ export interface TgDownloadRecord {
   processed_path?: string | null
   publish_status?: string | null
   published_message_ids?: number[]
+  sent_as_document?: boolean
   publish_root_message_id?: number | null
   publish_in_progress?: boolean
   cover_published?: boolean
