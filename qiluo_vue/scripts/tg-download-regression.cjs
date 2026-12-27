@@ -109,7 +109,7 @@ function harness(overrides = {}, query = {}) {
       }
     if (['./components/TaskBoard.vue', './components/ProgressMeter.vue', './components/FileProgress.vue'].includes(id)) return {}
     if (id.startsWith('@/api/')) return api
-    if (id.startsWith('@/components/') || id === './components/TransferProgress.vue') return {}
+    if (id.startsWith('@/components/') || id === './components/TransferProgress.vue' || id === '../components/TgIdentitySelect.vue') return {}
     throw new Error('Unexpected import ' + id)
   }
   vm.runInNewContext(
@@ -1037,6 +1037,22 @@ function harness(overrides = {}, query = {}) {
     await s.loadTargetChats()
     assert.equal(s.selectedTargetChatId.value,'')
     assert.equal(s.canCreateTask.value,false)
+    h.unmount()
+  })
+  await test('only active senders of the correct kind and logged-in personal accounts can be selected', async () => {
+    const h = harness({GetTgAccountList:async () => list([
+      {id:'active', account_type:'tg', name:'新TG账号 10000', display_name:'小林',session_path:'local',status:'0'},
+      {id:'pending', account_type:'tg', name:'新TG账号 10001',session_path:'',status:'0'},
+      {id:'inactive', account_type:'tg', session_path:'local',status:'1'},
+      {id:'bot', account_type:'bot', session_path:'',status:'0'},
+      {id:'disabled', account_type:'bot', status:'2'}
+    ])})
+    await h.state.openTaskDialog()
+    assert.equal(h.state.accounts.value.map(a=>a.id).join(','),'active')
+    assert.equal(h.state.accountName('active'),'小林')
+    assert.equal(h.state.botAccounts.value.map(a=>a.id).join(','),'bot')
+    await h.state.handleBotSetup()
+    assert.equal(h.calls.at(-1)[1].query.tab, 'bot')
     h.unmount()
   })
   await test('a failed bot list does not block download and can be retried independently',async()=>{

@@ -43,7 +43,8 @@ import {
 import { BaseButton } from '@/components/Button'
 import { GetTgAccountList } from '@/api/tgaccount'
 import type { TgAccountType } from '@/api/tgaccount'
-import { selectionPages } from '../selection-pages'
+import { accountTitle, selectableAccount, selectionPages } from '../selection-pages'
+import TgIdentitySelect from '../components/TgIdentitySelect.vue'
 import { useSourceAvatar } from './useSourceAvatar'
 import { GetTgGroups } from '@/api/tglogin'
 import type { TgChatItem } from '@/api/tglogin'
@@ -296,7 +297,9 @@ const taskStatusLabels: Record<string, string> = {
   completed: '已完成',
   error: '失败'
 }
-const accountNames = computed(() => new Map(accounts.value.map((item) => [item.id, item.name])))
+const accountNames = computed(
+  () => new Map(accounts.value.map((item) => [item.id, accountTitle(item)]))
+)
 const accountName = (id: string) => accountNames.value.get(id) || id
 const previewNotice = computed(() => {
   const rules = templateRules.value
@@ -319,6 +322,10 @@ const previewNotice = computed(() => {
 })
 const groupInitial = (group?: TgChatItem) => (group?.title || '?').slice(0, 1)
 const goToTemplates = () => router.push({ name: 'TgDownloadTemplates' })
+const handleBotSetup = () => {
+  taskDialogVisible.value = false
+  return router.push({ name: 'TgAccountSettings', query: { tab: 'bot' } })
+}
 const handleAccountSetup = () => {
   taskDialogVisible.value = false
   return router.push({ name: 'TgAccountSettings', query: { tab: 'account' } })
@@ -329,7 +336,7 @@ const accountOptions = (account_type: 'tg' | 'bot', current: () => boolean) =>
     (page_num) => GetTgAccountList({ page_num, page_size: 100, account_type, status: '0' }),
     (account) => account.id,
     current
-  )
+  ).then((rows) => rows?.filter((row) => selectableAccount(row, account_type)))
 const loadBotAccounts = async () => {
   const generation = ++botAccountsGeneration
   const current = () => componentActive && generation === botAccountsGeneration
@@ -397,7 +404,11 @@ const loadTasks = async () => {
     const keyword = taskSearch.value.trim().toLowerCase()
     const accountIds = keyword
       ? accounts.value
-          .filter((a) => a.name?.toLowerCase().includes(keyword))
+          .filter(
+            (a) =>
+              a.name?.toLowerCase().includes(keyword) ||
+              a.display_name?.toLowerCase().includes(keyword)
+          )
           .map((a) => a.id)
           .join(',')
       : ''
@@ -615,11 +626,14 @@ const openTaskDialog = async (preferredTemplateId?: string, listsReady = false) 
 const applySelectedTemplate = (templateId?: string) => {
   const template = templates.value.find((item) => item.id === templateId)
   const wasForward = isForwardMode.value
+  const wasBot = needsSender.value && !usesAccountSender.value
   selectedTemplateId.value = templateId || ''
   taskLimit.value = template?.initial_limit ?? 50
   taskOrder.value = template?.order ?? 'desc'
   // 原样转发需要明确选择目标，避免默认选中来源群组。
-  if (isForwardMode.value !== wasForward) targetGroupKey.value = ''
+  const bot = needsSender.value && !usesAccountSender.value
+  if (wasBot !== bot) resetBotTargets()
+  if (isForwardMode.value !== wasForward || wasBot !== bot) targetGroupKey.value = ''
   changedSettings.value = ''
   if (taskDialogInitializing.value) return
   if (!usesAccountSender.value && needsTarget.value) {
@@ -639,6 +653,7 @@ const handleUploadAccountChange = async (value: string) => {
 }
 const handleTaskBotChange = async (value: string) => {
   selectedBotId.value = value
+  if (templateRules.value?.preview_enabled && !needsTarget.value) return resetBotTargets()
   await loadTargetChats()
 }
 const createTask = async () => {
@@ -1146,19 +1161,15 @@ onUnmounted(() => {
         />
         <div class="tg-download__dialog-field"
           ><span class="tg-download__dialog-label">来源账号</span
-          ><ElSelect
+          ><TgIdentitySelect
+            :accounts="accounts"
             :disabled="taskDialogInitializing || creatingTask"
             filterable
             :model-value="taskAccountId"
             :loading="loading"
             class="tg-download__dialog-select"
             @update:model-value="handleTaskAccountChange"
-            ><ElOption
-              v-for="account in accounts"
-              :key="account.id"
-              :label="account.name"
-              :value="account.id" /></ElSelect
-        ></div>
+        /></div>
         <div class="tg-download__dialog-field"
           ><span class="tg-download__dialog-label">来源群组</span
           ><ElSelect
@@ -1175,45 +1186,33 @@ onUnmounted(() => {
               :value="group.peer_id + ':' + group.chat_type" /></ElSelect
         ></div>
         <template v-if="needsSender && usesAccountSender">
-          <div v-if="!fixedPreviewOnly" class="tg-download__dialog-field">
+          <div class="tg-download__dialog-field">
             <span class="tg-download__dialog-label">{{
-              isForwardMode ? '转发账号' : '上传账号'
+              isForwardMode ? '转发账号' : fixedPreviewOnly ? '预览发送账号' : '上传账号'
             }}</span>
-            <ElSelect
-              :disabled="taskDialogInitializing || creatingTask"
-              filterable
-              v-model="uploadAccountId"
+            <TgIdentitySelect
+              :disabled="taskDialogInitializing || creatingTask || fixedPreviewOnly"
+              :model-value="effectiveAccountId"
+              :accounts="accounts"
               :loading="loading"
+              placeholder="选择已登录的 TG 账号"
               class="tg-download__dialog-select"
-              @change="handleUploadAccountChange"
-            >
-              <ElOption
-                v-for="account in accounts"
-                :key="account.id"
-                :label="account.name"
-                :value="account.id"
-              />
-            </ElSelect>
+              @update:model-value="handleUploadAccountChange"
+            />
           </div>
           <div v-if="needsTarget" class="tg-download__dialog-field">
             <span class="tg-download__dialog-label">{{
               isForwardMode ? '转发目标' : '发布目标'
             }}</span>
-            <ElSelect
+            <TgIdentitySelect
               :disabled="taskDialogInitializing || creatingTask"
-              filterable
               v-model="targetGroupKey"
+              :groups="uploadGroups"
+              :account-id="uploadAccountId"
               :loading="uploadGroupsLoading"
               placeholder="选择该账号已加入的群组或频道"
               class="tg-download__dialog-select"
-            >
-              <ElOption
-                v-for="group in uploadGroups"
-                :key="group.peer_id + ':' + group.chat_type"
-                :label="group.title || '未命名'"
-                :value="group.peer_id + ':' + group.chat_type"
-              />
-            </ElSelect>
+            />
           </div>
         </template>
         <template v-else-if="needsSender">
@@ -1228,6 +1227,15 @@ onUnmounted(() => {
               >重试加载机器人</BaseButton
             >
           </ElAlert>
+          <ElAlert
+            v-else-if="!botAccountsLoading && !botAccounts.length"
+            type="warning"
+            :closable="false"
+            class="mb-12px"
+            title="暂无可用的机器人"
+          >
+            <BaseButton link type="primary" @click="handleBotSetup">前往配置机器人</BaseButton>
+          </ElAlert>
           <div class="tg-download__dialog-field">
             <span class="tg-download__dialog-label">上传机器人</span>
             <ElSelect
@@ -1235,14 +1243,14 @@ onUnmounted(() => {
               filterable
               v-model="selectedBotId"
               :loading="botAccountsLoading"
-              placeholder="选择上传机器人"
+              placeholder="选择已配置的机器人"
               class="tg-download__dialog-select"
               @change="handleTaskBotChange"
             >
               <ElOption
                 v-for="bot in botAccounts"
                 :key="bot.id"
-                :label="bot.name"
+                :label="bot.name || bot.display_name || bot.id"
                 :value="bot.id"
               />
             </ElSelect>

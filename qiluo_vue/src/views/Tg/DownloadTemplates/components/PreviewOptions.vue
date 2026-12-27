@@ -9,7 +9,8 @@ import {
   ElRadioGroup,
   ElSelect
 } from 'element-plus'
-import { selectionPages } from '../../selection-pages'
+import { selectableAccount, selectionPages } from '../../selection-pages'
+import TgIdentitySelect from '../../components/TgIdentitySelect.vue'
 import { GetTgAccountList } from '@/api/tgaccount'
 import { GetTgGroups } from '@/api/tglogin'
 import type { TgAccountType } from '@/api/tgaccount'
@@ -29,7 +30,7 @@ const loadPreviewAccounts = async () => {
       (row) => row.id,
       () => active
     )
-    if (active && rows) tgAccounts.value = rows
+    if (active && rows) tgAccounts.value = rows.filter((row) => selectableAccount(row, 'tg'))
   } catch (e: any) {
     if (!active) return
     ElMessage.error(e?.response?.data?.message || e?.message || '加载发送账号失败')
@@ -130,27 +131,21 @@ onBeforeUnmount(() => {
     > </div
   ><div class="tg-template__field"
     ><span>{{ rules.upload_mode === 'bot' ? '查询群组的账号' : '发送账号' }}</span
-    ><ElSelect
+    ><TgIdentitySelect
       v-model="rules.preview_account_id"
+      :accounts="tgAccounts"
       placeholder="选择已登录 TG 账号"
-      @change="handlePreviewAccountChange"
-      ><ElOption
-        v-for="account in tgAccounts"
-        :key="account.id"
-        :label="account.name"
-        :value="account.id" /></ElSelect></div
+      @change="handlePreviewAccountChange" /></div
   ><div class="tg-template__field"
     ><span>发送群组或频道</span
-    ><ElSelect
+    ><TgIdentitySelect
       v-model="previewTargetKey"
+      :groups="previewGroups"
+      :account-id="rules.preview_account_id"
       :loading="previewGroupsLoading"
-      placeholder="先选择发送账号"
-      ><ElOption
-        v-for="group in previewGroups"
-        :key="group.peer_id + ':' + group.chat_type"
-        :label="group.title || group.username || group.peer_id"
-        :value="group.peer_id + ':' + group.chat_type" /></ElSelect
-    ><span class="tg-template__hint">{{
+      :disabled="!rules.preview_account_id"
+      :placeholder="rules.preview_account_id ? '选择群组或频道' : '先选择账号'"
+    /><span class="tg-template__hint">{{
       rules.upload_mode === 'bot'
         ? '使用任务选择的机器人发送，请确认机器人在预览目标有发言权限。'
         : '列表来自所选发送账号已加入的群组和频道。'

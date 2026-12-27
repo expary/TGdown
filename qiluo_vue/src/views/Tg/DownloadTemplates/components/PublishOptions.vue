@@ -38,6 +38,13 @@ const selectPublishMode = (mode: TgTemplateRules['publish_mode']) => {
       <ElRadio value="account">已登录的 TG 账号</ElRadio>
       <ElRadio value="bot">机器人 Bot API</ElRadio>
     </ElRadioGroup>
+    <span class="tg-template__hint">{{
+      rules.upload_mode === 'bot'
+        ? '创建任务时选择已配置的机器人。'
+        : rules.publish_mode === 'none' && rules.preview_enabled && rules.preview_account_id
+          ? '仅发布预览时使用下方指定的发送账号。'
+          : '创建任务时选择已登录的 TG 账号。'
+    }}</span>
   </div>
   <div v-if="rules.upload_mode === 'bot'" class="tg-template__field">
     <span>Bot API 地址</span>

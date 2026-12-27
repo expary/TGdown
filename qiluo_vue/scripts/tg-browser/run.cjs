@@ -379,57 +379,7 @@ async function run(origin) {
         .waitFor()
       assert.equal(calls.filter((c) => c.path.endsWith('/tasks/resume')).length, 0)
     })
-    await test('message status rings follow each live file across unversioned byte and FFmpeg updates', async ({page, open, calls}) => {
-      let phase = 0
-      const progress = () => ({
-        phase: phase ? 'processing' : 'downloading', active_files: phase ? 0 : 2,
-        transferred_bytes: 52, total_bytes: 200, bytes_per_second: 23,
-        files: phase ? [
-          {message_id: 3, phase: 'transcoding', percent: 46},
-          {message_id: 4, phase: 'preview_frames', percent: null},
-          {message_id: 5, phase: 'remuxing', percent: null}
-        ] : [
-          {message_id: 3, phase: 'downloading', percent: 21},
-          {message_id: 4, phase: 'downloading', percent: 31},
-          {message_id: 5, phase: 'queued', percent: null}
-        ]
-      })
-      const task = () => ({task_id: '43',account_id:'A',peer_id:'-123',status: phase === 2 ? 'paused' : 'running',
-        template_name:'媒体处理',order:'asc',downloaded_count:2,target_count:5, record_version:'same',
-        rules:{publish_mode:'album',preview_enabled:true},transfer_progress:progress()})
-      const records = ['downloaded','downloaded','downloading','downloading','pending'].map((status,i)=>({
-        message_id:i+1,file_name:'album-'+(i+1)+'.mp4',media_type:'video',status,grouped_id:'12345',size:100000000}))
-      await page.setViewportSize({width:1258,height:960})
-      await open('download', async (url) => {
-        if (url.pathname.endsWith('/tasks')) return {data:{list:[task()]}}
-        if (url.pathname.endsWith('/tasks/detail')) return {data:{task:task(),records}}
-      })
-      await page.getByRole('button',{name:'下载记录',exact:true}).click()
-      const detail=page.locator('.tg-download__detail')
-      const rings=detail.locator('tbody .tg-file-progress')
-      await rings.nth(4).waitFor()
-      const values=()=>rings.locator('[role=progressbar]').evaluateAll(els=>els.map(e=>e.getAttribute('aria-valuenow')))
-      assert.deepEqual(await values(), ['100','100','21','31',null])
-      assert.match(await rings.nth(0).innerText(), /已下载/)
-      assert.match(await rings.nth(4).innerText(), /排队中/)
-      assert.equal(await detail.locator('tbody tr:first-child td:nth-child(2) .tg-file-progress').count(),1)
-      if(process.env.TG_QA_OUTPUT) await page.screenshot({animations:'disabled',path:path.join(process.env.TG_QA_OUTPUT,'files.png')})
-      phase = 1
-      await rings.nth(2).getByText(/视频转码/).waitFor()
-      assert.deepEqual(await values(), ['100','100','46',null,null])
-      assert.equal(await rings.nth(3).getByRole('progressbar',{name:'FFmpeg 预览取帧'}).count(),1)
-      assert.match(await rings.nth(4).innerText(),/重封装/)
-      assert.equal(await detail.locator('.tg-transfer-progress').count(),0)
-      assert.equal(calls.filter(c=>c.path.endsWith('/tasks/detail')).length,1)
-      if(process.env.TG_QA_OUTPUT) {
-        await page.evaluate(()=>document.documentElement.classList.add('dark'))
-        await page.screenshot({animations:'disabled',path:path.join(process.env.TG_QA_OUTPUT,'ffmpeg.png')})
-      }
-      phase = 2
-      await rings.nth(2).getByText('已暂停').waitFor()
-      assert.deepEqual(await values(), ['100','100',null,null,null])
-      assert.equal(await rings.locator('.is-spinning').count(), 0)
-    })
+    await require('./task-flows.cjs')({ test, accounts, group, delay })
     await test('forward board separates group inventory, matches and confirmed receipts', async ({
       page,
       open,

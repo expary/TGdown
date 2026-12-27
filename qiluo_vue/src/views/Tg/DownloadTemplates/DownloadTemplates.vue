@@ -706,6 +706,12 @@ onMounted(() => {
 .tg-template__field > span {
   color: var(--el-text-color-regular);
 }
+.tg-template__field > .tg-template__hint {
+  grid-column: -2 / -1;
+  color: var(--el-text-color-secondary);
+  line-height: 1.5;
+  margin-top: -6px;
+}
 .tg-template__field--vertical {
   grid-template-columns: 1fr;
   align-items: start;
