@@ -449,64 +449,76 @@ async fn sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot() {
     // parent test runner's environment or injecting hooks into the worker.
     const FIXTURE: &str = "TGDOWN_PAUSE_TEST_DIR";
     let Some(base) = env::var_os(FIXTURE) else {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let wrapper = dir.join("ffmpeg");
-        assert!(Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=red:s=96x64:d=1:r=10",
-                "-c:v",
-                "libx264",
-                "-threads",
-                "1"
-            ])
-            .arg(dir.join("source.mp4"))
-            .status()
-            .unwrap()
-            .success());
-        fs::write(
-            &wrapper,
-            r#"#!/bin/sh
+        // Run both FFmpeg phases in independent processes. The decode check
+        // writes to a null muxer, and only the remux produces a partial file.
+        for stage in ["validation", "remux"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let wrapper = dir.join("ffmpeg");
+            assert!(Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=96x64:d=1:r=10",
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1"
+                ])
+                .arg(dir.join("source.mp4"))
+                .status()
+                .unwrap()
+                .success());
+            fs::write(
+                &wrapper,
+                r#"#!/bin/sh
 set -eu
-echo started >> "$TGDOWN_PAUSE_TEST_DIR/started"
-if [ ! -f "$TGDOWN_PAUSE_TEST_DIR/resume" ]; then
-  for output do :; done
-  printf partial > "$output"
+stage=validation
+for arg do
+  case "$arg" in
+    */.tgdown-copy-*.part.*) stage=remux; output=$arg ;;
+  esac
+done
+echo "$stage" >> "$TGDOWN_PAUSE_TEST_DIR/events"
+if [ "$stage" = "$TGDOWN_PAUSE_STAGE" ] && [ ! -f "$TGDOWN_PAUSE_TEST_DIR/resume" ]; then
+  if [ "$stage" = remux ]; then printf partial > "$output"; fi
   echo $$ > "$TGDOWN_PAUSE_TEST_DIR/pid"
   exec sleep 60
 fi
 PATH="$TGDOWN_PAUSE_ORIGINAL_PATH" exec ffmpeg "$@"
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-        let path = env::var_os("PATH").unwrap();
-        let paths = std::iter::once(dir.to_owned()).chain(env::split_paths(&path));
-        let output = Command::new(env::current_exe().unwrap())
-            .args([
-                "sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot",
-                "--ignored",
-                "--test-threads=1",
-            ])
-            .env(FIXTURE, dir)
-            .env("PATH", env::join_paths(paths).unwrap())
-            .env("TGDOWN_PAUSE_ORIGINAL_PATH", path)
-            .output()
+            )
             .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = env::var_os("PATH").unwrap();
+            let paths = std::iter::once(dir.to_owned()).chain(env::split_paths(&path));
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(FIXTURE, dir)
+                .env("TGDOWN_PAUSE_STAGE", stage)
+                .env("PATH", env::join_paths(paths).unwrap())
+                .env("TGDOWN_PAUSE_ORIGINAL_PATH", path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return;
     };
+    let stage = env::var("TGDOWN_PAUSE_STAGE").unwrap();
     let dir = PathBuf::from(base);
     let id = -7400000 - i64::from(std::process::id());
     let databases = &crate::config::APPCOFIG.databases;
@@ -563,12 +575,14 @@ PATH="$TGDOWN_PAUSE_ORIGINAL_PATH" exec ffmpeg "$@"
         .unwrap()
         .unwrap();
     first.await.unwrap();
+    let before_pause = fs::read_to_string(dir.join("events")).unwrap();
     assert_eq!(
-        fs::read_to_string(dir.join("started"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
+        before_pause,
+        if stage == "validation" {
+            "validation\n"
+        } else {
+            "validation\nremux\n"
+        }
     );
     let paused = Storage::load_all().await.unwrap().pop().unwrap();
     assert_eq!(paused.task.status, "paused", "{:?}", paused.task.error);
@@ -603,11 +617,8 @@ PATH="$TGDOWN_PAUSE_ORIGINAL_PATH" exec ffmpeg "$@"
         (Some(25), None)
     );
     assert_eq!(
-        fs::read_to_string(dir.join("started"))
-            .unwrap()
-            .lines()
-            .count(),
-        4
+        fs::read_to_string(dir.join("events")).unwrap(),
+        before_pause + &"validation\nremux\n".repeat(3)
     );
     for row in done.records.iter() {
         assert!(std::path::Path::new(row.processed_path.as_ref().unwrap()).is_file());
