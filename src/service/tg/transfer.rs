@@ -241,10 +241,18 @@ impl TransferScope {
         Self { id, operation }
     }
 
-    // FFmpeg progress is an output timestamp, never network traffic. Reserve
-    // completion for the validated result, including the final file rename.
     pub(super) fn media_time(&self, position_us: u64, duration: Duration) {
-        if let Some(percent) = (u128::from(position_us) * 100).checked_div(duration.as_micros()) {
+        self.media_progress(position_us.into(), duration.as_micros());
+    }
+
+    pub(super) fn frames_ready(&self, ready: usize, total: usize) {
+        self.media_progress(ready as u128, total as u128);
+    }
+
+    // Timestamps and frame counts never contribute to network traffic. Reserve
+    // 100% for confirmed completion, including validation and the final rename.
+    fn media_progress(&self, done: u128, total: u128) {
+        if let Some(percent) = (done * 100).checked_div(total) {
             let mut meter = self.operation.meter();
             meter.media_percent = meter.media_percent.max(Some(percent.min(99) as u8));
         }
@@ -978,6 +986,29 @@ mod tests {
         })
         .await;
         assert!(progress(task_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn frame_progress_counts_confirmed_prefix_without_claiming_network_bytes() {
+        let id = -13145;
+        in_task(id, async {
+            let scope = processing(17, Phase::PreviewFrames).unwrap();
+            scope.frames_ready(0, 0);
+            assert_eq!(progress(id).unwrap().files[0].percent, None);
+            scope.frames_ready(2, 9);
+            assert_eq!(progress(id).unwrap().files[0].percent, Some(22));
+            scope.frames_ready(5, 9);
+            let live = progress(id).unwrap();
+            assert_eq!(live.files[0].message_id, 17);
+            assert_eq!(live.files[0].phase, Phase::PreviewFrames);
+            assert_eq!(live.files[0].percent, Some(55));
+            assert_eq!(live.transferred_bytes, 0);
+            assert_eq!(live.total_bytes, None);
+            scope.frames_ready(9, 9);
+            assert_eq!(progress(id).unwrap().files[0].percent, Some(99));
+        })
+        .await;
+        assert!(progress(id).is_none());
     }
 
     #[tokio::test]

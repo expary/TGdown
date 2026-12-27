@@ -52,6 +52,8 @@ def fetch(port, path, tls=None):
         response = conn.getresponse()
         if response.status != 200:
             raise RuntimeError(f'HTTP {response.status} for {path.split("?")[0]}')
+        if path.split('?')[0] in ('/', '/index.html'):
+            assert response.getheader('Cache-Control') == 'no-cache', 'stale entry document'
         return response.read()
 
 
@@ -112,6 +114,7 @@ def server(binary, work, db, tls=None):
         else:
             raise RuntimeError(f'Server exited during startup with code {proc.returncode}')
         assert page == (work / 'data/web/index.html').read_bytes()
+        assert fetch(port, '/index.html?refresh=1', tls) == page
         captcha = json.loads(fetch(port, '/api/sys/auth/get_captcha?client_id=tg-smoke', tls))['data']
         assert captcha['captcha_on_off'] is True and captcha['img'] and captcha['uuid']
         yield port

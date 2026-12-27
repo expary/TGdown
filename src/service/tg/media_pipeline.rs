@@ -1498,6 +1498,7 @@ async fn extract_video_covers(
     count: usize,
     layout: &str,
 ) -> Result<Vec<PathBuf>> {
+    let stage = transfer::processing(message_id, Phase::Cover);
     let info = Video::probe(video).await?;
     let duration = info.duration.as_secs_f64();
     let parent = video.with_file_name(".tgdown-covers");
@@ -1508,6 +1509,9 @@ async fn extract_video_covers(
         .into_iter()
         .enumerate()
     {
+        if let Some(scope) = &stage {
+            scope.frames_ready(paths.len(), count);
+        }
         let number = index + 1;
         let center = covers::frame(video, message_id, number, "");
         extract_cover_at(video, &info, &center, timestamp, index).await?;
@@ -1652,13 +1656,19 @@ async fn extract_preview_frames(
     if rules.preview_frame_count == 0 && sent == 0 {
         return Ok(Vec::new());
     }
+    let stage = transfer::processing(message_id, Phase::PreviewFrames);
     let info = Video::probe(video).await?;
     let timestamps = preview_timestamps(info.duration.as_secs_f64(), rules);
     if sent > timestamps.len() {
         return Err(pipeline_error("预览图片进度与视频不符，请核对预览群组"));
     }
-    let mut paths = Vec::with_capacity(timestamps.len() - sent);
+    let total = timestamps.len();
+    let mut paths = Vec::with_capacity(total - sent);
     for (index, timestamp) in timestamps.into_iter().enumerate().skip(sent) {
+        // Earlier frames are either confirmed on Telegram or already extracted.
+        if let Some(scope) = &stage {
+            scope.frames_ready(index, total);
+        }
         let path = preview_frame_path(video, message_id, index);
         extract_cover_at(video, &info, &path, timestamp, index).await?;
         paths.push(path);
@@ -1733,7 +1743,6 @@ async fn prepare_covers(
         let video_count = videos.len();
         for (index, video) in videos.into_iter().take(total).enumerate() {
             let count = total / video_count + usize::from(index < total % video_count);
-            let _stage = transfer::processing(video.message_id, Phase::Cover);
             let frames = extract_video_covers(
                 &video.processed_path,
                 video.message_id,
@@ -2118,12 +2127,9 @@ async fn publish_previews(
         // Store the clip receipt before extracting frames. A failed ffmpeg run
         // or a later album failure must never cause a second clip to be sent.
         remove_generated(vec![clip]).await;
-        let frames = {
-            let _stage = transfer::processing(item.message_id, Phase::PreviewFrames);
-            extract_preview_frames(&item.processed_path, item.message_id, rules, sent)
-                .await
-                .map_err(preparing)?
-        };
+        let frames = extract_preview_frames(&item.processed_path, item.message_id, rules, sent)
+            .await
+            .map_err(preparing)?;
         let total = sent + frames.len();
         remove_generated(
             (0..sent)

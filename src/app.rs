@@ -2,6 +2,7 @@ use crate::api::WebApi;
 use crate::config::appconfig::LogLevel;
 use crate::config::APPCOFIG;
 
+use axum::http::{header::CACHE_CONTROL, HeaderValue};
 use axum::middleware;
 use axum::response::IntoResponse;
 use axum::{http::StatusCode, Router};
@@ -15,6 +16,7 @@ use tower_http::compression::predicate::NotForContentType;
 use tower_http::compression::{CompressionLayer, DefaultPredicate, Predicate};
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeader;
 use tower_http::timeout::TimeoutLayer;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
@@ -116,7 +118,16 @@ impl App {
         let serverconfig = APPCOFIG.server.clone();
         let staticdir = ServeDir::new(serverconfig.static_dir);
         let webdir = ServeDir::new(serverconfig.web_dir);
+        // The HTML entry names the current hashed JS/CSS bundles. Revalidate it
+        // on navigation without disabling caching for the assets themselves.
+        let entry = SetResponseHeader::overriding(
+            webdir.clone(),
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
         Router::new()
+            .route_service("/", entry.clone())
+            .route_service("/index.html", entry)
             .nest_service("/static", staticdir)
             .nest("/api", WebApi::routers().layer(middleware::from_fn(ApiMid)))
             .nest("/api", WebApi::white_routers())
