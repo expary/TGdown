@@ -329,6 +329,11 @@ impl TgTemplateRules {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgDownloadTemplate {
+    /// Revision of the effective settings, including referenced keyword contents.
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
     #[serde(with = "i64_to_string")]
     pub id: i64,
     pub name: String,
@@ -369,4 +374,13 @@ pub struct TgDownloadTemplateId {
 #[derive(Debug, Clone, Serialize)]
 pub struct TgDownloadTemplateList {
     pub list: Vec<TgDownloadTemplate>,
+    pub invalid: Vec<InvalidTemplate>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InvalidTemplate {
+    #[serde(with = "i64_to_string")]
+    pub id: i64,
+    pub name: String,
+    pub reason: String,
 }

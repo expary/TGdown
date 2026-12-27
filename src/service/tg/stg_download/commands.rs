@@ -10,26 +10,34 @@ use crate::model::tg::args::atg_download::{TgDownloadTask, TgDownloadTaskCreate}
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_bot_chat::TgBotChatModel;
 use crate::model::tg::model::mtg_download_template::TgDownloadTemplateModel;
-use crate::model::tg::model::mtg_keyword_library::TgKeywordLibraryModel;
 use validator::Validate;
+
+fn sender(
+    mode: &str,
+    rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
+    chosen: Option<i64>,
+    source: i64,
+) -> Option<i64> {
+    if mode != "account" {
+        return None;
+    }
+    if rules.publish_mode != "none" {
+        return Some(chosen.unwrap_or(source));
+    }
+    rules
+        .preview_enabled
+        .then(|| rules.preview_account_id.or(chosen).unwrap_or(source))
+}
 
 pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
     arg.validate()
         .map_err(|e| Error::bad_request(format!("参数校验失败: {e}")))?;
     let template = match arg.template_id {
-        Some(id) => Some(
-            TgDownloadTemplateModel::get(id)
-                .await?
-                .ok_or_else(|| Error::not_found("任务模板不存在"))?,
-        ),
+        Some(id) => {
+            Some(TgDownloadTemplateModel::confirmed(id, arg.template_revision.as_deref()).await?)
+        }
         None => None,
     };
-    if let Some(template) = &template {
-        template
-            .rules
-            .validate_rules()
-            .map_err(Error::bad_request)?;
-    }
     TgAccountModel::get_login_config(arg.account_id).await?;
     let media_types = template
         .as_ref()
@@ -43,17 +51,6 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         .as_ref()
         .map(|item| item.rules.clone())
         .unwrap_or_default();
-    if let Some(library_id) = template
-        .as_ref()
-        .and_then(|item| item.rules.keyword_library_id)
-    {
-        let library_keywords = TgKeywordLibraryModel::get_keywords(library_id).await?;
-        for keyword in library_keywords {
-            if !rules.exclude_keywords.iter().any(|item| item == &keyword) {
-                rules.exclude_keywords.push(keyword);
-            }
-        }
-    }
     let initial_limit = arg
         .limit
         .or_else(|| template.as_ref().map(|item| item.initial_limit))
@@ -137,7 +134,7 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
     }
     if rules.preview_enabled {
         if let Some(preview_account_id) = rules.preview_account_id {
-            if upload_mode == "account" {
+            if upload_mode == "account" && rules.publish_mode != "none" {
                 TgAccountModel::ensure_logged_in_personal(preview_account_id).await?;
             }
         }
@@ -165,12 +162,7 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
     if upload_mode == "account" && arg.bot_id.is_some() {
         tracing::debug!("忽略账号上传任务传入的 bot_id");
     }
-    let upload_account_id =
-        if (rules.publish_mode != "none" || rules.preview_enabled) && upload_mode == "account" {
-            Some(arg.upload_account_id.unwrap_or(arg.account_id))
-        } else {
-            None
-        };
+    let upload_account_id = sender(upload_mode, &rules, arg.upload_account_id, arg.account_id);
     if let Some(upload_account_id) = upload_account_id {
         TgAccountModel::ensure_logged_in_personal(upload_account_id).await?;
     }
@@ -231,4 +223,18 @@ pub(super) async fn resume(task_id: i64) -> Result<TgDownloadTask> {
     let task = CHECKPOINTS.control(task_id, false).await?;
     schedule_task(task_id);
     Ok(task)
+}
+
+#[test]
+fn preview_only_freezes_effective_sender_without_validating_unused_accounts() {
+    let mut rules = crate::model::tg::args::atg_download_template::TgTemplateRules::default();
+    assert_eq!(sender("account", &rules, Some(40), 10), None);
+    rules.preview_enabled = true;
+    assert_eq!(sender("account", &rules, None, 10), Some(10));
+    assert_eq!(sender("account", &rules, Some(40), 10), Some(40));
+    rules.preview_account_id = Some(30);
+    assert_eq!(sender("account", &rules, Some(40), 10), Some(30));
+    assert_eq!(sender("bot", &rules, Some(40), 10), None);
+    rules.publish_mode = "album".into();
+    assert_eq!(sender("account", &rules, Some(40), 10), Some(40));
 }

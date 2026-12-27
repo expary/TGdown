@@ -55,6 +55,8 @@ pub struct TgDownloadTaskCreate {
     pub monitor: bool,
     #[serde(default, with = "option_string_or_i64")]
     pub template_id: Option<i64>,
+    #[serde(default)]
+    pub template_revision: Option<String>,
     #[serde(default, with = "option_string_or_i64")]
     pub bot_id: Option<i64>,
     #[serde(default)]

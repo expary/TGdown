@@ -1,0 +1,25 @@
+// Account and bot-chat endpoints expose bounded pages. Count every fetched row
+// before filtering out private chats and ignore pages from a superseded dialog.
+export async function selectionPages<T>(
+  fetchPage: (
+    page: number
+  ) => Promise<{ data: { list: T[]; total?: number; total_pages?: number } }>,
+  key: (row: T) => string,
+  current: () => boolean
+): Promise<T[] | undefined> {
+  const rows = new Map<string, T>()
+  let read = 0
+  for (let page = 1; current(); page++) {
+    const { data } = await fetchPage(page)
+    if (!current()) return
+    const batch = data.list ?? []
+    for (const row of batch) rows.set(key(row), row)
+    read += batch.length
+    if (
+      !batch.length ||
+      (data.total_pages != null ? page >= data.total_pages : read >= (data.total ?? read))
+    ) {
+      return Array.from(rows.values())
+    }
+  }
+}

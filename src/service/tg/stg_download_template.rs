@@ -5,7 +5,7 @@ use validator::Validate;
 
 pub async fn list() -> impl IntoResponse {
     match TgDownloadTemplateModel::list().await {
-        Ok(list) => ApiResponse::ok(TgDownloadTemplateList { list }),
+        Ok(list) => ApiResponse::ok(list),
         Err(error) => ApiResponse::<TgDownloadTemplateList>::from_result(Err(error)),
     }
 }

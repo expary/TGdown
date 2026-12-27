@@ -24,6 +24,9 @@ defineEmits<{
       <h2>{{ item.name }}</h2>
       <ElTag size="small">{{ modeLabel(item.rules) }}</ElTag>
     </div>
+    <p v-if="item.unavailable_reason" role="alert" class="tg-template-card__remark">{{
+      item.unavailable_reason
+    }}</p>
     <p v-if="item.remark" class="tg-template-card__remark">{{ item.remark }}</p>
     <dl class="tg-template-card__rules">
       <div>

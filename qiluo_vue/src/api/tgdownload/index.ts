@@ -146,13 +146,22 @@ export interface TgDownloadTaskDetail {
 export interface TgDownloadTaskPayload extends TgMediaQuery {
   monitor: boolean
   template_id?: string
+  template_revision?: string
   upload_account_id?: string
   bot_id?: string
   target_chat_id?: string
   target_chat_type?: string
 }
 
+export interface InvalidTemplate {
+  id: string
+  name: string
+  reason: string
+}
+
 export interface TgDownloadTemplate {
+  revision: string
+  unavailable_reason?: string
   id: string
   name: string
   remark?: string | null
@@ -167,7 +176,7 @@ export interface TgDownloadTemplate {
 
 export type TgDownloadTemplatePayload = Omit<
   TgDownloadTemplate,
-  'id' | 'created_at' | 'updated_at'
+  'id' | 'created_at' | 'updated_at' | 'revision' | 'unavailable_reason'
 > & { id?: string }
 
 export interface TgCaptionReplacement {
@@ -316,7 +325,7 @@ export const GetTgDownloadTaskDetail = (params: { task_id: string }) =>
   })
 
 export const GetTgDownloadTemplates = () =>
-  request.get<IResponse<{ list: TgDownloadTemplate[] }>>({
+  request.get<IResponse<{ list: TgDownloadTemplate[]; invalid: InvalidTemplate[] }>>({
     url: TgDownloadApi.Templates,
     timeout: 15000
   })

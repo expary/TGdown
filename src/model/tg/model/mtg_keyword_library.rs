@@ -58,24 +58,48 @@ impl TgKeywordLibraryModel {
         rows.iter().map(Self::row_to_dto).collect()
     }
 
-    pub async fn get_keywords(id: i64) -> Result<Vec<String>> {
-        Self::ensure_table().await?;
-        let db = DB_WRITE().await;
-        let row = db
-            .query_one_raw(Statement::from_sql_and_values(
-                db.get_database_backend(),
-                match db.get_database_backend() {
-                    DbBackend::Postgres => {
-                        "SELECT keywords FROM tg_download_keyword_library WHERE id = $1"
-                    }
-                    _ => "SELECT keywords FROM tg_download_keyword_library WHERE id = ?",
-                },
+    /// Keep transport/storage failures separate from an invalid reference so
+    /// a broken library can disable only the templates that use it.
+    pub(super) async fn read_on(
+        db: &impl ConnectionTrait,
+        id: i64,
+        lock: bool,
+    ) -> Result<std::result::Result<Vec<String>, String>> {
+        let backend = db.get_database_backend();
+        if lock && backend == DbBackend::Sqlite {
+            db.execute_raw(Statement::from_sql_and_values(
+                backend,
+                "UPDATE tg_download_keyword_library SET id=id WHERE id=?",
                 [id.into()],
             ))
-            .await?
-            .ok_or_else(|| Error::not_found("关键词词库不存在"))?;
+            .await?;
+        }
+        let param = if backend == DbBackend::Postgres {
+            "$1"
+        } else {
+            "?"
+        };
+        let suffix = if lock && backend != DbBackend::Sqlite {
+            " FOR UPDATE"
+        } else {
+            ""
+        };
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                format!(
+                    "SELECT keywords FROM tg_download_keyword_library WHERE id={param}{suffix}"
+                ),
+                [id.into()],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(Err(format!(
+                "关键词词库 {id} 不存在，请编辑模板并重新选择词库"
+            )));
+        };
         let json: String = row.try_get("", "keywords")?;
-        decode_keywords(id, &json)
+        Ok(decode_keywords(id, &json).map_err(|e| e.to_string()))
     }
 
     pub async fn save(arg: TgKeywordLibrarySave) -> Result<TgKeywordLibrary> {
@@ -146,6 +170,47 @@ impl TgKeywordLibraryModel {
     pub async fn delete(id: i64) -> Result<()> {
         Self::ensure_table().await?;
         let db = DB_WRITE().await;
+        super::mtg_download_template::TgDownloadTemplateModel::ensure_table_on(db).await?;
+        Self::delete_on(db, id).await
+    }
+    pub(super) async fn delete_on(db: &DatabaseConnection, id: i64) -> Result<()> {
+        use crate::model::tg::entity::tg_download_template::{Column as C, Entity};
+        let tx = db.begin().await?;
+        // Use the same library row lock as template saves. Inspect one page at a
+        // time; already frozen task snapshots don't depend on the library row.
+        Self::read_on(&tx, id, true)
+            .await?
+            .map_err(Error::bad_request)?;
+        let mut cursor = None;
+        loop {
+            let mut find = Entity::find()
+                .select_only()
+                .columns([C::Id, C::Name, C::RulesJson])
+                .order_by_asc(C::Id)
+                .limit(32);
+            if let Some(last) = cursor {
+                find = find.filter(C::Id.gt(last));
+            }
+            let rows = find.into_tuple::<(i64, String, String)>().all(&tx).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for (key, name, json) in rows {
+                cursor = Some(key);
+                let rules =
+                    super::mtg_download_template::decode_rules(key, &json).map_err(|_| {
+                        Error::conflict(format!(
+                            "模板「{name}」规则损坏，无法确认词库引用，请先修复该模板"
+                        ))
+                    })?;
+                if rules.keyword_library_id == Some(id) {
+                    return Err(Error::conflict(format!(
+                        "词库仍被模板「{name}」引用，请先在模板中更换或解除关联"
+                    )));
+                }
+            }
+        }
+        let db = &tx;
         let statement = Statement::from_sql_and_values(
             db.get_database_backend(),
             match db.get_database_backend() {
@@ -158,6 +223,7 @@ impl TgKeywordLibraryModel {
         if result.rows_affected() == 0 {
             return Err(Error::not_found("关键词词库不存在"));
         }
+        tx.commit().await?;
         Ok(())
     }
 }

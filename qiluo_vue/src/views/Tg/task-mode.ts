@@ -38,3 +38,30 @@ export function rangeLabel(rules: Rules, limit: number) {
   if (rules?.backfill_mode === 'date') history = `从 ${rules.backfill_date} 起`
   return rules?.download_mode === 'history' ? history : history + '，持续监听'
 }
+
+// Keep high-impact differences visible until the new version is acknowledged.
+export function confirmationSummary(rules: Rules) {
+  const preview = rules?.preview_enabled
+    ? '预览目标 ' +
+      rules.preview_target_chat_id +
+      '（' +
+      rules.preview_target_chat_type +
+      '）' +
+      (rules.upload_mode !== 'bot' && rules.preview_account_id
+        ? '，预览账号 ' + rules.preview_account_id
+        : '')
+    : '不发送预览'
+  const sender =
+    taskMode(rules) === 'download'
+      ? ''
+      : rules?.upload_mode === 'bot'
+        ? '，机器人发送'
+        : '，个人账号发送'
+  return (
+    modeLabel(rules) +
+    sender +
+    '，' +
+    preview +
+    (rules?.cleanup_local_files ? '，发布后清理文件' : '，保留文件')
+  )
+}

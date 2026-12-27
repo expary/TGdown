@@ -9,6 +9,7 @@ import {
   ElRadioGroup,
   ElSelect
 } from 'element-plus'
+import { selectionPages } from '../../selection-pages'
 import { GetTgAccountList } from '@/api/tgaccount'
 import { GetTgGroups } from '@/api/tglogin'
 import type { TgAccountType } from '@/api/tgaccount'
@@ -23,13 +24,12 @@ const previewGroupsLoading = ref(false)
 let previewGroupsGeneration = 0
 const loadPreviewAccounts = async () => {
   try {
-    const res = await GetTgAccountList({
-      page_num: 1,
-      page_size: 100,
-      account_type: 'tg',
-      status: '0'
-    })
-    if (active) tgAccounts.value = res.data?.list || []
+    const rows = await selectionPages<TgAccountType>(
+      (page_num) => GetTgAccountList({ page_num, page_size: 100, account_type: 'tg', status: '0' }),
+      (row) => row.id,
+      () => active
+    )
+    if (active && rows) tgAccounts.value = rows
   } catch (e: any) {
     if (!active) return
     ElMessage.error(e?.response?.data?.message || e?.message || '加载发送账号失败')
