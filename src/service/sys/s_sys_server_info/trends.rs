@@ -1,6 +1,6 @@
 //! One machine sampler feeds all dashboards. Only timings and aggregate
 //! measurements are retained, never paths, device names or network identifiers.
-use super::SAMPLE_PERIOD;
+use super::{SAMPLE_PERIOD, SHUTDOWN};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -455,8 +455,6 @@ fn append(dir: &Path, samples: &[Point]) -> io::Result<()> {
 static HISTORY: LazyLock<Mutex<History>> = LazyLock::new(Default::default);
 static TICKS: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
 
-static SHUTDOWN: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
-
 #[derive(Default)]
 struct Recorder {
     meter: Meter,
@@ -513,6 +511,7 @@ pub fn start_trends() -> tokio::task::JoinHandle<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                biased;
                 _ = SHUTDOWN.cancelled() => break,
                 _ = interval.tick() => {}
             }
@@ -531,13 +530,12 @@ pub fn stop_trends() {
     SHUTDOWN.cancel();
 }
 
-pub(super) fn events() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+pub(super) fn events(
+    shutdown: CancellationToken,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream = stream::unfold((TICKS.subscribe(), None), |(mut rx, previous)| async move {
         if previous.is_some() {
-            tokio::select! {
-                _ = SHUTDOWN.cancelled() => return None,
-                result = rx.changed() => result.ok()?,
-            }
+            rx.changed().await.ok()?;
         }
         rx.borrow_and_update();
         let (frame, version) = {
@@ -547,7 +545,11 @@ pub(super) fn events() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
         let event = Event::default().json_data(frame).ok()?;
         Some((Ok(event), (rx, Some(version))))
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+    Sse::new(futures::StreamExt::take_until(
+        stream,
+        shutdown.cancelled_owned(),
+    ))
+    .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
 }
 
 #[cfg(test)]
