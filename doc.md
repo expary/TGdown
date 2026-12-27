@@ -7,6 +7,7 @@
 | 调整下载任务的模块边界、状态、快照或回执 | [下载任务架构与职责拆分](docs/TG_DOWNLOAD_ARCHITECTURE.md) · [迁移、故障测试与回滚](docs/TG_DOWNLOAD_MIGRATION.md) |
 | 排查传输、恢复、清理和进度 | [传输约定](docs/TELEGRAM_TRANSFERS.md) · [链路审计与人工恢复](docs/TG_FULL_AUDIT.md) |
 | 评估单核、小内存服务器 | [低配部署](docs/TG_LOWMEM.md) · [运行性能与复测记录](docs/TG_RUNTIME_AUDIT.md) |
+| 核对机器人同步、会话权限和数据库升级 | [Bot 会话同步与升级](docs/TG_BOT_SYNC.md) |
 | 修改下载页、模板、账号或轮询 | [前端启动](qiluo_vue/README.zh-CN.md) · [维护指南](docs/TG_FRONTEND_GUIDE.md) · [请求开销](docs/TG_FRONTEND_EXPERIENCE.md) · [界面验证](docs/TG_FRONTEND_UI_VALIDATION.md) |
 
 ## 从请求追到持久化

@@ -430,7 +430,7 @@ const loadTargetChats = async () => {
     })
     if (!isCurrent()) return
     targetChats.value = (response.data?.list || []).filter((chat) =>
-      isPublishChatType(chat.chat_type)
+      chat.membership !== 'left' && isPublishChatType(chat.chat_type)
     )
     const first = targetChats.value[0]
     if (first) selectedTargetChatId.value = first.chat_id

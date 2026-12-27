@@ -792,6 +792,7 @@ function harness(overrides = {}, query = {}) {
         list([
           { chat_id: 'private', chat_type: 'private' },
           { chat_id: 'unknown', chat_type: 'unknown' },
+          { chat_id: 'departed', chat_type: 'group', membership: 'left' },
           { chat_id: '-1001', chat_type: 'channel' },
           { chat_id: '-2', chat_type: 'group' },
           { chat_id: '-1003', chat_type: 'supergroup' }

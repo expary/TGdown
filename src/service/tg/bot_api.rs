@@ -6,15 +6,15 @@ use std::time::Duration;
 pub struct BotApiClient {
     http: reqwest::Client,
     token: String,
+    #[cfg(test)]
+    fixture_url: Option<String>,
 }
 
-/// 从 getUpdates 中解析出的会话
-#[derive(Debug, Clone)]
-pub struct ChatInfo {
-    pub chat_id: i64,
-    pub chat_type: String,
-    pub title: String,
-    pub username: String,
+use crate::model::tg::model::mtg_bot_chat::{ChatInfo, Verification};
+
+pub(super) struct UpdatePage {
+    pub chats: Vec<ChatInfo>,
+    pub next: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +29,8 @@ impl BotApiClient {
         Self::with_proxy(token, None).unwrap_or_else(|_| Self {
             http: reqwest::Client::new(),
             token: token.to_string(),
+            #[cfg(test)]
+            fixture_url: None,
         })
     }
 
@@ -51,10 +53,23 @@ impl BotApiClient {
         Ok(Self {
             http,
             token: token.to_string(),
+            #[cfg(test)]
+            fixture_url: None,
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture(base: String) -> Self {
+        let mut client = Self::new("offline");
+        client.fixture_url = Some(base);
+        client
+    }
+
     fn url(&self, method: &str) -> String {
+        #[cfg(test)]
+        if let Some(base) = &self.fixture_url {
+            return format!("{base}/{method}");
+        }
         format!("https://api.telegram.org/bot{}/{}", self.token, method)
     }
 
@@ -116,113 +131,46 @@ impl BotApiClient {
         Ok(v)
     }
 
-    /// 从 getUpdates 中提取机器人收到过消息的会话（按 chat_id 去重）
-    ///
-    /// 注意：Bot API 没有「列出全部会话」的接口，只能从最近的 update 中收集。
-    /// 更新最多保留 24 小时；已过期或被其他程序消费的更新无法找回。
-    pub async fn collect_chats(&self) -> Result<Vec<ChatInfo>> {
+    pub(super) async fn ensure_polling(&self) -> Result<()> {
         let webhook = self.call("getWebhookInfo", None).await?;
         if webhook["result"]["url"]
             .as_str()
-            .is_some_and(|url| !url.is_empty())
+            .is_some_and(|s| !s.is_empty())
         {
-            return Err(Error::Message(
-                "机器人已配置 Webhook，Telegram 不允许同时使用 getUpdates；请先关闭 Webhook 再同步会话".into(),
-            ));
+            return Err(Error::Message("机器人已配置 Webhook，Telegram 不允许同时使用 getUpdates，请先关闭 Webhook 再同步会话".into()));
         }
-
-        let mut offset: Option<i64> = None;
-        let mut updates = Vec::new();
-        let mut reached_scan_limit = true;
-        // The API returns at most 100 updates per request. Advance the offset to
-        // scan past old traffic so new chats do not stay hidden behind the same page.
-        for _ in 0..10 {
-            let mut body = serde_json::json!({
-                "limit": 100,
-                "timeout": 0,
-                "allowed_updates": ["message", "edited_message", "channel_post", "edited_channel_post", "my_chat_member", "chat_member", "chat_join_request"]
-            });
-            if let Some(offset) = offset {
-                body["offset"] = serde_json::json!(offset);
-            }
-            let response = self.call("getUpdates", Some(body)).await?;
-            let page = response["result"].as_array().cloned().unwrap_or_default();
-            let page_len = page.len();
-            if let Some(last_id) = page.last().and_then(|u| u["update_id"].as_i64()) {
-                offset = Some(last_id.saturating_add(1));
-            }
-            updates.extend(page);
-            if page_len < 100 {
-                reached_scan_limit = false;
-                break;
-            }
-        }
-        if reached_scan_limit {
-            return Err(Error::Message(
-                "机器人待处理更新较多，本次最多检查 1000 条；请稍后再次同步".into(),
-            ));
-        }
-
-        Ok(Self::parse_chats(&serde_json::json!({ "result": updates })))
+        Ok(())
     }
 
-    pub async fn collect_chat_ids(&self) -> Result<Vec<i64>> {
-        let webhook = self.call("getWebhookInfo", None).await?;
-        if webhook["result"]["url"]
-            .as_str()
-            .is_some_and(|url| !url.is_empty())
-        {
-            return Err(Error::Message(
-                "机器人已配置 Webhook，Telegram 不允许同时使用 getUpdates；请先关闭 Webhook 再同步会话".into(),
-            ));
+    pub(super) async fn update_page(&self, offset: Option<i64>) -> Result<UpdatePage> {
+        let mut body = serde_json::json!({
+            "limit": 100, "timeout": 0,
+            "allowed_updates": ["message", "edited_message", "channel_post", "edited_channel_post", "my_chat_member", "chat_member", "chat_join_request"]
+        });
+        if let Some(value) = offset {
+            body["offset"] = value.into();
         }
-        let mut offset = None;
-        let mut chat_ids = std::collections::HashSet::new();
-        let mut reached_scan_limit = true;
-        for _ in 0..10 {
-            let mut body = serde_json::json!({
-                "limit": 100,
-                "timeout": 0,
-                "allowed_updates": ["message", "edited_message", "channel_post", "edited_channel_post", "my_chat_member", "chat_member", "chat_join_request"]
-            });
-            if let Some(value) = offset {
-                body["offset"] = serde_json::json!(value);
-            }
-            let response = self.call("getUpdates", Some(body)).await?;
-            let page = response["result"].as_array().cloned().unwrap_or_default();
-            let len = page.len();
-            if let Some(last_id) = page.last().and_then(|update| update["update_id"].as_i64()) {
-                offset = Some(last_id.saturating_add(1));
-            }
-            for update in page {
-                let chat_id = update
-                    .pointer("/message/chat/id")
-                    .or_else(|| update.pointer("/edited_message/chat/id"))
-                    .or_else(|| update.pointer("/channel_post/chat/id"))
-                    .or_else(|| update.pointer("/edited_channel_post/chat/id"))
-                    .or_else(|| update.pointer("/my_chat_member/chat/id"))
-                    .or_else(|| update.pointer("/chat_member/chat/id"))
-                    .or_else(|| update.pointer("/chat_join_request/chat/id"))
-                    .and_then(Value::as_i64);
-                if let Some(chat_id) = chat_id {
-                    chat_ids.insert(chat_id);
-                }
-            }
-            if len < 100 {
-                reached_scan_limit = false;
-                break;
-            }
+        let response = self.call("getUpdates", Some(body)).await?;
+        let page = response["result"]
+            .as_array()
+            .filter(|page| page.len() <= 100)
+            .ok_or_else(|| Error::Message("机器人更新列表格式异常，已停止翻页".into()))?;
+        let mut next = offset;
+        for item in page {
+            let id = item["update_id"]
+                .as_i64()
+                .filter(|id| *id >= next.unwrap_or(0) && *id < i64::MAX)
+                .ok_or_else(|| Error::Message("机器人更新序号不连续或无效，已停止翻页".into()))?;
+            next = Some(id + 1);
         }
-        if reached_scan_limit {
-            return Err(Error::Message(
-                "机器人待处理更新较多，本次最多检查 1000 条；请稍后再次同步".into(),
-            ));
-        }
-        Ok(chat_ids.into_iter().collect())
+        Ok(UpdatePage {
+            chats: Self::parse_chats(&response),
+            next: if page.len() < 100 { None } else { next },
+        })
     }
 
     fn parse_chats(v: &Value) -> Vec<ChatInfo> {
-        let mut seen = std::collections::HashSet::new();
+        let mut positions = std::collections::HashMap::new();
         let mut out = Vec::new();
 
         for upd in v["result"].as_array().into_iter().flatten() {
@@ -240,11 +188,11 @@ impl BotApiClient {
                 None => continue,
             };
             let chat_id = chat["id"].as_i64().unwrap_or(0);
-            if chat_id == 0 || !seen.insert(chat_id) {
+            let kind = chat["type"].as_str().unwrap_or_default();
+            if chat_id == 0 || !matches!(kind, "private" | "group" | "supergroup" | "channel") {
                 continue;
             }
-
-            out.push(ChatInfo {
+            let item = ChatInfo {
                 chat_id,
                 chat_type: chat["type"].as_str().unwrap_or("").to_string(),
                 title: chat["title"]
@@ -253,14 +201,23 @@ impl BotApiClient {
                     .unwrap_or("")
                     .to_string(),
                 username: chat["username"].as_str().unwrap_or("").to_string(),
-            });
+            };
+            if item.title.trim().is_empty() {
+                continue;
+            }
+            if let Some(&position) = positions.get(&chat_id) {
+                // A missing optional username means that it was removed.
+                out[position] = item;
+            } else {
+                positions.insert(chat_id, out.len());
+                out.push(item);
+            }
         }
-
         out
     }
 
     /// Resolve a known group/channel even when its join update has expired.
-    pub async fn get_chat(&self, reference: &str) -> Result<ChatInfo> {
+    pub(super) async fn get_chat(&self, reference: &str) -> Result<ChatInfo> {
         let chat_id = chat_reference(reference)?;
         let response = self
             .call("getChat", Some(serde_json::json!({ "chat_id": chat_id })))
@@ -282,8 +239,7 @@ impl BotApiClient {
     }
 
     /// 查询机器人在指定 chat 中的身份与管理员权限
-    /// 返回：(是否管理员, 权限明细, 成员数)
-    pub async fn get_chat_member(&self, chat_id: i64, bot_id: i64) -> Result<(bool, String, i32)> {
+    pub(super) async fn get_chat_member(&self, chat_id: i64, bot_id: i64) -> Result<Verification> {
         let v = self
             .call(
                 "getChatMember",
@@ -295,12 +251,12 @@ impl BotApiClient {
             .await?;
 
         let status = v["result"]["status"].as_str().unwrap_or("").to_string();
-        if matches!(status.as_str(), "left" | "kicked")
-            || (status == "restricted" && v["result"]["is_member"].as_bool() != Some(true))
-        {
-            return Err(Error::bad_request(
-                "机器人不在该群组或频道中，请先将机器人加入",
-            ));
+        match status.as_str() {
+            "left" | "kicked" => return Ok(Verification::Left),
+            "restricted" if v["result"]["is_member"] == false => return Ok(Verification::Left),
+            "restricted" if v["result"]["is_member"] == true => (),
+            "member" | "administrator" | "creator" => (),
+            _ => return Err(Error::Message("Telegram 返回的成员状态无效".into())),
         }
         let is_admin = matches!(status.as_str(), "creator" | "administrator");
 
@@ -333,9 +289,12 @@ impl BotApiClient {
             String::new()
         };
 
-        let member_count = self.get_chat_member_count(chat_id).await.unwrap_or(0);
-
-        Ok((is_admin, rights, member_count))
+        let count = self.get_chat_member_count(chat_id).await.ok();
+        Ok(Verification::Member {
+            admin: is_admin,
+            rights,
+            count,
+        })
     }
 
     async fn get_chat_member_count(&self, chat_id: i64) -> Result<i32> {
@@ -348,6 +307,7 @@ impl BotApiClient {
         value["result"]
             .as_i64()
             .and_then(|count| i32::try_from(count).ok())
+            .filter(|count| *count >= 0)
             .ok_or_else(|| Error::Message("Telegram 返回的成员数无效".into()))
     }
 
@@ -479,7 +439,7 @@ mod tests {
     fn parses_each_chat_once_from_supported_update_shapes() {
         let updates = serde_json::json!({
             "result": [
-                {"update_id": 1, "message": {"chat": {"id": -1001, "type": "supergroup", "title": "A"}}},
+                {"update_id": 1, "message": {"chat": {"id": -1001, "type": "supergroup", "title": "old", "username":"old"}}},
                 {"update_id": 2, "my_chat_member": {"chat": {"id": -1001, "type": "supergroup", "title": "A"}}},
                 {"update_id": 3, "chat_join_request": {"chat": {"id": -1002, "type": "channel", "title": "B", "username": "b"}}}
             ]
@@ -488,6 +448,8 @@ mod tests {
         let chats = BotApiClient::parse_chats(&updates);
         assert_eq!(chats.len(), 2);
         assert_eq!(chats[0].chat_id, -1001);
+        assert_eq!(chats[0].title, "A");
+        assert!(chats[0].username.is_empty());
         assert_eq!(chats[1].username, "b");
     }
     #[test]

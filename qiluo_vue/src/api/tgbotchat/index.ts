@@ -22,6 +22,9 @@ export interface TgBotChatType {
   is_admin: string
   admin_rights: string
   member_count: number
+  membership?: 'member' | 'left' | 'unknown'
+  permission_fresh?: number
+  member_count_state?: 'fresh' | 'stale' | 'unknown'
   avatar_data_url?: string
   last_sync_at?: string | null
 }

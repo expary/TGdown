@@ -232,9 +232,11 @@ impl TgAccountModel {
         Self::delete_on(DB_WRITE().await, arg.id).await
     }
 
-    async fn delete_on(db: &DatabaseConnection, id: i64) -> Result<String> {
+    pub(crate) async fn delete_on(db: &DatabaseConnection, id: i64) -> Result<String> {
         use crate::model::tg::entity::tg_bot_chat;
         let tx = db.begin().await?;
+        // Lock the owner before any child rows, in the same order as chat writes.
+        super::mtg_bot_chat::lock_owner(&tx, id, false).await?;
         group_cache::clear(&tx, id).await?;
         profile::Entity::delete_by_id(id).exec(&tx).await?;
         tg_bot_chat::Entity::delete_many()

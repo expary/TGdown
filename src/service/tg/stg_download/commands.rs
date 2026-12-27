@@ -8,6 +8,7 @@ use super::{
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadTask, TgDownloadTaskCreate};
 use crate::model::tg::model::mtg_account::TgAccountModel;
+use crate::model::tg::model::mtg_bot_chat::TgBotChatModel;
 use crate::model::tg::model::mtg_download_template::TgDownloadTemplateModel;
 use crate::model::tg::model::mtg_keyword_library::TgKeywordLibraryModel;
 use validator::Validate;
@@ -111,11 +112,28 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         return Err(Error::bad_request("预览使用 Bot API 时必须选择上传机器人"));
     }
     if upload_mode == "bot" && (rules.publish_mode != "none" || rules.preview_enabled) {
-        TgAccountModel::get_bot_token(
-            arg.bot_id
-                .ok_or_else(|| Error::bad_request("请选择机器人"))?,
-        )
-        .await?;
+        let bot_id = arg
+            .bot_id
+            .ok_or_else(|| Error::bad_request("请选择机器人"))?;
+        TgAccountModel::get_bot_token(bot_id).await?;
+        for id in [
+            (rules.publish_mode != "none")
+                .then_some(arg.target_chat_id.as_deref())
+                .flatten(),
+            rules
+                .preview_enabled
+                .then_some(rules.preview_target_chat_id.as_deref())
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let target = id
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| Error::bad_request("目标群组编号无效"))?;
+            TgBotChatModel::ensure_target(crate::db::DB_WRITE().await, bot_id, target).await?;
+        }
     }
     if rules.preview_enabled {
         if let Some(preview_account_id) = rules.preview_account_id {

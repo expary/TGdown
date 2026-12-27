@@ -18,6 +18,9 @@ pub struct TgBotChatResp {
     pub is_admin: String,
     pub admin_rights: String,
     pub member_count: i32,
+    pub membership: String,
+    pub permission_fresh: i32,
+    pub member_count_state: String,
     pub last_sync_at: Option<DateTime>,
 }
 

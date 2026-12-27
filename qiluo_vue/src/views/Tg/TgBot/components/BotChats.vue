@@ -137,11 +137,15 @@ const tableColumns = reactive<TableColumn[]>([
   {
     field: 'is_admin',
     label: '管理员',
-    width: 90,
+    width: 130,
     slots: {
       default: (data: any) =>
-        !data.row.last_sync_at ? (
+        data.row.membership === 'left' ? (
+          <ElTag type="danger">已离群</ElTag>
+        ) : !data.row.last_sync_at ? (
           <ElTag type="warning">待核验</ElTag>
+        ) : data.row.permission_fresh === 0 ? (
+          <ElTag type="warning">上次为{data.row.is_admin === '1' ? '管理员' : '成员'}</ElTag>
         ) : data.row.is_admin === '1' ? (
           <ElTag type="success">是</ElTag>
         ) : (
@@ -160,9 +164,18 @@ const tableColumns = reactive<TableColumn[]>([
   {
     field: 'member_count',
     label: '成员数',
-    width: 90,
+    width: 120,
     slots: {
-      default: (data: any) => <span>{data.row.member_count || '—'}</span>
+      default: (data: any) => {
+        const row = data.row as TgBotChatType
+        if (row.member_count_state === 'unknown') return <span>未知</span>
+        return (
+          <span>
+            {row.member_count}
+            {row.member_count_state === 'stale' ? '（上次）' : ''}
+          </span>
+        )
+      }
     }
   },
   {
@@ -259,6 +272,7 @@ const handleSync = async () => {
     if (isCurrentDialog(dialog) && requestedBotId === botId.value) {
       syncError.value =
         error?.response?.data?.message || error?.message || '同步失败，请检查机器人状态与网络代理'
+      await getList()
     }
   } finally {
     if (isCurrentDialog(dialog)) syncLoading.value = false
