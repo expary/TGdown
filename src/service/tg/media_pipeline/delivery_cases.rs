@@ -475,6 +475,12 @@ fn jpeg_orientation_is_applied_before_resizing_and_alpha_is_composited_only_for_
         image::open(&dst).unwrap().into_rgba8().get_pixel(5, 5).0[3],
         0
     );
+    let webp = dir.0.join("still-transparent.webp");
+    convert_image(&transparent, &webp, 0, "webp", 90).unwrap();
+    assert_eq!(
+        image::open(&webp).unwrap().into_rgba8().get_pixel(5, 5).0[3],
+        0
+    );
     let jpg = dir.0.join("opaque.jpg");
     convert_image(&transparent, &jpg, 0, "jpg", 90).unwrap();
     assert!(image::open(&jpg)
@@ -978,4 +984,50 @@ async fn real_remux_keeps_episode_numbers_and_explicit_containers_on_restart() {
     }
     let long = media_output_name(format!("{}.12", "电影".repeat(60)), Some("mp4"), true);
     assert!(long.len() <= 255 && long.ends_with(".mp4"));
+}
+
+#[test]
+#[ignore = "isolated low-memory image conversion probe"]
+fn profile_large_rgba_to_jpeg() {
+    let dir = TempDir::new();
+    let input = dir.0.join("sample.png");
+    let Ok(edge) = std::env::var("TGDOWN_IMAGE_EDGE") else {
+        return;
+    };
+    let size = edge.parse::<u32>().unwrap();
+    let jobs = std::env::var("TGDOWN_IMAGES")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()
+        .unwrap();
+    assert!((1..=2).contains(&jobs));
+    assert!((1..=5120).contains(&size));
+    // Drop the input fixture before measuring conversion.
+    let row = image::RgbaImage::from_fn(size, 1, |x, _| {
+        image::Rgba([x as u8, 150u8, 21u8, (x / 2) as u8])
+    });
+    let image = image::RgbaImage::from_fn(size, size, |x, _| *row.get_pixel(x, 0));
+    image.save(&input).unwrap();
+    drop(image);
+    let start = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for i in 0..jobs {
+            let output = dir.0.join(format!("flattened-{i}.jpg"));
+            let input = &input;
+            scope.spawn(move || {
+                convert_image(input, &output, 0, "jpg", 90).unwrap();
+                assert_eq!(image::image_dimensions(&output).unwrap(), (size, size));
+            });
+        }
+    });
+    let elapsed = start.elapsed();
+    let output = dir.0.join("flattened-0.jpg");
+    let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let peak = memory
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap_or_default();
+    eprintln!(
+        "IMAGE edge={size} jobs={jobs} elapsed={elapsed:?} {peak} sha256={}",
+        hex::encode(Sha256::digest(std::fs::read(output).unwrap()))
+    );
 }
