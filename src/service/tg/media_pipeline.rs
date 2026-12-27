@@ -1034,7 +1034,12 @@ async fn send_text(
 // Both account and bot paths must agree on the final group type. Classify
 // before journal.begin and before splitting visual albums from documents.
 async fn preflight(item: &mut PreparedMedia, rules: &TgTemplateRules, bot: bool) -> Result<()> {
-    let _stage = transfer::processing(item.message_id, Phase::Probing);
+    let phase = if item.media_type == "video" {
+        Phase::Probing
+    } else {
+        Phase::Preparing
+    };
+    let _stage = transfer::processing(item.message_id, phase);
     if rules.publish_mode == "forward" {
         let ext =
             integrity::original_extension(&item.processed_path, &item.file_name, &item.media_type)?;

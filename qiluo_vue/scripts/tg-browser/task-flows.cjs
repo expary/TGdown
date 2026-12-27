@@ -350,6 +350,15 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     const detail = page.locator('.tg-download__detail')
     const rings = detail.locator('tbody .tg-file-progress')
     await rings.nth(4).waitFor()
+    // The status ring and deduplication column should both fit at desktop
+    // width, even when video previews are enabled. Later columns may scroll.
+    const table = detail.locator('.tg-download__records')
+    const dedup = table.getByRole('columnheader', { name: '去重', exact: true })
+    await dedup.waitFor()
+    await page.waitForFunction((header) => {
+      const root = header.closest('.tg-download__records')
+      return root && header.getBoundingClientRect().right <= root.getBoundingClientRect().right + 1
+    }, await dedup.elementHandle())
     const values = () =>
       rings
         .locator('[role=progressbar]')
@@ -457,6 +466,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     assert.match(await meter.innerText(), /已确认 0 \/ 5/)
     assert.match(await meter.innerText(), /2 个待确认/)
     assert.equal(await bar.getAttribute('aria-valuenow'), '45')
+    assert.equal(await bar.locator('.meter-arc').getAttribute('stroke-dashoffset'), '55')
     assert.equal(await detail.locator('.tg-file-progress').filter({ hasText: '待确认' }).count(), 2)
     if (process.env.TG_QA_OUTPUT) {
       await page.evaluate(() => document.documentElement.classList.add('dark'))

@@ -1341,7 +1341,7 @@ onUnmounted(() => {
     <ElDialog
       v-model="detailDialogVisible"
       :title="detailIsForward ? '转发记录' : '详细下载记录'"
-      width="min(1100px, 96vw)"
+      width="min(1160px, 96vw)"
       class="tg-download__detail"
       align-center
       destroy-on-close
