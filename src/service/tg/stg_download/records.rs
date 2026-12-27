@@ -97,6 +97,7 @@ pub(super) fn merge_batch(
             || current.message_id != record.message_id
             || current.forward_via_upload != record.forward_via_upload
             || current.source_media != record.source_media
+            || current.source_tg_video != record.source_tg_video
             || current.source_cover_cached != record.source_cover_cached
             || (current.sent_as_document && !record.sent_as_document)
             || current.media_type != record.media_type
@@ -249,6 +250,7 @@ pub(super) fn stage_page_at(
                     && item.media_type != "message",
                 message_id: item.message_id,
                 source_media: item.source_media,
+                source_tg_video: item.source_tg_video,
                 source_cover_cached: false,
                 file_name: item.file_name.clone(),
                 original_file_name: item.file_name,
@@ -412,6 +414,7 @@ pub(super) fn end_download(
             record.source_cover_cached = source_cover_cached;
             record.status = "downloaded".into();
             record.source_media = item.source_media;
+            record.source_tg_video = item.source_tg_video;
             record.local_path = Some(item.file_name.clone());
             record.file_name = std::path::Path::new(&item.file_name)
                 .file_name()

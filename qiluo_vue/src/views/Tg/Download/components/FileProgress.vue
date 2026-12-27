@@ -17,6 +17,7 @@ const stages: Record<TgFileProgress['phase'], string> = {
   downloading: '下载中',
   uploading: '上传中',
   transcoding: '视频转码',
+  audio_transcoding: '音频转码',
   remuxing: '重封装',
   probing: '检测视频',
   cover: '生成封面',
@@ -30,7 +31,9 @@ const state = computed(() => {
   const { file, status, taskStatus, stale } = props
   if (file && taskStatus === 'running' && !stale) {
     const ffmpeg =
-      ['transcoding', 'remuxing', 'preview', 'preview_frames'].includes(file.phase) ||
+      ['transcoding', 'audio_transcoding', 'remuxing', 'preview', 'preview_frames'].includes(
+        file.phase
+      ) ||
       (file.phase === 'cover' && file.percent != null)
     const progress =
       typeof file.percent === 'number' && Number.isFinite(file.percent)

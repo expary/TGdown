@@ -49,6 +49,7 @@ export interface TgFileProgress {
     | 'downloading'
     | 'uploading'
     | 'transcoding'
+    | 'audio_transcoding'
     | 'remuxing'
     | 'probing'
     | 'cover'
@@ -116,6 +117,7 @@ export interface TgDownloadRecord {
   forward_via_upload?: boolean
   message_id: number
   source_media?: { photo: string } | { document: string }
+  source_tg_video?: boolean
   file_name: string
   media_type: string
   caption?: string

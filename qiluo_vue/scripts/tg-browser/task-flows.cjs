@@ -308,6 +308,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       bytes_per_second: 23,
       files: phase
         ? [
+            { message_id: 2, phase: 'audio_transcoding', percent: 72 },
             { message_id: 3, phase: 'transcoding', percent: 46 },
             { message_id: 4, phase: 'preview_frames', percent: 55 },
             { message_id: 5, phase: 'remuxing', percent: null }
@@ -380,7 +381,11 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       .nth(2)
       .getByText(/视频转码/)
       .waitFor()
-    assert.deepEqual(await values(), ['100', '100', '46', '55', null])
+    assert.deepEqual(await values(), ['100', '72', '46', '55', null])
+    assert.equal(
+      await rings.nth(1).getByRole('progressbar', { name: 'FFmpeg 音频转码' }).count(),
+      1
+    )
     assert.equal(
       await rings.nth(3).getByRole('progressbar', { name: 'FFmpeg 预览取帧' }).count(),
       1

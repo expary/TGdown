@@ -190,6 +190,7 @@ pub enum TgFilePhase {
     Downloading,
     Uploading,
     Transcoding,
+    AudioTranscoding,
     Remuxing,
     Probing,
     Cover,
@@ -301,6 +302,9 @@ pub struct TgDownloadRecord {
     pub message_id: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_media: Option<TgMediaIdentity>,
+    /// Telegram marked the attachment as a video. Older snapshots rely on ffprobe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_tg_video: bool,
     /// Only an atomic write during this attachment fetch may authorize the
     /// sidecar. Legacy files and a failed eviction do not prove ownership.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -371,6 +375,8 @@ pub struct TgMediaItem {
     /// Only the selected transport, not this scan hint, goes into the snapshot.
     #[serde(skip)]
     pub(crate) direct_forward_restricted: bool,
+    #[serde(skip)]
+    pub(crate) source_tg_video: bool,
     pub message_id: i32,
     #[serde(skip)]
     pub source_media: Option<TgMediaIdentity>,

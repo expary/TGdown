@@ -79,7 +79,7 @@ environment=lowmem TOKIO_WORKER_THREADS=1 ./qiluo
 
 ## 主视频转码的预读内存
 
-[#92](https://github.com/expary/TGdown/issues/92) 在 `workers` 下提供 `tg_x264_lookahead`。只用于 `video_mode=transcode` 选中的主画面，对应 `-rc-lookahead:v:0`。原件、转封装、预览、抽帧、音频和内嵌图片均不加该参数。保留单任务和单线程限制。减少预读会改变码流、质量和体积，请按实际片源选择，配置变更后重启服务。
+[#92](https://github.com/expary/TGdown/issues/92) 在 `workers` 下提供 `tg_x264_lookahead`。只在需要重新编码主画面时生效，包括手动强制转码和兼容播放中必须进行的视频转码，对应 `-rc-lookahead:v:0`。原件、转封装、预览、抽帧、音频和内嵌图片均不加该参数。保留单任务和单线程限制。减少预读会改变码流、质量和体积，请按实际片源选择，配置变更后重启服务。
 
 FFmpeg 6.1.1，单核配额、900 MiB 限额。用 issue 中的 `testsrc2` 命令生成 24 fps 的 H.264 输入，原宽、CRF 23、medium，解码、滤镜和编码分别 1 线程。前四行各用默认、8、0 三档，每档三次取中位数。最后两行各一次，文字为叠加白字的测试图。使用 `/usr/bin/time -f %M` 读取 FFmpeg 自身峰值 RSS，逐项核对 H.264、尺寸、1:1 像素比例和帧数。SSIM 以输入为参照，越接近 1 表示像素越相似。
 

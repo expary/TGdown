@@ -336,6 +336,7 @@ pub(super) async fn download_impl(
             direct_forward_restricted: false,
             message_id: message.id(),
             source_media: Some(identity),
+            source_tg_video: media_type == "video" && super::source::telegram_video(&media),
             file_name: path.to_string_lossy().into(),
             media_type,
             size,

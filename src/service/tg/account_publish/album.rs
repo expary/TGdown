@@ -657,12 +657,16 @@ mod tests {
     #[tokio::test]
     async fn distinct_covers_survive_upload_media_and_missing_part_repair() {
         use tl::enums::DocumentAttribute;
-        let info = Video::parse(&serde_json::json!({
-            "streams":[{"index":0,"codec_type":"video","width":1280,"height":720,
-                "side_data_list":[{"rotation":90}],"codec_name":"h264","pix_fmt":"yuv420p","duration":"2.625"}],
-            "format":{"format_name":"mov,mp4","tags":{"major_brand":"isom"}}
-        })).unwrap();
-        for id in [61, 62] {
+        for (id, codec, tag) in [
+            (61, "h264", "h264"),
+            (62, "hevc", "h265"),
+            (63, "av1", "av1"),
+        ] {
+            let info = Video::parse(&serde_json::json!({
+                "streams":[{"index":0,"codec_type":"video","width":1280,"height":720,
+                    "side_data_list":[{"rotation":90}],"codec_name":codec,"pix_fmt":"yuv420p","duration":"2.625"}],
+                "format":{"format_name":"mov,mp4","tags":{"major_brand":"isom"}}
+            })).unwrap();
             let cover: InputPhoto = tl::types::InputPhoto {
                 id,
                 access_hash: 4,
@@ -690,7 +694,7 @@ mod tests {
             assert_eq!((attrs.w, attrs.h), (720, 1280));
             assert_eq!(attrs.duration, 2.625);
             assert!(attrs.nosound && attrs.supports_streaming && !attrs.round_message);
-            assert_eq!(attrs.video_codec.as_deref(), Some("h264"));
+            assert_eq!(attrs.video_codec.as_deref(), Some(tag));
             let (mut file, original) = test_file(PART_BYTES + 7).await;
             let storage = Storage::missing(&[1]);
             let reference = confirm(&storage, &media, &mut file, &original)

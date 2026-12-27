@@ -32,7 +32,10 @@ pub(crate) struct Video {
     pub mime: &'static str,
     pub extension: &'static str,
     pub streaming: bool,
-    pub(super) compatible: bool,
+    // A strict requirement for a fresh x264 encode, not a playback test.
+    h264_mp4: bool,
+    /// Audio stream ordinals, not container stream indices.
+    pub(super) audio_to_aac: Vec<usize>,
     pub(super) preserve_as_file: bool,
     audio_tracks: usize,
     subtitles: usize,
@@ -246,10 +249,21 @@ impl Video {
             }
             _ => false,
         });
-        let streaming = mime == "video/mp4"
+        let h264_mp4 = mime == "video/mp4"
             && codec == Some("h264")
             && matches!(main["pix_fmt"].as_str(), Some("yuv420p" | "yuvj420p"))
-            && audio.all(|s| s["codec_name"] == "aac");
+            && audio.clone().all(|s| s["codec_name"] == "aac")
+            && ratio(&main["sample_aspect_ratio"]).is_none_or(|v| (v - 1.0).abs() < 0.0001);
+        let audio_to_aac: Vec<_> = audio
+            .enumerate()
+            .filter_map(|(i, stream)| {
+                (!matches!(stream["codec_name"].as_str(), Some("aac" | "mp3" | "opus")))
+                    .then_some(i)
+            })
+            .collect();
+        // These are the codecs recognized by Telegram's documentAttributeVideo.
+        // The container index still has to pass fast_start before advertising streaming.
+        let streaming = mime == "video/mp4" && codec.is_some() && audio_to_aac.is_empty();
         Ok(Self {
             width,
             height,
@@ -258,8 +272,8 @@ impl Video {
             mime,
             extension,
             streaming,
-            compatible: streaming
-                && ratio(&main["sample_aspect_ratio"]).is_none_or(|v| (v - 1.0).abs() < 0.0001),
+            h264_mp4,
+            audio_to_aac,
             preserve_as_file,
             audio_tracks,
             subtitles,
@@ -337,7 +351,7 @@ impl Video {
                 "视频处理后时长明显缩短，已停止发送并保留原件",
             ));
         }
-        if transcode && (!output.compatible || !output.streaming) {
+        if transcode && (!output.h264_mp4 || !output.streaming) {
             return Err(pipeline_error("转码结果不符合 MP4 播放要求，已保留原件"));
         }
         Ok(())

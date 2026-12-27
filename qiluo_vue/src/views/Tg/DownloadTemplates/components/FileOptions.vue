@@ -9,6 +9,7 @@ import {
   ElSwitch
 } from 'element-plus'
 import type { TgTemplateRules } from '@/api/tgdownload'
+import VideoModeSelect from './VideoModeSelect.vue'
 
 const rules = defineModel<TgTemplateRules>({ required: true })
 </script>
@@ -28,15 +29,7 @@ const rules = defineModel<TgTemplateRules>({ required: true })
       <span class="tg-template__hint">按实际格式补全或纠正扩展名，模板中可省略后缀</span>
     </div>
   </div>
-  <div class="tg-template__field">
-    <span>视频处理</span>
-    <ElSelect v-model="rules.video_mode" aria-label="视频处理">
-      <ElOption v-if="rules.publish_mode !== 'none'" label="兼容播放（推荐）" value="compatible" />
-      <ElOption label="保留原视频" value="original" />
-      <ElOption label="重新封装（不转码）" value="remux" />
-      <ElOption label="转码为 MP4" value="transcode" />
-    </ElSelect>
-  </div>
+  <VideoModeSelect v-model="rules" />
   <div v-if="rules.video_mode === 'transcode'" class="tg-template__field">
     <span>视频最大宽度</span>
     <div class="tg-template__inline-fields">

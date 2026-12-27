@@ -293,11 +293,13 @@ async fn real_same_length_video_damage_stops_the_whole_group_before_titles_and_c
         ("album", "original"),
         ("text_reply", "original"),
         ("cover_reply", "original"),
+        ("album", "compatible"),
         ("album", "remux"),
         ("album", "transcode"),
     ] {
         task.rules.publish_mode = mode.into();
         task.rules.video_mode = transform.into();
+        video.source_tg_video = transform == "compatible";
         let mut batch = vec![file_record(&dir, 17, "image"), video.clone()];
         batch[0].caption = "先发标题".into();
         let error = match prepare_media(&task, &batch).await {

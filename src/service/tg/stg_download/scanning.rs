@@ -465,8 +465,9 @@ pub(super) async fn scan_batch(
         ensure_message_peer(peer_id, message.peer_id())?;
         let message_group_id = message.grouped_id();
         let item = (|| {
+            let media = message.media();
             let (file_name, media_type, size, source_media) =
-                match message.media().as_ref().and_then(media_info) {
+                match media.as_ref().and_then(media_info) {
                     Some((name, kind, size, identity)) => (name, kind, size, Some(identity)),
                     None if task.is_some_and(|task| task.rules.publish_mode == "forward")
                         && !message.text().is_empty() =>
@@ -480,6 +481,8 @@ pub(super) async fn scan_batch(
                     || (forwarding && task_chat::message_protected(&message.raw)),
                 message_id: message.id(),
                 source_media,
+                source_tg_video: media_type == "video"
+                    && media.as_ref().is_some_and(super::source::telegram_video),
                 file_name,
                 media_type,
                 size,

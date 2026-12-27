@@ -362,6 +362,7 @@ fn template_filters_media_types_and_caption_keywords() {
         direct_forward_restricted: false,
         message_id: 1,
         source_media: None,
+        source_tg_video: false,
         file_name: "clip.mp4".into(),
         media_type: media_type.into(),
         size: None,

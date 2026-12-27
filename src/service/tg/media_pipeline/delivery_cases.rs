@@ -211,7 +211,11 @@ async fn real_video_display_rotation_survives_preview_transcode_and_bot_album() 
     task.rules.video_width = 180;
     let output = dir.0.join("transcode.mp4");
     let preview = dir.0.join("preview.mp4");
-    process_video(1, &rotated, &output, &task, "transcode", Some(8))
+    VideoJob::plan(&rotated, &task.rules, false, 1)
+        .await
+        .unwrap()
+        .unwrap()
+        .run(1, &rotated, &output, &task.rules, Some(8))
         .await
         .unwrap();
     create_preview_video(1, &rotated, &preview, 1)
@@ -653,7 +657,11 @@ async fn real_embedded_artwork_never_becomes_a_video_track_and_survives_transcod
     task.rules.video_mode = "transcode".into();
     task.rules.video_width = 160;
     let target = dir.0.join("transcoded.mp4");
-    process_video(1, &muxed, &target, &task, "transcode", Some(8))
+    VideoJob::plan(&muxed, &task.rules, false, 1)
+        .await
+        .unwrap()
+        .unwrap()
+        .run(1, &muxed, &target, &task.rules, Some(8))
         .await
         .unwrap();
     for (file, w, h) in [(&muxed, 320, 240), (&target, 160, 120)] {

@@ -31,6 +31,22 @@ pub(super) fn ensure_message_peer(requested: PeerId, actual: PeerId) -> Result<(
     )))
 }
 
+/// Playback does not require the optional streaming flag. A video MIME type
+/// on its own does not distinguish a video post from a document or animation.
+pub(super) fn telegram_video(media: &Media) -> bool {
+    use grammers_tl_types::enums::{Document, DocumentAttribute};
+    let Media::Document(media) = media else {
+        return false;
+    };
+    let Some(Document::Document(doc)) = &media.raw.document else {
+        return false;
+    };
+    !media.is_animated()
+        && (media.raw.video || doc.attributes.iter().any(|attr| {
+            matches!(attr, DocumentAttribute::Video(v) if v.w > 0 && v.h > 0 && v.duration > 0.0)
+        }))
+}
+
 pub(super) fn media_info(media: &Media) -> Option<(String, String, Option<u64>, TgMediaIdentity)> {
     match media {
         Media::Photo(photo) if photo.raw.photo.is_some() => Some((

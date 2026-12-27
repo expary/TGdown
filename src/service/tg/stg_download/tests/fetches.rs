@@ -561,3 +561,87 @@ fn exercise_overlapping_history(n: usize) {
     assert_eq!(s.records[n - 1].status, "downloaded");
     assert_eq!(s.records[0].size, Some(42));
 }
+
+#[test]
+fn telegram_video_hint_survives_queueing_cache_hits_and_restoration() {
+    use crate::service::tg::test_fixtures::media_item;
+    use grammers_client::media::Media;
+    use grammers_tl_types as tl;
+    let video = tl::types::DocumentAttributeVideo {
+        round_message: false,
+        supports_streaming: false,
+        nosound: false,
+        duration: 3.0,
+        w: 240,
+        h: 160,
+        preload_prefix_size: None,
+        video_start_ts: None,
+        video_codec: None,
+    };
+    let source = |video, attributes| {
+        let doc = tl::types::Document {
+            id: 121,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 0,
+            mime_type: "video/mp4".into(),
+            size: 22,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 1,
+            attributes,
+        };
+        Media::from_raw(
+            tl::types::MessageMediaDocument {
+                nopremium: false,
+                spoiler: false,
+                video,
+                round: false,
+                voice: false,
+                document: Some(doc.into()),
+                alt_documents: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            }
+            .into(),
+        )
+        .unwrap()
+    };
+    assert!(!source::telegram_video(&source(false, vec![])));
+    assert!(source::telegram_video(&source(true, vec![])));
+    assert!(!source::telegram_video(&source(
+        true,
+        vec![tl::enums::DocumentAttribute::Animated]
+    )));
+    let post = source(false, vec![video.into()]);
+    let mut item = media_item(16, "");
+    item.source_tg_video = source::telegram_video(&post);
+    item.source_media = Some(TgMediaIdentity::Document(121));
+    let mut state = running_state();
+    records::stage_page(&mut state, vec![item], Some(16), false, None).unwrap();
+    let before = state.records[0].clone();
+    assert!(before.source_tg_video);
+    records::end_download(
+        &mut state,
+        0,
+        &before,
+        records::DownloadOutcome::Cached {
+            path: "cache.mp4".into(),
+            size: 22,
+        },
+    )
+    .unwrap();
+    let mut snapshot = serde_json::to_value(&state.records[0]).unwrap();
+    assert!(
+        serde_json::from_value::<TgDownloadRecord>(snapshot.clone())
+            .unwrap()
+            .source_tg_video
+    );
+    snapshot.as_object_mut().unwrap().remove("source_tg_video");
+    assert!(
+        !serde_json::from_value::<TgDownloadRecord>(snapshot)
+            .unwrap()
+            .source_tg_video
+    );
+}

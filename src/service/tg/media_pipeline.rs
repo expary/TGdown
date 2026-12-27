@@ -36,6 +36,8 @@ use media_files::document_mime as attachment_mime;
 mod photo;
 pub(super) mod video;
 use video::Video;
+mod video_processing;
+use video_processing::VideoJob;
 
 const CLOUD_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const LOCAL_UPLOAD_LIMIT: u64 = 2_000 * 1024 * 1024;
@@ -542,125 +544,6 @@ fn ffmpeg_seek(source: &Path, seek: f64) -> Command {
     ffmpeg_input(source, seek, workers.tg_ffmpeg_threads, nice)
 }
 
-fn main_video_rate_control(command: &mut Command, crf: u8, lookahead: Option<u8>) {
-    command.arg("-crf:v:0").arg(crf.min(51).to_string());
-    if let Some(frames) = lookahead {
-        command.arg("-rc-lookahead:v:0").arg(frames.to_string());
-    }
-}
-
-async fn process_video(
-    message_id: i32,
-    source: &Path,
-    destination: &Path,
-    task: &TgDownloadTask,
-    mode: &str,
-    lookahead: Option<u8>,
-) -> Result<()> {
-    if mode == "original" {
-        tokio::fs::copy(source, destination).await?;
-        return Ok(());
-    }
-    if !matches!(mode, "remux" | "transcode") {
-        return Err(pipeline_error("视频处理方式不受支持"));
-    }
-    let scope = transfer::processing(
-        message_id,
-        if mode == "remux" {
-            Phase::Remuxing
-        } else {
-            Phase::Transcoding
-        },
-    );
-    let info = Video::probe(source).await?;
-    let mut command = ffmpeg(source);
-    command.args(["-xerror", "-abort_on", "empty_output_stream"]);
-    if mode == "remux" {
-        // A packet copy does not decode frames, so check the input separately.
-        integrity::decode_streams(source, true).await?;
-        command.args(["-map", "0", "-c", "copy"]);
-        if destination
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mpg"))
-        {
-            // The MPEG-PS muxer reports non-fatal buffer size diagnostics at
-            // error level. Check the decoded input and the actual remux instead.
-            command.args(["-loglevel", "fatal"]);
-        }
-    } else {
-        command.args([
-            "-map",
-            &info.mapping(),
-            "-map",
-            "0:a?",
-            "-map",
-            "0:s?",
-            "-c:s",
-            "mov_text",
-            "-fps_mode:v:0",
-            "passthrough",
-            "-c:v:0",
-            "libx264",
-            "-preset:v:0",
-            "medium",
-        ]);
-        main_video_rate_control(&mut command, task.rules.video_crf, lookahead);
-        command.args([
-            "-filter:v:0",
-            &info.encode_filter(task.rules.video_width),
-            "-c:a",
-            "aac",
-        ]);
-        // Keep a compatible attached JPEG/PNG as artwork, never as the
-        // playback track or as a second album item.
-        if let Some(mapping) = info.artwork_mapping() {
-            command.args([
-                "-map",
-                &mapping,
-                "-c:v:1",
-                "copy",
-                "-disposition:v:1",
-                "attached_pic",
-            ]);
-        }
-    }
-    if destination
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-    {
-        command.args(["-movflags", "+faststart"]);
-    }
-    let output = local::encode(
-        command.arg(destination),
-        scope.as_ref(),
-        Some(info.duration),
-    )
-    .await
-    .map_err(|error| pipeline_error(format!("无法启动 ffmpeg，视频原件已保留: {error}")))?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        // The owner of the temporary output handles cleanup on every exit.
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(pipeline_error(format!(
-            "ffmpeg 视频处理失败，视频原件已保留: {}",
-            if detail.is_empty() {
-                "请查看处理日志"
-            } else {
-                detail.as_str()
-            }
-        )));
-    }
-    let _stage = transfer::processing(message_id, Phase::Probing);
-    info.check_output(&Video::probe(destination).await?, mode == "transcode")?;
-    if mode == "remux"
-        && destination
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mpg"))
-    {
-        integrity::decode_streams(destination, true).await?;
-    }
-    Ok(())
-}
-
 fn calculate_checksum(path: &Path, algorithm: &str) -> Result<Option<String>> {
     if algorithm == "none" {
         return Ok(None);
@@ -767,7 +650,7 @@ async fn prepare_item(
     };
     let mut extension = original_ext.as_deref();
     let mut image = None;
-    let mut video_mode = "original";
+    let mut video_job = None;
     let publishing = !matches!(rules.publish_mode.as_str(), "none" | "forward");
     if record.media_type == "image" {
         let as_photo = publishing && rules.image_send_mode == "photo";
@@ -797,35 +680,14 @@ async fn prepare_item(
             }
         }
     } else if record.media_type == "video" {
-        video_mode = match rules.video_mode.as_str() {
-            "compatible" if publishing && rules.video_send_mode == "video" => {
-                let _stage = transfer::processing(record.message_id, Phase::Probing);
-                let info = Video::probe(&source).await?;
-                if info.preserve_as_file {
-                    "original"
-                } else if !info.compatible {
-                    "transcode"
-                } else if !info.streaming {
-                    "remux"
-                } else {
-                    "original"
-                }
-            }
-            "compatible" => "original",
-            mode => mode,
-        };
-        if video_mode == "transcode" {
-            extension = Some("mp4");
-        } else if video_mode == "remux" {
-            extension = if needs_remux_suffix(&name) {
-                Some(Video::probe(&source).await?.extension)
-            } else {
-                None
-            };
+        video_job =
+            VideoJob::plan(&source, rules, record.source_tg_video, record.message_id).await?;
+        if let Some(job) = &video_job {
+            extension = job.extension(&name);
         }
     }
-    let video = video_mode != "original";
-    let file_name = media_output_name(name, extension, video_mode == "remux", rules);
+    let manual_remux = video_job.as_ref().is_some_and(VideoJob::manual_remux);
+    let file_name = media_output_name(name, extension, manual_remux, rules);
     let convert = image.is_some();
     let destination = processed_file_path(task.task_id, record, &file_name);
     let checksum_algorithm = checksum_algorithm(rules);
@@ -835,14 +697,14 @@ async fn prepare_item(
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let video = video_job.is_some();
         let temporary = PendingCopy::new(&destination, video)?;
-        if video {
-            process_video(
+        if let Some(job) = video_job {
+            job.run(
                 message_id,
                 &source,
                 &temporary.0,
-                task,
-                video_mode,
+                rules,
                 crate::config::APPCOFIG.workers.tg_x264_lookahead,
             )
             .await?;
@@ -2441,23 +2303,6 @@ mod tests {
     };
 
     #[test]
-    fn lookahead_is_specific_to_the_main_video_stream_and_keeps_the_old_default() {
-        for frames in [None, Some(0), Some(8)] {
-            let mut command = super::Command::new("ffmpeg");
-            super::main_video_rate_control(&mut command, 23, frames);
-            let mut args = command.as_std().get_args();
-            assert!(args.by_ref().take(2).eq(["-crf:v:0", "23"]));
-            if let Some(n) = frames {
-                assert!(args
-                    .by_ref()
-                    .take(2)
-                    .eq(["-rc-lookahead:v:0", &n.to_string()]));
-            }
-            assert!(args.next().is_none());
-        }
-    }
-
-    #[test]
     fn optional_nice_preserves_ffmpeg_arguments_and_handles_missing_utility() {
         use std::{num::NonZeroU8, path::Path};
         let source = Path::new("folder with spaces/视频.mp4");
@@ -2550,6 +2395,7 @@ mod delivery_tests {
 
     include!("media_pipeline/delivery_cases.rs");
     include!("media_pipeline/tests/attachments.rs");
+    include!("media_pipeline/tests/playback.rs");
     include!("media_pipeline/bot_upload_cases.rs");
     include!("media_pipeline/caption_cases.rs");
 
