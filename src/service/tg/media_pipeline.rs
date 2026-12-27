@@ -182,7 +182,8 @@ pub(super) fn valid_local_copy(
     source: &Path,
     check_digest: bool,
 ) -> Result<bool> {
-    let name = rendered_file_name(task, record, batch);
+    let name =
+        media_files::output_file_name(record, source, rendered_file_name(task, record, batch))?;
     let mut converts_image = false;
     let extension = match record.media_type.as_str() {
         "video" if task.rules.video_mode == "transcode" => Some("mp4"),
@@ -703,7 +704,8 @@ async fn prepare_item(
 ) -> Result<PreparedMedia> {
     let rules = &task.rules;
     let source = media_files::verified_source(task, record)?;
-    let name = rendered_file_name(task, record, records);
+    let name =
+        media_files::output_file_name(record, &source, rendered_file_name(task, record, records))?;
     let mut convert = record.media_type == "image" && rules.image_format != "original";
     let extension = if convert {
         if let Some(ext) = photo::animation(&source).await? {
@@ -2056,14 +2058,18 @@ fn forward_media(
                     pipeline_error("相册转发方式不一致，已停止发送，请核对来源消息").into(),
                 );
             }
+            let source = media_files::verified_source(task, record)
+                .map_err(|e| DeliveryFailure::preparing(record.message_id, e))?;
+            let file_name =
+                media_files::output_file_name(record, &source, record.original_file_name.clone())
+                    .map_err(|e| DeliveryFailure::preparing(record.message_id, e))?;
             Ok(PreparedMedia {
                 message_id: record.message_id,
                 processed_size: None,
-                processed_path: media_files::verified_source(task, record)
-                    .map_err(|e| DeliveryFailure::preparing(record.message_id, e))?,
+                processed_path: source,
                 source_cover: source_cover(task.task_id, record),
                 video: None,
-                file_name: record.original_file_name.clone(),
+                file_name,
                 media_type: record.media_type.clone(),
                 caption: record.caption.clone(),
                 checksum: None,

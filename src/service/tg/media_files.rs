@@ -59,6 +59,104 @@ pub(super) fn safe_name(name: &str) -> String {
     }
 }
 
+const STICKERS: [(&str, &str); 3] = [
+    ("webp", "image/webp"),
+    ("webm", "video/webm"),
+    ("tgs", "application/x-tgsticker"),
+];
+
+fn sticker_suffix(name: &str) -> Option<&'static str> {
+    let suffix = Path::new(name).extension()?.to_str()?;
+    STICKERS
+        .iter()
+        .find(|(ext, _)| suffix.eq_ignore_ascii_case(ext))
+        .map(|(ext, _)| *ext)
+}
+
+fn sticker_suffix_name(name: String, ext: &str) -> String {
+    if Path::new(&name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    {
+        return bounded_file_name(name);
+    }
+    let base = if sticker_suffix(&name).is_some() || name.ends_with(".bin") {
+        name.rsplit_once('.').map(|(base, _)| base).unwrap_or(&name)
+    } else {
+        &name
+    };
+    bounded_file_name(format!("{base}.{ext}"))
+}
+
+pub(super) fn sticker_name(name: Option<&str>, mime: Option<&str>) -> String {
+    let name = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.chars().all(|c| c == '.'))
+        .map(safe_name);
+    let mime = mime
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    match STICKERS
+        .iter()
+        .find(|(_, ty)| mime.eq_ignore_ascii_case(ty))
+    {
+        Some((ext, _)) => sticker_suffix_name(name.unwrap_or_else(|| "sticker".into()), ext),
+        None => name.unwrap_or_else(|| "sticker.bin".into()),
+    }
+}
+
+// Historical snapshots used sticker.webp for every sticker. Keep the frozen
+// source path as-is but repair the copy/upload name using a bounded header read.
+pub(super) fn output_file_name(
+    record: &TgDownloadRecord,
+    source: &Path,
+    name: String,
+) -> Result<String> {
+    if record.media_type != "sticker" {
+        return Ok(name);
+    }
+    use std::io::Read;
+    let mut header = [0; 12];
+    let mut file = std::fs::File::open(source)?;
+    let mut read = 0;
+    while read < header.len() {
+        let n = file.read(&mut header[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    let ext = if header.starts_with(b"RIFF") && &header[8..] == b"WEBP" {
+        Some("webp")
+    } else if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        Some("webm")
+    } else if header.starts_with(&[0x1f, 0x8b, 8]) {
+        Some("tgs")
+    } else if record.original_file_name == "sticker.webp" {
+        Some("bin")
+    } else {
+        sticker_suffix(&record.original_file_name)
+    };
+    Ok(match ext {
+        Some(ext) => sticker_suffix_name(name, ext),
+        None => name,
+    })
+}
+
+pub(super) fn document_mime(name: &str) -> &'static str {
+    if let Some(ext) = sticker_suffix(name) {
+        if let Some((_, mime)) = STICKERS.iter().find(|(e, _)| *e == ext) {
+            return mime;
+        }
+    }
+    mime_guess::from_path(name)
+        .first_raw()
+        .unwrap_or("application/octet-stream")
+}
+
 pub(super) fn source_directory(account_id: i64, peer_id: i64, owner: Option<i64>) -> PathBuf {
     let dir = PathBuf::from("data/tg_downloads")
         .join(format!("{account_id}"))

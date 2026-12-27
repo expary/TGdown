@@ -205,3 +205,50 @@ async fn bot_upload_waits_for_single_and_album_receipts_then_releases_every_scop
         }
     }
 }
+
+#[tokio::test]
+async fn sticker_upload_preserves_bytes_and_repairs_legacy_webp_names() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "individual".into();
+    for (ext, mime, bytes) in [
+        ("webp", "image/webp", &b"RIFF0000WEBPsample"[..]),
+        ("webm", "video/webm", &b"\x1a\x45\xdf\xa3webm-data"[..]),
+        (
+            "tgs",
+            "application/x-tgsticker",
+            &b"\x1f\x8b\x08sticker"[..],
+        ),
+        ("bin", "application/octet-stream", &b"unknown"[..]),
+    ] {
+        for legacy in [false, true] {
+            let mut record = file_record(&dir, 41, "sticker");
+            record.original_file_name = if legacy {
+                "sticker.webp".into()
+            } else {
+                format!("example.{ext}")
+            };
+            std::fs::write(record.local_path.as_ref().unwrap(), bytes).unwrap();
+            let mut batch = vec![record];
+            let prepared = prepare_media(&task, &batch).await.unwrap();
+            let expected = format!("{}.{ext}", if legacy { "sticker" } else { "example" });
+            assert_eq!(prepared[0].file_name, expected);
+            assert_eq!(std::fs::read(&prepared[0].processed_path).unwrap(), bytes);
+            let (publisher, requests, server) = mock_publisher(vec![reply(72)]).await;
+            publish_prepared(
+                &task,
+                &publisher,
+                &mut batch,
+                &prepared,
+                &Checkpoints::default(),
+            )
+            .await
+            .unwrap();
+            let log = requests.lock().unwrap();
+            assert_eq!(log[0].0, "sendDocument");
+            assert!(log[0].1.contains(&format!("filename=\"{expected}\"")));
+            assert!(log[0].1.contains(&format!("Content-Type: {mime}")));
+            server.abort();
+        }
+    }
+}

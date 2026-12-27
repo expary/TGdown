@@ -433,3 +433,69 @@ fn deduplication_requires_a_regular_complete_file() {
     std::fs::remove_file(&path).unwrap();
     assert!(!file_complete(&path, Some(3)));
 }
+
+#[test]
+fn sticker_documents_keep_their_mime_and_filter_class() {
+    use grammers_client::media::Media;
+    use grammers_tl_types as tl;
+    for (mime, expected) in [
+        ("image/webp", "webp"),
+        ("video/webm", "webm"),
+        ("application/x-tgsticker", "tgs"),
+        ("application/octet-stream", "bin"),
+    ] {
+        for named in [true, false] {
+            let mut attributes = vec![tl::types::DocumentAttributeSticker {
+                mask: false,
+                alt: String::new(),
+                stickerset: tl::enums::InputStickerSet::Empty,
+                mask_coords: None,
+            }
+            .into()];
+            if named {
+                attributes.push(
+                    tl::types::DocumentAttributeFilename {
+                        file_name: format!("example.{expected}"),
+                    }
+                    .into(),
+                );
+            }
+            let doc = tl::types::Document {
+                id: 121,
+                access_hash: 0,
+                file_reference: vec![],
+                date: 0,
+                mime_type: mime.into(),
+                size: 22,
+                thumbs: None,
+                video_thumbs: None,
+                dc_id: 1,
+                attributes,
+            };
+            let media = Media::from_raw(
+                tl::types::MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: false,
+                    round: false,
+                    voice: false,
+                    document: Some(doc.into()),
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                }
+                .into(),
+            )
+            .unwrap();
+            let (name, kind, len, id) = source::media_info(&media).unwrap();
+            assert_eq!(kind, "sticker");
+            assert_eq!(
+                name,
+                format!("{}.{expected}", if named { "example" } else { "sticker" })
+            );
+            assert_eq!(len, Some(22));
+            assert_eq!(id, TgMediaIdentity::Document(121));
+        }
+    }
+}

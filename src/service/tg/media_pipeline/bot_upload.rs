@@ -48,8 +48,7 @@ impl BotUpload {
             .video
             .as_ref()
             .map(|v| v.mime)
-            .or_else(|| mime_guess::from_path(&item.file_name).first_raw())
-            .unwrap_or("application/octet-stream");
+            .unwrap_or_else(|| super::media_files::document_mime(&item.file_name));
         let file = tokio::fs::File::open(&item.processed_path).await?;
         let size = file.metadata().await?.len();
         // Repeat on the actual open file in case the path changed since preflight.

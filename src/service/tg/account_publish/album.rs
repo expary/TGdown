@@ -128,10 +128,7 @@ async fn upload_posters(
 fn document(file: InputFile, name: &str) -> InputMedia {
     let file_name = if name.is_empty() { "a" } else { name }.to_owned();
     tl::types::InputMediaUploadedDocument {
-        mime_type: mime_guess::from_path(&file_name)
-            .first_or_octet_stream()
-            .essence_str()
-            .to_owned(),
+        mime_type: crate::service::tg::media_files::document_mime(&file_name).to_owned(),
         file,
         attributes: vec![tl::types::DocumentAttributeFilename { file_name }.into()],
         nosound_video: false,
@@ -604,6 +601,20 @@ mod tests {
             };
             assert_eq!(doc.video_cover, Some(cover));
             assert_eq!(storage.saved.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    fn sticker_uploads_keep_the_document_mime() {
+        for (name, mime) in [
+            ("a.tgs", "application/x-tgsticker"),
+            ("b.webm", "video/webm"),
+            ("c.webp", "image/webp"),
+        ] {
+            let InputMedia::UploadedDocument(data) = document(small(1), name) else {
+                panic!("expected document")
+            };
+            assert_eq!(data.mime_type, mime);
         }
     }
 
