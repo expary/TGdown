@@ -9,6 +9,8 @@ const SIZE: usize = 20;
 struct Mode {
     publish_mode: String,
     preview_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daily_forward_limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -27,6 +29,8 @@ struct Card {
     #[serde(skip_serializing_if = "Option::is_none")]
     template_update: Option<TgTemplateUpdate>,
     rules: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daily: Option<TgDailyQueue>,
     target_chat_id: Option<String>,
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,7 +68,9 @@ impl Card {
                 rules: Mode {
                     publish_mode: t.rules.publish_mode.clone(),
                     preview_enabled: t.rules.preview_enabled,
+                    daily_forward_limit: t.rules.daily_limit(),
                 },
+                daily: super::super::daily::view(t, super::super::daily::today()),
                 status: t.status.clone(),
                 error: t.error.clone(),
                 created_at: t.created_at.clone(),

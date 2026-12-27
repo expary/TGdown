@@ -336,6 +336,7 @@ fn template_filters_media_types_and_caption_keywords() {
         account_name: None,
         template_revision: None,
         template_history: Vec::new(),
+        daily: None,
         template_update: None,
         template_name: Some("videos".into()),
         rules: Default::default(),

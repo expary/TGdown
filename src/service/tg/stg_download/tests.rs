@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod cleanup;
 mod cycles;
+mod daily;
 mod fetches;
 mod forwarding;
 mod receipts;

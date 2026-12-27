@@ -164,6 +164,7 @@ impl DownloadTaskState {
         let mut legacy_batch = false;
         let check_legacy = history_scan.is_none()
             && pending_scan_through.is_none()
+            && super::daily::cursor(&task).is_none()
             && !matches!(task.status.as_str(), "completed" | "monitoring");
         for (position, record) in records.iter().enumerate() {
             if check_legacy && !legacy_batch {
@@ -242,6 +243,7 @@ impl DownloadTaskState {
 
     pub(super) fn task_view(&self) -> TgDownloadTask {
         TgDownloadTask {
+            daily: super::daily::view(&self.task, super::daily::today()),
             template_update: self.template_update(),
             record_version: Some(self.record_version.token.to_string()),
             ..self.task.clone()

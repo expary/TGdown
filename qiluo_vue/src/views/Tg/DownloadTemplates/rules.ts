@@ -1,9 +1,10 @@
 import type { TgTemplateRules } from '@/api/tgdownload'
-import { taskMode } from '../task-mode'
+import { defaultDailyLimit, taskMode } from '../task-mode'
 
 export const defaultRules = (): TgTemplateRules => ({
   version: 1,
   download_mode: 'both',
+  daily_forward_limit: defaultDailyLimit,
   backfill_mode: 'count',
   backfill_date: null,
   group_mode: 'auto',
@@ -59,6 +60,7 @@ const checksumMode = (value?: TgTemplateRules | null): TgTemplateRules['checksum
 export const normalizeRules = (value?: TgTemplateRules | null): TgTemplateRules => ({
   ...defaultRules(),
   ...(value || {}),
+  daily_forward_limit: value?.daily_forward_limit ?? defaultDailyLimit,
   backfill_mode: value?.backfill_mode || 'count',
   backfill_date: value?.backfill_date || null,
   group_mode: value?.group_mode || 'auto',
@@ -93,6 +95,7 @@ export function rulesForSave(draft: TgTemplateRules): TgTemplateRules {
   const backfillMode = draft.download_mode === 'monitor' ? 'count' : draft.backfill_mode
   const common = {
     download_mode: draft.download_mode,
+    daily_forward_limit: mode === 'download' ? undefined : draft.daily_forward_limit,
     backfill_mode: backfillMode,
     backfill_date: backfillMode === 'date' ? draft.backfill_date : null,
     group_mode: draft.group_mode,

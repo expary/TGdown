@@ -3,7 +3,7 @@ import { ElTag } from 'element-plus'
 import type { TgDownloadTemplate } from '@/api/tgdownload'
 import { BaseButton } from '@/components/Button'
 import { Icon } from '@/components/Icon'
-import { modeLabel, rangeLabel } from '../../task-mode'
+import { dailyLimit, modeLabel, rangeLabel } from '../../task-mode'
 
 defineProps<{
   item: TgDownloadTemplate
@@ -31,7 +31,12 @@ defineEmits<{
     <dl class="tg-template-card__rules">
       <div>
         <dt>消息范围</dt>
-        <dd>{{ rangeLabel(item.rules, item.initial_limit) }}</dd>
+        <dd
+          >{{ rangeLabel(item.rules, item.initial_limit)
+          }}<template v-if="dailyLimit(item.rules)">
+            · 每日 {{ dailyLimit(item.rules) }} 条</template
+          ></dd
+        >
       </div>
       <div>
         <dt>媒体类型</dt>

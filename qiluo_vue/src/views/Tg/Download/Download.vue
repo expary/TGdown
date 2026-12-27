@@ -31,7 +31,7 @@ import FileProgress from './components/FileProgress.vue'
 import ProgressMeter from './components/ProgressMeter.vue'
 import TransferProgress from './components/TransferProgress.vue'
 import { useTaskDetail } from './useTaskDetail'
-import { confirmationSummary, modeLabel, rangeLabel, taskMode } from '../task-mode'
+import { confirmationSummary, dailySummary, modeLabel, rangeLabel, taskMode } from '../task-mode'
 import { BaseButton } from '@/components/Button'
 import { GetTgAccountList } from '@/api/tgaccount'
 import type { TgAccountType } from '@/api/tgaccount'
@@ -748,6 +748,7 @@ const deleteTask = async (task: TgDownloadTask) => {
 }
 const taskStatus = (task: TgDownloadTask) => {
   if (task.template_update?.blocked) return '模板待处理'
+  if (task.status === 'pending' && task.daily?.queued) return '已排队'
   if (task.status === 'running') {
     if (task.transfer_progress?.phase === 'downloading') return '下载中'
     if (task.transfer_progress?.phase === 'uploading') return '上传中'
@@ -814,6 +815,7 @@ const fileProgress = computed(() => {
 const recordStatusLabel = (status: string) =>
   ({
     pending: '等待中',
+    queued: '已排队',
     downloading: '下载中',
     downloaded: '已下载',
     forwarded: '已转发',
@@ -1002,6 +1004,7 @@ onUnmounted(() => {
           <span v-if="task.template_update" class="tg-download__template-update" role="status">{{
             task.template_update.message
           }}</span>
+          <span v-if="dailySummary(task)" class="tg-download__daily">{{ dailySummary(task) }}</span>
           <span v-if="task.error" class="tg-download__task-error">{{ task.error }}</span>
           <ProgressMeter
             class="tg-download__list-progress"

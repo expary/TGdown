@@ -350,6 +350,7 @@ export function useTaskDetail() {
   }
   // 转发任务在发送前就会将记录置为 downloaded，只有目标消息 ID 才是成功回执。
   const recordStatus = (row: Partial<TgDownloadRecord>) => {
+    if (row.status === 'queued') return 'queued'
     if (!detailIsForward.value) return row.status ?? 'pending'
     if (hasReceipt(row)) return row.forward_via_upload ? 'uploaded' : 'forwarded'
     if (row.publish_in_progress) return 'unconfirmed'

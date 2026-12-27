@@ -60,6 +60,9 @@ pub struct TgTemplateRules {
     pub bot_api_url: String,
     pub send_interval_secs: u16,
     pub retry_limit: u8,
+    /// Separate from the first history selection. Keep pre-upgrade revisions stable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_forward_limit: Option<u16>,
     pub backfill_mode: String,
     pub backfill_date: Option<String>,
     pub checksum_mode: String,
@@ -116,6 +119,7 @@ impl Default for TgTemplateRules {
             bot_api_url: "https://api.telegram.org".into(),
             send_interval_secs: 1,
             retry_limit: 3,
+            daily_forward_limit: None,
             backfill_mode: "count".into(),
             backfill_date: None,
             checksum_mode: "none".into(),
@@ -128,7 +132,18 @@ impl Default for TgTemplateRules {
 }
 
 impl TgTemplateRules {
+    pub fn daily_limit(&self) -> Option<usize> {
+        (self.publish_mode != "none" || self.preview_enabled)
+            .then(|| usize::from(self.daily_forward_limit.unwrap_or(50)))
+    }
+
     pub fn validate_rules(&self) -> std::result::Result<(), String> {
+        if self
+            .daily_forward_limit
+            .is_some_and(|n| !(1..=10000).contains(&n))
+        {
+            return Err("每日转发数量必须在 1 到 10000 条之间".into());
+        }
         let choices: [(&str, &str, &[&str]); 15] = [
             (
                 "download_mode",

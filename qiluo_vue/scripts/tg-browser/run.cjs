@@ -219,6 +219,43 @@ async function run(origin) {
       assert.equal(details.length,before)
       assert.equal(lists.at(-1).params.selected_task_id,'1')
     })
+    await test('daily sending applies to the entire backlog and remains editable in monitor-only mode', async ({ page, open }) => {
+      const saves = []
+      await page.setViewportSize({ width: 1258, height: 960 })
+      await open('templates', async (url, request) => {
+        if (url.pathname.endsWith('/templates/save')) {
+          saves.push(request.postDataJSON())
+          return { data: {id:'daily'} }
+        }
+      })
+      for (const mode of ['下载后发布','原样转发']) {
+        await page.getByText('新建模板', {exact:true}).click()
+        const dialog = page.getByRole('dialog')
+        await dialog.getByPlaceholder('模板名称').fill('每日发布')
+        const field = dialog.getByRole('spinbutton', { name: '每日转发数量' })
+        assert.equal(await field.count(), 0)
+        await dialog.getByText(mode, {exact:true}).click()
+        assert.equal(await dialog.getByRole('radio', { name:'全部历史' }).isChecked(),true)
+        assert.equal(await field.inputValue(), '50')
+        await field.fill('17')
+        await field.blur()
+        assert.equal(await dialog.getByText(/回溯媒体数量|回溯消息数量/).count(), 0)
+        if (mode === '原样转发') {
+          await dialog.getByText('仅监听新消息', {exact:true}).click()
+          assert.equal(await field.inputValue(),'17')
+          assert.equal(await dialog.getByText('历史回溯').count(),0)
+        } else if (process.env.TG_QA_OUTPUT) {
+          await page.screenshot({ animations: 'disabled',path:path.join(process.env.TG_QA_OUTPUT,'daily.png') })
+        }
+        await dialog.getByRole('button', {name:'保存模板'}).click()
+        await dialog.waitFor({ state:'hidden' })
+        const saved = saves.at(-1)
+        assert.equal(saved.rules.daily_forward_limit,17)
+        assert.equal(saved.initial_limit,50)
+        assert.equal(saved.rules.download_mode,mode === '原样转发' ? 'monitor' : 'both')
+        if (mode !== '原样转发') assert.equal(saved.rules.backfill_mode,'all')
+      }
+    })
     await test('publishing template saves compatibility settings without modifying hashes', async ({
       page,
       open

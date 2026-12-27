@@ -94,6 +94,12 @@ const libraryWarning = computed(() =>
 )
 const mode = computed(() => taskMode(rules.value))
 const isForwardMode = computed(() => mode.value === 'forward')
+// A new publisher can drain the full backlog. Editing or copying an existing
+// template must never silently expand its original history selection.
+let defaultScope = true
+const chooseScope = () => {
+  defaultScope = false
+}
 const groupAlbums = computed({
   get: () => rules.value.group_mode !== 'message',
   set: (enabled: boolean) => {
@@ -111,6 +117,7 @@ let publishDraft:
 const applyPreset = (next: TaskMode) => {
   if (mode.value === next) return
   const current = rules.value
+  if (defaultScope) current.backfill_mode = next === 'download' ? 'count' : 'all'
   if (mode.value === 'publish') {
     const { publish_mode, upload_mode, preview_enabled, cleanup_local_files } = current
     publishDraft = { publish_mode, upload_mode, preview_enabled, cleanup_local_files }
@@ -237,6 +244,7 @@ const saveLibrary = async () => {
   }
 }
 const resetForm = () => {
+  defaultScope = true
   brokenLink.value = undefined
   form.id = undefined
   form.name = ''
@@ -256,6 +264,7 @@ const openCreate = () => {
   dialogVisible.value = true
 }
 const openEdit = (template: TgDownloadTemplate) => {
+  defaultScope = false
   form.id = template.id
   form.name = template.name
   form.remark = template.remark || ''
@@ -283,6 +292,15 @@ const copyTemplate = (template: TgDownloadTemplate) => {
 const editorSnapshot = () => JSON.stringify([form, keywordDraft.value, excludeKeywordDraft.value])
 const saveTemplate = async () => {
   if (!form.name.trim() || saving.value || libraryWarning.value) return
+  const daily = rules.value.daily_forward_limit
+  if (
+    mode.value !== 'download' &&
+    (!daily || !Number.isInteger(daily) || daily < 1 || daily > 10000)
+  ) {
+    activeTab.value = 'scope'
+    ElMessage.error('每日转发数量必须在 1 到 10000 条之间')
+    return
+  }
   addTag(form.caption_keywords, keywordDraft)
   addTag(rules.value.exclude_keywords, excludeKeywordDraft)
   const currentEditor = editorGeneration
@@ -449,7 +467,7 @@ onMounted(() => {
             <template v-else-if="rules.download_mode === 'monitor'"
               >新任务从首次启动时的最新消息开始监听，跳过此前已有的消息。</template
             >
-            <template v-else>新任务先按下方范围处理历史，再持续检查新消息。</template>
+            <template v-else>首次扫描后持续检查新消息，符合条件的消息按顺序入队。</template>
             <template v-if="form.id && rules.download_mode !== 'history'"
               >已完成的关联任务会从上次扫描位置继续，已处理的消息不会重发。</template
             >
@@ -457,27 +475,54 @@ onMounted(() => {
           <template v-if="rules.download_mode !== 'monitor'">
             <div class="tg-template__field">
               <span>历史回溯</span>
-              <ElRadioGroup v-model="rules.backfill_mode">
-                <ElRadio value="count">按数量</ElRadio>
+              <ElRadioGroup v-model="rules.backfill_mode" @change="chooseScope">
+                <ElRadio value="count">最近若干条</ElRadio>
                 <ElRadio value="date">按日期</ElRadio>
                 <ElRadio value="all">全部历史</ElRadio>
               </ElRadioGroup>
             </div>
             <div v-if="usesHistoryCount(rules)" class="tg-template__field">
-              <span>{{ isForwardMode ? '回溯消息数量' : '回溯媒体数量' }}</span>
-              <ElInputNumber
-                v-model="form.initial_limit"
-                :min="1"
-                :max="5000"
-                :precision="0"
-                controls-position="right"
-              />
+              <span>首次仅取最近</span>
+              <div class="tg-template__inline-fields">
+                <ElInputNumber
+                  v-model="form.initial_limit"
+                  aria-label="首次仅取最近"
+                  :min="1"
+                  :max="5000"
+                  :precision="0"
+                  controls-position="right"
+                  @change="chooseScope"
+                />
+                <span>条</span>
+              </div>
             </div>
             <div v-if="rules.backfill_mode === 'date'" class="tg-template__field">
               <span>回溯起始日期</span>
               <ElInput v-model="rules.backfill_date" type="date" />
             </div>
           </template>
+          <div v-if="mode !== 'download'" class="tg-template__field">
+            <span>每日转发数量</span>
+            <div class="tg-template__inline-fields">
+              <ElInputNumber
+                v-model="rules.daily_forward_limit"
+                aria-label="每日转发数量"
+                :min="1"
+                :max="10000"
+                :precision="0"
+                controls-position="right"
+              />
+              <span>条 / 任务</span>
+            </div>
+            <div class="tg-template__hint">
+              每条来源消息计 1 条，服务器时间每天 00:00 重置。{{
+                rules.download_mode === 'history'
+                  ? '未发完的消息次日续发。'
+                  : '达到上限后，新消息仍会入库排队。'
+              }}
+              <template v-if="groupAlbums">相册整组发送，剩余额度不足时顺延。</template>
+            </div>
+          </div>
           <div class="tg-template__field">
             <span>{{ isForwardMode ? '转发顺序' : '下载顺序' }}</span>
             <ElRadioGroup v-model="form.order">

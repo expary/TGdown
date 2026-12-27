@@ -194,7 +194,7 @@ pub(super) fn stage_page(
         scanned_through,
         via_upload,
         before,
-        "2026-01-01T00:00:00Z",
+        &"2026-01-01T00:00:00Z".parse().unwrap(),
     )
 }
 
@@ -204,9 +204,10 @@ pub(super) fn stage_page_at(
     scanned_through: Option<i32>,
     via_upload: bool,
     before: Option<i32>,
-    created_at: &str,
+    now: &chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<Vec<usize>> {
     let old = state.history_scan;
+    let resumed = state.pending_scan_through.is_some();
     let start = state
         .records
         .len()
@@ -229,6 +230,7 @@ pub(super) fn stage_page_at(
         let through =
             scanned_through.ok_or_else(|| Error::Message("扫描结果缺少消息游标".into()))?;
         state.pending_scan_through = Some(through);
+        let created_at = now.to_rfc3339();
         let records = state.record_version.edit(&mut state.records);
         for item in items {
             if state.record_positions.contains_key(&item.message_id) {
@@ -275,7 +277,7 @@ pub(super) fn stage_page_at(
                 status: "pending".into(),
                 error: None,
                 deduplicated: false,
-                created_at: created_at.into(),
+                created_at: created_at.clone(),
             });
         }
     }
@@ -301,6 +303,14 @@ pub(super) fn stage_page_at(
         if state.records.len() > start {
             state.pending_scan_through = Some(page.newest);
         }
+    }
+    if !resumed {
+        if let Some(cursor) = super::daily::cursor(&state.task) {
+            // Filtered messages also advance the intake cursor. Never fetch
+            // them again just because today's allowance has been exhausted.
+            state.pending_scan_through = Some(cursor.max(scanned_through.unwrap_or(cursor)));
+        }
+        super::daily::stage(state, start, now.date_naive())?;
     }
     // Legacy snapshots may contain failed transfers outside the latest scan.
     let mut positions = state

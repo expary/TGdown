@@ -290,6 +290,30 @@ const passed = []
   assert.equal(s.templates.value[0].name, 'current')
   api.GetTgDownloadTemplates = initialLoad
   passed.push('template lists ignore older responses')
+  s.openCreate()
+  s.applyPreset('publish')
+  assert.equal(s.rules.value.backfill_mode, 'all')
+  assert.equal(s.rules.value.daily_forward_limit, 50)
+  s.rules.value.daily_forward_limit = 17
+  for (const mode of ['publish', 'forward', 'download', 'publish']) {
+    s.applyPreset(mode)
+    const saved = rules.rulesForSave(s.rules.value)
+    assert.equal(saved.daily_forward_limit, mode === 'download' ? undefined : 17)
+    assert.equal(saved.backfill_mode, mode === 'download' ? 'count' : 'all')
+  }
+  s.openEdit(original)
+  s.applyPreset('forward')
+  assert.equal(s.rules.value.backfill_mode, 'count')
+  assert.equal(s.form.initial_limit, original.initial_limit)
+  assert.equal(taskMode.dailyLimit({publish_mode: 'album'}), 50)
+  assert.equal(taskMode.dailyLimit({publish_mode: 'none'}), 0)
+  const queued = { status: 'monitoring', rules: { publish_mode: 'forward', daily_forward_limit: 7 }, daily: { used: 6, queued: 9994, next_group: 2 } }
+  assert.match(taskMode.dailySummary(queued), /今日已安排 6 . 7 条 · 排队 9994 条 · 明日续发/)
+  queued.status = 'paused'
+  assert.doesNotMatch(taskMode.dailySummary(queued), /明日续发/)
+  queued.daily.next_group = 8
+  assert.match(taskMode.dailySummary(queued), /相册有 8 条/)
+  passed.push('daily forwarding limits are separate from the initial scope, queue and receipt counts')
   saveDeferred = undefined
   s.openEdit(original)
   Object.assign(s.rules.value, {

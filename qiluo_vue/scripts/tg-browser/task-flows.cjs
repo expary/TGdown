@@ -127,7 +127,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     const scope = page.locator('#pane-scope')
     await scope.getByText('下载顺序', { exact: true }).waitFor()
     assert.equal(await scope.getByRole('radio', { name: '旧到新' }).isChecked(), true)
-    const backfill = scope.locator('.tg-template__field').filter({ hasText: '回溯媒体数量' })
+    const backfill = scope.locator('.tg-template__field').filter({ hasText: '首次仅取最近' })
     assert.equal(await backfill.getByRole('spinbutton').inputValue(), '20')
     await page.getByRole('tab', { name: '发布设置' }).click()
     const field = (label) =>

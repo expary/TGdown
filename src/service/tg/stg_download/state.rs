@@ -1,5 +1,6 @@
 //! Task eligibility, pause requests, recovery guards and cursor transitions.
 
+use super::daily;
 use super::records::{needs_batch, transfer_pending};
 use super::registry::DownloadTaskState;
 use super::source::check_monitor_destinations;
@@ -63,9 +64,16 @@ pub(super) fn admit(state: &mut DownloadTaskState) -> Option<Cycle> {
     if !can_start(state) {
         return None;
     }
-    let seed_monitor_cursor = state.pending_scan_through.is_none()
-        && needs_monitor_seed(&state.task, state.last_scanned_message_id);
-    let after_message_id = state.last_scanned_message_id.filter(|_| state.task.monitor);
+    let intake = daily::cursor(&state.task);
+    let cursor = intake.or(state.last_scanned_message_id);
+    let seed_monitor_cursor =
+        state.pending_scan_through.is_none() && needs_monitor_seed(&state.task, cursor);
+    let after_message_id = cursor.filter(|_| state.task.monitor);
+    // Drain a ready inbox without rescanning history or depending on a new
+    // message. With no room left, monitors still poll beyond the intake cursor.
+    let resume = state
+        .pending_scan_through
+        .or_else(|| intake.filter(|_| daily::ready(&state.task, daily::today())));
     let was_monitoring = after_message_id.is_some() && state.task.status == "monitoring";
     state.running = true;
     state.task.status = "running".into();
@@ -73,7 +81,7 @@ pub(super) fn admit(state: &mut DownloadTaskState) -> Option<Cycle> {
     Some(Cycle {
         cancel: state.download_cancel.clone(),
         task: state.task.clone(),
-        pending_scan_through: state.pending_scan_through,
+        pending_scan_through: resume,
         history_scan: state.history_scan,
         after_message_id,
         seed_monitor_cursor,
@@ -120,6 +128,7 @@ pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result
     }
     if !pause {
         check_monitor_destinations(&state.task)?;
+        daily::validate(&state.task, &state.records, state.pending_scan_through)?;
         state
             .receipt_index
             .as_ref()
@@ -138,6 +147,7 @@ pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result
         (false, _)
             if !state.task.monitor
                 && state.last_scanned_message_id.is_some()
+                && daily::cursor(&state.task).is_none()
                 && !state.batch_in_progress()
                 && state.task.template_revision.is_some() =>
         {
@@ -155,6 +165,7 @@ pub(super) fn finish_idle_monitor(state: &mut DownloadTaskState) -> bool {
     if !state.running
         || state.pause_requested
         || state.pending_scan_through.is_some()
+        || daily::ready(&state.task, daily::today())
         || state.task.status != "running"
         || state
             .records
@@ -174,6 +185,10 @@ pub(super) fn can_start(state: &DownloadTaskState) -> bool {
         && !state.pause_requested
         && state.template_error.is_none()
         && (state.pending_template.is_none() || state.batch_in_progress())
+        && (state.task.monitor
+            || state.pending_scan_through.is_some()
+            || daily::cursor(&state.task).is_none()
+            || daily::ready(&state.task, daily::today()))
         && should_schedule_task(&state.task.status, state.task.monitor)
 }
 
@@ -204,17 +219,24 @@ pub(super) fn end_snapshot(
         }
         Ok(cursor) => {
             if !snapshot.pause_requested || seeding {
-                snapshot.last_scanned_message_id = snapshot
-                    .pending_scan_through
-                    .take()
-                    .or(cursor)
-                    .or(snapshot.last_scanned_message_id)
-                    .or(task.monitor.then_some(0));
+                let through = snapshot.pending_scan_through.take().or(cursor);
+                if let Some(queue) = task.daily.as_mut() {
+                    queue.admitted = 0;
+                }
+                // Keep the committed delivery cursor behind undelivered rows.
+                // Intake has its own durable cursor until the queue drains.
+                if daily::cursor(task).is_none() {
+                    snapshot.last_scanned_message_id = through
+                        .or(snapshot.last_scanned_message_id)
+                        .or(task.monitor.then_some(0));
+                }
             }
             task.status = if snapshot.pause_requested {
                 "paused"
             } else if task.monitor {
                 "monitoring"
+            } else if daily::cursor(task).is_some() {
+                "pending"
             } else {
                 "completed"
             }

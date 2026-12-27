@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { TgDownloadTask, TgGroupResources, TgResourceCounts } from '@/api/tgdownload'
 import type { useTaskDetail } from '../useTaskDetail'
-import { taskMode } from '../../task-mode'
+import { dailySummary, taskMode } from '../../task-mode'
 import ProgressMeter from './ProgressMeter.vue'
 import TransferProgress from './TransferProgress.vue'
 
@@ -262,6 +262,7 @@ const remaining = computed(() => {
         </span>
         <span v-if="task.rules?.download_mode === 'monitor'">仅监听新消息</span>
         <span v-else-if="task.monitor">历史与新增消息</span>
+        <span v-if="dailySummary(task)">{{ dailySummary(task) }}</span>
         <template v-if="forward">
           <span
             >已转发 <b>{{ number(confirmed) }}</b></span

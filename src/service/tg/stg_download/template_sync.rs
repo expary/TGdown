@@ -228,6 +228,11 @@ pub(super) fn apply(
         || new.preview_account_id != task.rules.preview_account_id
         || new.preview_target_chat_id != task.rules.preview_target_chat_id
         || new.preview_target_chat_type != task.rules.preview_target_chat_type;
+    if changed_route && super::daily::cursor(task).is_some() {
+        return Err(Error::bad_request(
+            "仍有排队消息，请保留原发布方式、发送身份和预览目标，或另建任务",
+        ));
+    }
     if (new.publish_mode != "none" || new.preview_enabled)
         && new.upload_mode == "bot"
         && task.bot_id.is_none()
@@ -260,14 +265,17 @@ pub(super) fn apply(
     task.media_types = template.media_types.clone();
     task.caption_keywords = template.caption_keywords.clone();
     task.rules = new.clone();
+    super::daily::regroup(task, &snapshot.records);
     task.upload_mode = new.upload_mode.clone();
     source::check_monitor_destinations(task)?;
     if !snapshot.pause_requested
         && !matches!(task.status.as_str(), "paused" | "error")
-        && snapshot.last_scanned_message_id.is_some()
+        && (snapshot.last_scanned_message_id.is_some() || super::daily::cursor(task).is_some())
     {
         task.status = if task.monitor {
             "monitoring"
+        } else if super::daily::cursor(task).is_some() {
+            "pending"
         } else {
             "completed"
         }

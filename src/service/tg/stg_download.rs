@@ -3,6 +3,7 @@
 mod archive;
 mod checkpoint;
 mod commands;
+mod daily;
 mod delivery;
 mod fetch;
 mod forward;

@@ -251,7 +251,9 @@ impl<'a> ScanWindow<'a> {
             after,
             previous,
             date,
-            unlimited,
+            // Publishing an entire channel can span thousands of daily runs.
+            // Persist bounded metadata windows even for an unbounded scope.
+            unlimited: unlimited && !task.is_some_and(|t| t.rules.daily_limit().is_some()),
             backfill_limit,
             requested: if unlimited {
                 usize::MAX

@@ -81,6 +81,13 @@ export interface TgDownloadTask {
   template_id?: string | null
   template_name?: string | null
   template_update?: { message: string; blocked: boolean } | null
+  daily?: {
+    day: string
+    used: number
+    queued: number
+    next_group: number
+    admitted: number
+  } | null
   rules?: TgTemplateRules | null
   media_types?: string[]
   caption_keywords?: string[]
@@ -102,7 +109,7 @@ export interface TgDownloadTask {
 }
 
 export type TgDownloadRecordStatus =
-  'pending' | 'downloading' | 'downloaded' | 'skipped' | 'failed' | string
+  'queued' | 'pending' | 'downloading' | 'downloaded' | 'skipped' | 'failed' | string
 
 export interface TgDownloadRecord {
   record_id?: number
@@ -247,6 +254,7 @@ export interface TgTemplateRules {
   version: 1
   download_mode: 'history' | 'monitor' | 'both'
   backfill_mode?: 'count' | 'all' | 'date'
+  daily_forward_limit?: number
   backfill_date?: string | null
   group_mode: 'auto' | 'album' | 'message'
   keyword_scope: 'group' | 'message'

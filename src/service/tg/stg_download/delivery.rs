@@ -360,7 +360,7 @@ pub(super) fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> R
     for record in snapshot
         .records
         .iter()
-        .filter(|r| r.message_id > previous && r.message_id <= through)
+        .filter(|r| r.status != "queued" && r.message_id > previous && r.message_id <= through)
     {
         if record.publish_in_progress
             || needs_primary(record, &task.rules)

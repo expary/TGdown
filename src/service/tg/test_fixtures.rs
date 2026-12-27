@@ -58,6 +58,7 @@ pub(super) fn filter_task() -> TgDownloadTask {
         account_name: None,
         template_revision: None,
         template_history: Vec::new(),
+        daily: None,
         template_update: None,
         template_name: Some("filter-test".into()),
         rules: Default::default(),

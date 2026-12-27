@@ -1,4 +1,4 @@
-import type { TgTemplateRules } from '@/api/tgdownload'
+import type { TgDownloadTask, TgTemplateRules } from '@/api/tgdownload'
 
 export type TaskMode = 'download' | 'publish' | 'forward'
 
@@ -31,6 +31,27 @@ export function usesHistoryCount(rules: Rules) {
   return rules?.download_mode !== 'monitor' && (rules?.backfill_mode ?? 'count') === 'count'
 }
 
+export const defaultDailyLimit = 50
+
+export function dailyLimit(rules: Rules) {
+  return taskMode(rules) === 'download' ? 0 : (rules?.daily_forward_limit ?? defaultDailyLimit)
+}
+
+export function dailySummary(task: TgDownloadTask) {
+  const limit = dailyLimit(task.rules)
+  if (!limit) return ''
+  const { used = 0, queued = 0, next_group = 0 } = task.daily || {}
+  const count = '今日已安排 ' + used + ' / ' + limit + ' 条'
+  if (!queued) return count
+  const line = count + ' · 排队 ' + queued + ' 条'
+  if (next_group > limit)
+    return line + ' · 相册有 ' + next_group + ' 条，请调高每日数量或按单条发送'
+  if (['pending', 'monitoring'].includes(task.status) && next_group > limit - used) {
+    return line + ' · 明日续发'
+  }
+  return line
+}
+
 export function rangeLabel(rules: Rules, limit?: number) {
   if (rules?.download_mode === 'monitor') return '仅监听新消息'
   let history = limit == null ? '历史消息' : `最近 ${limit} 条`
@@ -59,6 +80,7 @@ export function confirmationSummary(rules: Rules) {
         : '，个人账号发送'
   return (
     modeLabel(rules) +
+    (dailyLimit(rules) ? '，每日最多 ' + dailyLimit(rules) + ' 条' : '') +
     sender +
     '，' +
     preview +

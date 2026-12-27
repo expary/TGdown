@@ -126,7 +126,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
         before: Option<i32>,
     ) -> Result<Option<Vec<usize>>> {
         let writer = lock_task(id).await?;
-        let now = chrono::Local::now().to_rfc3339();
+        let now = chrono::Local::now().fixed_offset();
         let Some((positions, snapshot)) = writer
             .update(|state| {
                 if state.pause_requested || !state.running {
@@ -137,7 +137,10 @@ impl<S: SnapshotStore> Checkpoints<S> {
                 if before.is_some() {
                     return Ok(None);
                 }
-                let snapshot = (new_selection || !positions.is_empty())
+                // A direct forward has no download positions. Even when all
+                // records came from yesterday's inbox, persist its reservation.
+                let admitted = state.task.daily.is_some_and(|q| q.admitted > 0);
+                let snapshot = (new_selection || !positions.is_empty() || admitted)
                     .then(|| state.writable_snapshot())
                     .transpose()?;
                 Ok(Some((positions, snapshot)))
@@ -170,6 +173,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
                 if state.pause_requested || !state.running {
                     return Ok(None);
                 }
+                super::daily::before_send(state, super::daily::today())?;
                 merge_batch(state, batch, ids)?;
                 Ok(Some(state.writable_snapshot()?))
             })

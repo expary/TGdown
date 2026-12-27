@@ -82,6 +82,18 @@ pub struct TgTemplateUpdate {
     pub message: String,
 }
 
+/// The queue is the contiguous tail of the segmented record history. Only
+/// counters and the intake high-water mark live in the header.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TgDailyQueue {
+    pub day: chrono::NaiveDate,
+    pub used: usize,
+    pub queued: usize,
+    pub next_group: usize,
+    pub cursor: Option<i32>,
+    pub admitted: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgDownloadTask {
     /// A current profile projection, never a persisted task setting.
@@ -107,6 +119,8 @@ pub struct TgDownloadTask {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub template_update: Option<TgTemplateUpdate>,
     pub rules: TgTemplateRules,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<TgDailyQueue>,
     #[serde(with = "option_string_or_i64")]
     pub bot_id: Option<i64>,
     pub target_chat_id: Option<String>,

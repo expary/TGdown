@@ -202,6 +202,7 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         account_name: None,
         template_revision: template.as_ref().map(|item| item.revision.clone()),
         template_history: Vec::new(),
+        daily: None,
         template_update: None,
         template_name: template.as_ref().map(|item| item.name.clone()),
         rules,

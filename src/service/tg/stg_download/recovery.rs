@@ -132,12 +132,16 @@ pub(super) fn normalize_snapshot(snapshot: DownloadSnapshot) -> DownloadSnapshot
         }
     }
     restore_status(&mut task, snapshot.pause_requested, &records);
-    if let Err(err) = validate_history_scan(
-        snapshot.history_scan,
-        snapshot.last_scanned_message_id,
-        snapshot.pending_scan_through,
-        &records,
-    ) {
+    if let Err(err) = super::daily::validate(&task, &records, snapshot.pending_scan_through)
+        .and_then(|()| {
+            validate_history_scan(
+                snapshot.history_scan,
+                snapshot.last_scanned_message_id,
+                snapshot.pending_scan_through,
+                &records,
+            )
+        })
+    {
         task.status = "error".into();
         task.error = Some(err.to_string());
     }
