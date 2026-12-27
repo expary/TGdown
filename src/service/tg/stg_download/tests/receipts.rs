@@ -99,6 +99,71 @@ fn scoped_intents_distinguish_unsent_album_parts_from_unknown_final_results() {
     )));
 }
 
+// Exercise the same member attribution, end-of-cycle snapshot and recovery
+// as the worker, using the error produced by the mock album RPCs.
+pub(crate) async fn check_repair_recovery(
+    failure: crate::service::tg::delivery_error::DeliveryFailure,
+    cause: &str,
+) {
+    let databases = &crate::config::APPCOFIG.databases;
+    assert_eq!(databases.len(), 1);
+    assert_eq!(databases[0].uri, "sqlite::memory:");
+    assert!(TgDownloadPersistence::load_all().await.unwrap().is_empty());
+    let mut current = running_state();
+    let id = 290001;
+    current.task.task_id = id;
+    current.task.monitor = false;
+    current.task.rules.publish_mode = "album".into();
+    current.task.target_count = 3;
+    current.task.downloaded_count = 3;
+    current.pending_scan_through = Some(25);
+    let rows = vec![
+        download_record(16, Some(1), "video", vec![501]),
+        download_record(17, Some(1), "video", vec![]),
+        download_record(18, Some(1), "video", vec![]),
+    ];
+    current.records = Arc::new(rows.clone().into());
+    current.record_positions.extend([(16, 0), (17, 1), (18, 2)]);
+    records::merge_batch(&mut current, &rows, &[17, 18]).unwrap();
+    records::record_failure(&mut current, &rows, &failure);
+    let mut saved = state::end_snapshot(current.snapshot(), Err(failure.error), false);
+    if cause == "补读" {
+        // Some old headers have a generic error while the record is specific.
+        saved.task.error = Some("保存任务失败".into());
+    }
+    for round in 1..=2 {
+        TgDownloadPersistence::save_state(&saved).await.unwrap();
+        let restored =
+            recovery::restore_snapshot(TgDownloadPersistence::load_one(id).await.unwrap());
+        assert!(!state::can_start(&restored));
+        assert_eq!(restored.task.status, "error");
+        assert_eq!(restored.last_scanned_message_id, Some(15));
+        assert_eq!(restored.pending_scan_through, Some(25));
+        assert_eq!(restored.records[0], rows[0]);
+        assert_eq!(restored.records[1], rows[1]);
+        assert!(!restored.records[2].publish_in_progress);
+        assert_eq!(restored.records[2].local_path, rows[2].local_path);
+        let message = restored.task.error.as_deref().unwrap();
+        assert!(message.contains("核对"));
+        if cause == "补读" {
+            assert!(message.contains("保存任务失败"));
+        }
+        for detail in [message, restored.records[2].error.as_deref().unwrap()] {
+            assert!(
+                detail.contains("FILE_PART_MISSING") && detail.contains(cause),
+                "{detail}"
+            );
+            assert_eq!(detail.matches("962").count(), 1);
+            assert_eq!(detail.matches("2/2").count(), 1);
+        }
+        if round == 2 {
+            assert_eq!(restored.task.error, saved.task.error);
+        }
+        saved = restored.snapshot();
+    }
+    TgDownloadPersistence::delete_state(id).await.unwrap();
+}
+
 #[test]
 fn version_covers_receipts_previews_and_errors_but_is_not_checkpointed() {
     let mut state = running_state();

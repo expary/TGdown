@@ -58,15 +58,24 @@ pub(super) fn restore_status(
     if sending && (interrupted || pending) {
         // Keep the actionable diagnosis on restore. A missing upload part is
         // not a receipt, and the task must remain stopped until manual review.
-        let part_detail = task
+        // A later checkpoint failure can mask the member error in the task
+        // header. Restore that detail once, retaining the checkpoint error too.
+        let mut missing_part = task
             .error
             .as_deref()
-            .into_iter()
-            .chain(records.iter().filter_map(|record| record.error.as_deref()))
-            .find(|detail| detail.contains("FILE_PART_MISSING"));
-        let missing_part = part_detail.is_some();
-        if task.error.is_none() && missing_part {
-            task.error = part_detail.map(str::to_owned);
+            .is_some_and(|e| e.contains("FILE_PART_MISSING"));
+        if !missing_part {
+            if let Some(detail) = records
+                .iter()
+                .filter_map(|r| r.error.as_deref())
+                .find(|e| e.contains("FILE_PART_MISSING"))
+            {
+                task.error = Some(match task.error.take().filter(|old| !old.is_empty()) {
+                    Some(old) => format!("{old}。{detail}"),
+                    None => detail.to_owned(),
+                });
+                missing_part = true;
+            }
         }
         task.status = "error".into();
         let message = if missing_part {
