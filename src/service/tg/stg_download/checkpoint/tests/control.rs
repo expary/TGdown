@@ -144,6 +144,27 @@ async fn unresolved_creation_reuses_the_first_id_or_releases_a_rejected_request(
 }
 
 #[tokio::test]
+async fn inconsistent_create_readback_cannot_enable_a_second_creation() {
+    let id = -21124;
+    let cp = Checkpoints(Store::default());
+    let mut task = filter_task();
+    task.task_id = id;
+    let expected = DownloadTaskState::new(task.clone()).snapshot();
+    let mut other = expected.clone();
+    other.task.limit += 1;
+    cp.0.save(Write::Create, &other).await.unwrap();
+    cp.0.fail(Write::Create, Fault::Reject);
+    assert!(cp.create(&task).await.is_err());
+    blocked(&cp, id).await;
+    assert!(cp.retry_create(&task).await.is_err());
+    assert_eq!(cp.0.attempts(), [Write::Create, Write::Create]);
+    cp.0.save(Write::Create, &expected).await.unwrap();
+    assert_eq!(cp.retry_create(&task).await.unwrap().unwrap().task_id, id);
+    assert!(runner::ready_ids().await.contains(&id));
+    remove(id).await;
+}
+
+#[tokio::test]
 async fn blocked_pause_resume_and_delete_recheck_disk_before_allowing_new_work() {
     for (index, (pause, fault)) in [
         (Some(true), Fault::LoseReply),
@@ -201,6 +222,41 @@ async fn blocked_pause_resume_and_delete_recheck_disk_before_allowing_new_work()
         );
         remove(id).await;
     }
+}
+
+#[tokio::test]
+async fn delayed_pause_archives_only_after_confirming_the_full_idle_history() {
+    let id = -21123;
+    let cp = Checkpoints(Store::default());
+    let initial = stopped(id, "monitoring");
+    cp.0.save(Write::Create, &initial).await.unwrap();
+    insert(id, DownloadTaskState::from_snapshot(initial.clone())).await;
+    cp.0.fail(Write::Control, Fault::LoseReply);
+    cp.0.disk.lock().unwrap().unreadable = true;
+    assert!(cp.control(id, true).await.is_err());
+    blocked(&cp, id).await;
+    registry::read(id, |s| {
+        assert!(s.archived.is_none());
+        assert_eq!(s.records, initial.records);
+    })
+    .await
+    .unwrap();
+    cp.0.disk.lock().unwrap().unreadable = false;
+    let writes = cp.0.attempts();
+    assert_eq!(cp.control(id, true).await.unwrap().status, "paused");
+    assert_eq!(cp.0.attempts(), writes);
+    registry::read(id, |s| {
+        assert_eq!(s.archived.unwrap().record_count, 65);
+        assert!(s.records.is_empty() && s.pending_control.is_none());
+    })
+    .await
+    .unwrap();
+    assert_eq!(cp.control(id, false).await.unwrap().status, "pending");
+    assert_eq!(
+        registry::task_snapshot(id).await.unwrap().records,
+        initial.records
+    );
+    remove(id).await;
 }
 
 #[tokio::test]
@@ -290,7 +346,8 @@ async fn uncertain_running_pause_keeps_late_receipts_without_reopening_the_batch
     assert!(cancel.is_cancelled());
     let live = registry::task_snapshot(id).await.unwrap();
     assert_eq!(live.task.status, "error");
-    assert!(live.task.error.unwrap().contains("核对"));
+    let reason = live.task.error.unwrap();
+    assert!(reason.contains("核对") && !reason.contains("待核对"));
     assert_eq!(live.records[0].published_message_ids, [501]);
     assert_eq!(live.records[1].published_message_ids, [502]);
     assert_eq!(live.last_scanned_message_id, Some(15));

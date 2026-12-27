@@ -168,7 +168,10 @@ impl<S: SnapshotStore> Checkpoints<S> {
                     // Let the reservation drain, but never overwrite a pause whose
                     // commit is still unknown. Keep even late receipts in memory.
                     let error = Error::conflict(pending.message());
-                    state::stop_after_failed_save(s, &error);
+                    state::stop_after_failed_save(
+                        s,
+                        &Error::conflict("控制操作未能及时确认，本轮进度没有提交。"),
+                    );
                     return Err(error);
                 }
                 s.writable_snapshot()

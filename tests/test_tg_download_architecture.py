@@ -44,6 +44,15 @@ class DownloadBoundaries(unittest.TestCase):
         self.assertEqual(len(errors), 2)
         self.assertTrue(all('queries/checkpoint.rs' in e for e in errors))
 
+    def test_one_line_fixture_does_not_hide_the_following_function(self):
+        self.append('stg_download/queries/extra.rs',
+                    '#[cfg(test)] mod fixture { fn setup() { db.save_state(s); } }\n'
+                    'fn bypass() {\n    db.delete_state(id);\n}')
+        errors = list(check(self.tg))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('delete_state', errors[0])
+        self.assertIn('queries/extra.rs', errors[0])
+
     def test_shared_modules_and_code_after_inline_tests_are_checked(self):
         self.append('media_files/checks/extra.rs', 'use super::stg_download;')
         self.append('media_pipeline/other/delivery_cases.rs', 'use super::stg_download;')

@@ -13,7 +13,9 @@ def production(path):
     # Top-level Rust modules here use rustfmt indentation. Strip only the
     # test block, so a production function below it is still checked.
     source = path.read_text(encoding='utf-8')
-    body = re.sub(r'(?ms)^#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod \w+\s*\{.*?^\}', '', source)
+    body = re.sub(
+        r'(?ms)^#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod \w+\s*\{'
+        r'(?:[^\n]*\}[ \t]*$|.*?^\})', '', source)
     return re.sub(r'(?m)//.*$', '', body)
 
 

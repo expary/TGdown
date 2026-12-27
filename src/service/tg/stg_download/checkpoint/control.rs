@@ -60,7 +60,10 @@ impl<S: SnapshotStore> Checkpoints<S> {
                 let Some(saved) = self.read_back(task).await? else {
                     return Ok(false);
                 };
-                Self::matches_saved(saved, &snapshot).await
+                if !Self::matches_saved(saved, &snapshot).await? {
+                    return Err(Error::conflict("创建结果与原任务不一致，已停止调度"));
+                }
+                Ok(true)
             }
             .await;
             match check {
@@ -209,16 +212,8 @@ impl<S: SnapshotStore> Checkpoints<S> {
                     } else {
                         None
                     };
-                    let change = Arc::unwrap_or_clone(candidate);
-                    writer
-                        .update(|s| {
-                            if let Some(loaded) = restored {
-                                s.hydrate(loaded);
-                            }
-                            state::apply_control(s, change);
-                            Ok(())
-                        })
-                        .await?;
+                    Self::apply_saved(&writer, Arc::unwrap_or_clone(candidate), restored).await?;
+                    return Ok(Some(writer));
                 }
             }
             PendingControl::Delete => (), // Still present, so the delete failed.
@@ -254,8 +249,10 @@ impl<S: SnapshotStore> Checkpoints<S> {
         let writer = lock_task(id).await?;
         let retry = writer
             .update(|s| {
-                Ok(matches!(&s.pending_control,
-            Some(PendingControl::Change(change)) if change.pause_requested == pause))
+                Ok(matches!(
+                    &s.pending_control,
+                    Some(PendingControl::Change(change)) if change.pause_requested == pause
+                ))
             })
             .await?;
         let writer = self
@@ -302,25 +299,37 @@ impl<S: SnapshotStore> Checkpoints<S> {
             let next = state::pause_transition(&restored, false)?;
             // Do not expose the records or admit a worker until resume itself is durable.
             self.save_control(&writer, &next).await?;
-            return writer
-                .update(|s| {
-                    s.hydrate(restored);
-                    Ok(state::apply_control(s, next))
-                })
-                .await;
+            return Self::apply_saved(&writer, next, Some(restored)).await;
         }
         let snapshot = writer.update(|s| state::pause_transition(s, pause)).await?;
         // Do not expose pending or cancel reads on a failed write. In-flight
         // transfers can finish during the save, so merge control fields only.
         self.save_control(&writer, &snapshot).await?;
+        Self::apply_saved(&writer, snapshot, None).await
+    }
+
+    // Direct acknowledgements and delayed read-backs retire the same history.
+    // Publish the result and drop the admission guard in one registry update.
+    async fn apply_saved(
+        writer: &TaskWrite,
+        snapshot: DownloadSnapshot,
+        restored: Option<DownloadTaskState>,
+    ) -> Result<TgDownloadTask> {
         let summary = archive::after_save(&snapshot).await;
-        let (task, retired) = writer
+        let (task, retired, pending) = writer
             .update(|s| {
+                if let Some(loaded) = restored {
+                    s.hydrate(loaded);
+                }
                 let task = state::apply_control(s, snapshot);
-                Ok((task, summary.map(|summary| s.archive(summary))))
+                Ok((
+                    task,
+                    summary.map(|summary| s.archive(summary)),
+                    s.pending_control.take(),
+                ))
             })
             .await?;
-        drop(retired);
+        drop((retired, pending));
         Ok(task)
     }
 }
