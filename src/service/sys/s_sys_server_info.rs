@@ -12,8 +12,10 @@ use std::{convert::Infallible, time::Duration};
 use sysinfo::{Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt as _;
+use tokio_util::sync::CancellationToken;
 
 const SAMPLE_PERIOD: Duration = Duration::from_secs(2);
+static SHUTDOWN: Lazy<CancellationToken> = Lazy::new(CancellationToken::new);
 
 mod trends;
 pub use trends::{start_trends, stop_trends};
@@ -53,23 +55,37 @@ async fn sample(source: Arc<Mutex<Sampler>>) -> String {
 }
 
 pub async fn server_event(Query(query): Query<ServerQuery>) -> Response {
-    // Use the same server-monitor permission for live data and historical data.
-    if query.trends {
-        return trends::events().into_response();
+    monitor_response(query.trends, SHUTDOWN.clone(), SAMPLER.clone())
+}
+
+fn monitor_response(
+    trends: bool,
+    shutdown: CancellationToken,
+    source: Arc<Mutex<Sampler>>,
+) -> Response {
+    if trends {
+        return trends::events(shutdown).into_response();
     }
-    let stream = stream::unfold((), |()| async {
-        let data = sample(Arc::clone(&SAMPLER)).await;
-        Some((Ok::<_, Infallible>(Event::default().data(data)), ()))
+    let stream = stream::unfold((), move |()| {
+        let source = source.clone();
+        async move {
+            let data = sample(source).await;
+            Some((Ok::<_, Infallible>(Event::default().data(data)), ()))
+        }
     })
     .throttle(SAMPLE_PERIOD);
 
-    Sse::new(stream)
-        .keep_alive(
-            axum::response::sse::KeepAlive::new()
-                .interval(Duration::from_secs(2))
-                .text("keep-alive-text"),
-        )
-        .into_response()
+    // Stop outside the throttle and sampler lock so neither can delay HTTP drain.
+    Sse::new(futures::StreamExt::take_until(
+        stream,
+        shutdown.cancelled_owned(),
+    ))
+    .keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(Duration::from_secs(2))
+            .text("keep-alive-text"),
+    )
+    .into_response()
 }
 
 fn get_oper_sys_info(sys: &mut System, networks: &mut Networks) -> SysInfo {
@@ -162,6 +178,86 @@ fn get_oper_sys_info(sys: &mut System, networks: &mut Networks) -> SysInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_pending_sample_and_suppresses_first_frame() {
+        let source = Arc::new(Mutex::new(Sampler::default()));
+        let _held = source.lock().await;
+        let shutdown = CancellationToken::new();
+        let mut frames = monitor_response(false, shutdown.clone(), source.clone())
+            .into_body()
+            .into_data_stream();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), frames.next())
+                .await
+                .is_err()
+        );
+        shutdown.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), frames.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for trends in [true, false] {
+            let mut closed = monitor_response(trends, shutdown.clone(), source.clone())
+                .into_body()
+                .into_data_stream();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), closed.next())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_live_and_trend_clients_do_not_delay_http_shutdown() {
+        let stop = CancellationToken::new();
+        let token = stop.clone();
+        let app = axum::Router::new().route(
+            "/monitor",
+            axum::routing::get(move |Query(query): Query<ServerQuery>| {
+                let shutdown = token.clone();
+                async move { monitor_response(query.trends, shutdown, SAMPLER.clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let signal = stop.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(signal.cancelled_owned())
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let mut clients = Vec::new();
+        for trends in [false, true] {
+            let mut response = client
+                .get(format!("http://{addr}/monitor?trends={trends}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(response.chunk().await.unwrap().is_some());
+            clients.push(response);
+        }
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("an active SSE client blocked shutdown")
+            .unwrap();
+        for mut response in clients {
+            assert!(response.chunk().await.unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn simultaneous_monitors_share_a_sample_and_only_refresh_our_process() {

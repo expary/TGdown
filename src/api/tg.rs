@@ -37,7 +37,7 @@ fn tg_download_routes() -> WebPath {
             "/tasks",
             WebPathType::Get,
             Some("获取 TG 下载任务"),
-            get(stg_download::list_tasks),
+            get(stg_download::task_list),
         )
         .route(
             "/tasks/detail",

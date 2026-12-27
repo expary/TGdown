@@ -32,6 +32,13 @@ const rules = defineModel<TgTemplateRules>({ required: true })
       placeholder="{original_caption}"
     />
   </div>
+  <p v-if="rules.publish_mode === 'album'" class="tg-template__hint">
+    每组相册只显示一次标题，使用组内第一条非空的发布文案。整组没有原文时，可用文案模板指定标题。
+  </p>
+  <p class="tg-template__hint">
+    独立文字最多 4096 字，媒体说明最多 1024
+    字。变量和替换会影响最终长度，超限时会停止发送并提示。回复不重复已发的相同标题。
+  </p>
   <div class="tg-template__field">
     <span>文字替换</span>
     <div>

@@ -206,3 +206,33 @@ test('ring labels use consistent units and ignore invalid or missing capacity', 
     assert.equal(metrics.capacityReading(invalid), null)
   }
 })
+
+
+test('playback snaps both ends to real bucket edges, preserves gaps and raw playback', () => {
+  const base = now - 60 * minute + 1500
+  const minutes = Array.from({ length: 10 }, (_, i) => ({
+    ...bucket(base + (i + 1) * minute, i < 5 ? 10 : 20),
+    received: i < 5 ? 1024 : 2048, sent: i < 5 ? 512 : 1024,
+    peak_cpu: !i ? 100 : i < 5 ? 10 : 20,
+    peak_received: !i ? 8192 : i < 5 ? 1024 : 2048,
+    peak_sent: !i ? 4096 : i < 5 ? 512 : 1024
+  }))
+  const recent = Array.from({ length: 900 }, (_, i) => sample(now - (899 - i) * 2000, 30))
+  const data = createHistory()(frame(now, recent, minutes), true)
+  const first = trendWindow(data, 5, base + 5 * minute)
+  assert.equal(metricSeries(first.data, 'cpu').peak, 100)
+  const snapped = trendWindow(data, 5, base + 5.5 * minute)
+  assert.equal(snapped.start, base + minute)
+  assert.equal(snapped.end, base + 6 * minute)
+  for (const [key, value] of [['cpu', 20], ['received', 2048], ['sent', 1024]]) {
+    assert.equal(snapped.current[key], value)
+    assert.equal(metricSeries(snapped.data, key).peak, value)
+  }
+  const gap = trendWindow(data, 5, base + 11 * minute)
+  assert.equal(gap.current, undefined)
+  assert.equal(gap.data.length, 4)
+  const raw = trendWindow(data, 5, now - 24.5 * minute)
+  assert.equal(raw.raw, true)
+  assert.equal(raw.end, now - 24.5 * minute)
+  assert.equal(raw.current.cpu, 30)
+})

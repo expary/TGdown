@@ -22,6 +22,9 @@ pub struct Model {
     /// 管理员权限明细，逗号分隔
     pub admin_rights: String,
     pub member_count: i32,
+    pub membership: String,
+    pub permission_fresh: i32,
+    pub member_count_state: String,
     pub last_sync_at: Option<DateTime>,
     pub created_at: Option<DateTime>,
     pub updated_at: Option<DateTime>,

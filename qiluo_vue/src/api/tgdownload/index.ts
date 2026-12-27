@@ -41,8 +41,27 @@ export interface TgMediaQuery {
   reverse?: boolean
 }
 
+export interface TgFileProgress {
+  message_id: number
+  primary_upload?: boolean
+  phase:
+    | 'queued'
+    | 'downloading'
+    | 'uploading'
+    | 'transcoding'
+    | 'remuxing'
+    | 'probing'
+    | 'cover'
+    | 'preview'
+    | 'preview_frames'
+    | 'converting'
+    | 'preparing'
+  percent?: number | null
+}
+
 export interface TgTransferProgress {
-  phase: 'queued' | 'downloading' | 'uploading' | 'idle'
+  phase: 'queued' | 'downloading' | 'uploading' | 'processing' | 'idle'
+  files?: TgFileProgress[]
   active_files: number
   transferred_bytes: number
   total_bytes?: number | null
@@ -52,6 +71,7 @@ export interface TgTransferProgress {
 
 export interface TgDownloadTask {
   task_id: string
+  account_name?: string | null
   account_id: string
   peer_id: string
   chat_type: string
@@ -60,6 +80,7 @@ export interface TgDownloadTask {
   monitor: boolean
   template_id?: string | null
   template_name?: string | null
+  template_update?: { message: string; blocked: boolean } | null
   rules?: TgTemplateRules | null
   media_types?: string[]
   caption_keywords?: string[]
@@ -73,6 +94,7 @@ export interface TgDownloadTask {
   target_count?: number
   downloaded_count?: number
   forwarded_count?: number
+  record_version?: string
   deduplicated_count?: number
   current_message_id?: number | null
   current_file_name?: string | null
@@ -137,21 +159,60 @@ export interface TgGroupResources {
   checked_at?: number
 }
 
-export interface TgDownloadTaskDetail {
+export interface TaskDelivery {
+  confirmed: number
+  excluded: number
+  videos: number
+  previews: number
+  failed: number
+  uncertain: number
+  upload: { total: number; downloaded: number; confirmed: number }
+}
+
+export interface TaskRecordPage {
+  page: number
+  total: number
+  matched: number
+  delivery: TaskDelivery
+  albums: { group_id: string; count: number; total_size: number }[]
+  album_page: number
+  album_total: number
+  album_items: number
+  album_sizes: Record<string, number>
+  replies: { message_id: number; reply_to_message_id: number; target_exists: boolean }[]
+  reply_page: number
+  reply_total: number
+  reply_targets: number[]
+}
+
+export interface TgDownloadTaskDetail extends Partial<TaskRecordPage> {
   task: TgDownloadTask
   records: TgDownloadRecord[]
 }
 
-export interface TgDownloadTaskPayload extends TgMediaQuery {
-  monitor: boolean
+export interface TgDownloadTaskPayload extends Pick<
+  TgMediaQuery,
+  'account_id' | 'peer_id' | 'chat_type'
+> {
+  /** Only sent for a task without a template. */
+  monitor?: boolean
   template_id?: string
+  template_revision?: string
   upload_account_id?: string
   bot_id?: string
   target_chat_id?: string
   target_chat_type?: string
 }
 
+export interface InvalidTemplate {
+  id: string
+  name: string
+  reason: string
+}
+
 export interface TgDownloadTemplate {
+  revision: string
+  unavailable_reason?: string
   id: string
   name: string
   remark?: string | null
@@ -166,7 +227,7 @@ export interface TgDownloadTemplate {
 
 export type TgDownloadTemplatePayload = Omit<
   TgDownloadTemplate,
-  'id' | 'created_at' | 'updated_at'
+  'id' | 'created_at' | 'updated_at' | 'revision' | 'unavailable_reason'
 > & { id?: string }
 
 export interface TgCaptionReplacement {
@@ -244,8 +305,58 @@ export const ScanTgMedia = (data: TgMediaQuery) =>
 export const DownloadTgMedia = (data: TgMediaQuery & { message_id: number; file_name?: string }) =>
   request.post<IResponse<TgMediaItem>>({ url: TgDownloadApi.Download, data, timeout: 120000 })
 
-export const GetTgDownloadTasks = () =>
-  request.get<IResponse<{ list: TgDownloadTask[] }>>({ url: TgDownloadApi.Tasks, timeout: 15000 })
+export type DashboardView = 'analysis' | 'workplace'
+type SummaryTask = Pick<
+  TgDownloadTask,
+  | 'task_id'
+  | 'account_id'
+  | 'account_name'
+  | 'peer_id'
+  | 'template_name'
+  | 'created_at'
+  | 'status'
+  | 'target_count'
+  | 'downloaded_count'
+  | 'deduplicated_count'
+  | 'forwarded_count'
+  | 'current_file_name'
+  | 'transfer_progress'
+  | 'rules'
+  | 'target_chat_id'
+> & {
+  publish_mode?: string
+  preview_enabled?: boolean
+  destination?: string | null
+  published_count?: number
+  publish_total?: number
+  preview_count?: number
+  preview_total?: number
+}
+
+export const GetTgTaskSummary = (params: { view: DashboardView; page: number }) =>
+  request.get<
+    IResponse<{
+      list: SummaryTask[]
+      total?: number
+      counts?: Record<string, number>
+      page?: number
+    }>
+  >({
+    url: TgDownloadApi.Tasks,
+    params,
+    timeout: 15000
+  })
+
+export const GetTgDownloadTasks = (params?: {
+  view: 'download'
+  page: number
+  keyword?: string
+  account_ids?: string
+  selected_task_id?: string
+}) =>
+  request.get<
+    IResponse<{ list: TgDownloadTask[]; page?: number; total?: number; selected?: TgDownloadTask }>
+  >({ url: TgDownloadApi.Tasks, params, timeout: 15000 })
 
 export const CreateTgDownloadTask = (data: TgDownloadTaskPayload) =>
   request.post<IResponse<TgDownloadTask>>({ url: TgDownloadApi.CreateTask, data, timeout: 30000 })
@@ -266,7 +377,14 @@ export const GetTgTaskResources = (params: { task_id: string; refresh?: boolean 
     timeout: 12000
   })
 
-export const GetTgDownloadTaskDetail = (params: { task_id: string }) =>
+export const GetTgDownloadTaskDetail = (params: {
+  task_id: string
+  page?: number
+  album_page?: number
+  reply_page?: number
+  grouped_id?: string
+  reply_to_message_id?: number
+}) =>
   request.get<IResponse<TgDownloadTaskDetail>>({
     url: TgDownloadApi.TaskDetail,
     params,
@@ -274,7 +392,7 @@ export const GetTgDownloadTaskDetail = (params: { task_id: string }) =>
   })
 
 export const GetTgDownloadTemplates = () =>
-  request.get<IResponse<{ list: TgDownloadTemplate[] }>>({
+  request.get<IResponse<{ list: TgDownloadTemplate[]; invalid: InvalidTemplate[] }>>({
     url: TgDownloadApi.Templates,
     timeout: 15000
   })

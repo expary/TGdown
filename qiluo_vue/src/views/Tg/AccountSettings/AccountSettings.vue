@@ -4,7 +4,9 @@ import { useRoute } from 'vue-router'
 import { ElSkeleton, ElTabPane, ElTabs } from 'element-plus'
 
 const route = useRoute()
-const activeTab = ref(route.query.tab === 'account' ? 'account' : 'app')
+const activeTab = ref(
+  route.query.tab === 'account' || route.query.tab === 'bot' ? route.query.tab : 'app'
+)
 
 const panels = {
   app: defineAsyncComponent({

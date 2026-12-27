@@ -14,6 +14,9 @@ pub struct GroupQuery {
     pub id: i64,
     #[serde(default)]
     pub refresh: bool,
+    #[serde(default)]
+    pub paged: bool,
+    pub continuation: Option<String>,
 }
 
 /// 单个会话（群组/频道）信息
@@ -150,41 +153,71 @@ pub async fn profile(client: &Client) -> Result<(TelegramIdentity, TgProfile)> {
     Ok((identity, profile))
 }
 
-/// 列出当前账号已加入的群组与频道
-///
-/// 通过 iter_dialogs 遍历对话列表，过滤掉私聊。
-pub async fn list_joined(client: &Client) -> Result<Vec<TgChatItem>> {
-    let (items, _) = list_joined_with_peers(client).await?;
-    Ok(items)
+// A refresh is published only when Telegram reports end-of-list. A page
+// boundary is never evidence that an account has left another chat.
+const DIALOGS_PER_PAGE: usize = 500;
+
+#[derive(Default)]
+pub(super) struct JoinedGroups {
+    pub items: Vec<TgChatItem>,
+    pub peers: HashMap<(i64, String), Peer>,
 }
 
-/// List joined groups and retain the exact peer objects used to build the list.
-/// The peer carries the channel access hash needed by the photo downloader.
-pub async fn list_joined_with_peers(
-    client: &Client,
-) -> Result<(Vec<TgChatItem>, HashMap<(i64, String), Peer>)> {
-    let mut dialogs = client.iter_dialogs();
-    let mut out: Vec<TgChatItem> = Vec::new();
-    let mut peers = HashMap::new();
+trait DialogSource {
+    async fn next_peer(&mut self) -> Result<Option<Peer>>;
+}
 
-    // 最多取 500 个对话，避免长时间阻塞
-    let mut count = 0;
-    while let Some(dialog) = dialogs
-        .next()
-        .await
-        .map_err(|e| Error::Message(format!("{e}")))?
-    {
-        count += 1;
-        if count > 500 {
-            break;
+impl DialogSource for grammers_client::client::DialogIter {
+    async fn next_peer(&mut self) -> Result<Option<Peer>> {
+        self.next()
+            .await
+            .map(|d| d.map(|d| d.peer))
+            .map_err(|e| Error::Message(format!("获取群组列表失败: {e}")))
+    }
+}
+
+impl JoinedGroups {
+    async fn read_page(&mut self, dialogs: &mut impl DialogSource) -> Result<bool> {
+        for _ in 0..DIALOGS_PER_PAGE {
+            let Some(peer) = dialogs.next_peer().await? else {
+                return Ok(true);
+            };
+            if let Some(item) = TgChatItem::from_peer(&peer) {
+                let key = (item.peer_id, item.chat_type.clone());
+                if let std::collections::hash_map::Entry::Vacant(entry) = self.peers.entry(key) {
+                    entry.insert(peer);
+                    self.items.push(item);
+                }
+            }
         }
-        if let Some(item) = TgChatItem::from_peer(&dialog.peer) {
-            peers.insert((item.peer_id, item.chat_type.clone()), dialog.peer.clone());
-            out.push(item);
+        Ok(false)
+    }
+}
+
+pub(super) struct GroupScan {
+    dialogs: grammers_client::client::DialogIter,
+    pub groups: JoinedGroups,
+    pub continuation: String,
+}
+
+impl GroupScan {
+    pub fn new(client: &Client) -> Self {
+        Self {
+            dialogs: client.iter_dialogs(),
+            groups: JoinedGroups::default(),
+            continuation: String::new(),
         }
     }
 
-    Ok((out, peers))
+    pub async fn advance(&mut self) -> Result<bool> {
+        let complete = self.groups.read_page(&mut self.dialogs).await?;
+        // A continuation belongs to this particular account and page. An
+        // out-of-order request must not consume a different refresh's iterator.
+        if !complete {
+            self.continuation = format!("{:032x}", rand::random::<u128>());
+        }
+        Ok(complete)
+    }
 }
 
 pub(super) fn avatar_peer_id(peer_id: i64, chat_type: &str) -> Result<PeerId> {
@@ -252,6 +285,53 @@ mod tests {
     use grammers_session::storages::MemorySession;
     use grammers_tl_types as tl;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn private_dialogs_do_not_truncate_groups_or_publish_partial_refreshes() {
+        use grammers_client::peer::User;
+        let pool = SenderPool::new(Arc::new(MemorySession::default()), 1);
+        let client = Client::new(pool.handle);
+        for private in [499, 500, 501] {
+            let mut groups = JoinedGroups::default();
+            let mut feed = Feed(
+                (1..=private)
+                    .map(|id| {
+                        Peer::User(User::from_raw(
+                            &client,
+                            tl::enums::User::Empty(tl::types::UserEmpty { id }),
+                        ))
+                    })
+                    .chain([42, 42].map(|id| {
+                        Peer::from_raw(&client, tl::enums::Chat::Empty(tl::types::ChatEmpty { id }))
+                    }))
+                    .map(Ok)
+                    .collect(),
+            );
+            assert!(!groups.read_page(&mut feed).await.unwrap());
+            assert_eq!(groups.items.len(), usize::from(private < 500));
+            assert!(groups.read_page(&mut feed).await.unwrap());
+            assert_eq!(groups.items.len(), 1);
+            assert_eq!(groups.peers.len(), 1);
+            assert_eq!(groups.items[0].peer_id, -42);
+        }
+        let mut groups = JoinedGroups::default();
+        assert!(groups
+            .read_page(&mut Feed([Err(Error::Message("offline".into()))].into()))
+            .await
+            .is_err());
+        assert!(groups
+            .read_page(&mut Feed(Default::default()))
+            .await
+            .unwrap());
+        assert!(groups.items.is_empty());
+    }
+
+    struct Feed(std::collections::VecDeque<Result<Peer>>);
+    impl DialogSource for Feed {
+        async fn next_peer(&mut self) -> Result<Option<Peer>> {
+            self.0.pop_front().transpose()
+        }
+    }
 
     fn avatar_query(item: &TgChatItem) -> GroupAvatarQuery {
         let json = serde_json::to_value(item).unwrap();

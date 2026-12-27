@@ -1,5 +1,6 @@
 use super::atg_download_template::TgTemplateRules;
 use crate::model::prelude::*;
+use crate::model::tg::record_history::RecordHistory;
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
@@ -55,6 +56,8 @@ pub struct TgDownloadTaskCreate {
     pub monitor: bool,
     #[serde(default, with = "option_string_or_i64")]
     pub template_id: Option<i64>,
+    #[serde(default)]
+    pub template_revision: Option<String>,
     #[serde(default, with = "option_string_or_i64")]
     pub bot_id: Option<i64>,
     #[serde(default)]
@@ -73,8 +76,17 @@ pub struct TgDownloadTaskId {
     pub task_id: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TgTemplateUpdate {
+    pub blocked: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgDownloadTask {
+    /// A current profile projection, never a persisted task setting.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
     #[serde(with = "i64_to_string")]
     pub task_id: i64,
     #[serde(with = "i64_to_string")]
@@ -88,6 +100,12 @@ pub struct TgDownloadTask {
     #[serde(with = "option_string_or_i64")]
     pub template_id: Option<i64>,
     pub template_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_history: Vec<TgDeliveryWindow>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub template_update: Option<TgTemplateUpdate>,
     pub rules: TgTemplateRules,
     #[serde(with = "option_string_or_i64")]
     pub bot_id: Option<i64>,
@@ -108,17 +126,134 @@ pub struct TgDownloadTask {
     pub current_file_name: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub transfer_progress: Option<TgTransferProgress>,
+    // A view token, never a durable cursor or a JavaScript number.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub record_version: Option<String>,
     pub created_at: String,
+}
+
+/// Only delivery settings that affect interpretation of committed receipts.
+/// Each window ends at a committed scan cursor, in strictly increasing order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TgDeliveryWindow {
+    pub through: i32,
+    pub publish_mode: String,
+    pub preview_enabled: bool,
+    pub preview_target_chat_id: Option<String>,
+}
+
+impl TgDeliveryWindow {
+    pub fn new(rules: &TgTemplateRules, through: i32) -> Self {
+        Self {
+            through,
+            publish_mode: rules.publish_mode.clone(),
+            preview_enabled: rules.preview_enabled,
+            preview_target_chat_id: rules.preview_target_chat_id.clone(),
+        }
+    }
+
+    pub fn find(windows: &[Self], id: i32) -> Option<&Self> {
+        windows.get(windows.partition_point(|window| window.through < id))
+    }
+}
+
+impl TgDownloadTask {
+    pub fn settled(&self, id: i32) -> bool {
+        self.template_history
+            .last()
+            .is_some_and(|window| id <= window.through)
+    }
+
+    pub fn delivery_window(&self, id: i32) -> Option<&TgDeliveryWindow> {
+        TgDeliveryWindow::find(&self.template_history, id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TgFilePhase {
+    Queued,
+    Downloading,
+    Uploading,
+    Transcoding,
+    Remuxing,
+    Probing,
+    Cover,
+    Preview,
+    PreviewFrames,
+    Converting,
+    Preparing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TgFileProgress {
+    pub message_id: i32,
+    pub phase: TgFilePhase,
+    /// Covers, preview clips and screenshots do not advance the main upload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_upload: bool,
+    /// Only available when the active operation has a known denominator.
+    pub percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgTransferProgress {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<TgFileProgress>,
     pub phase: String,
     pub active_files: usize,
     pub transferred_bytes: u64,
     pub total_bytes: Option<u64>,
     pub bytes_per_second: u64,
     pub eta_seconds: Option<u64>,
+}
+
+/// No page arguments preserves the original full-detail API.
+#[derive(Debug, Default, Deserialize, Validate)]
+pub struct TgTaskDetailQuery {
+    #[serde(with = "i64_to_string")]
+    pub task_id: i64,
+    #[validate(range(min = 1))]
+    pub page: Option<usize>,
+    #[validate(range(min = 1))]
+    pub album_page: Option<usize>,
+    #[validate(range(min = 1))]
+    pub reply_page: Option<usize>,
+    pub grouped_id: Option<i64>,
+    pub reply_to_message_id: Option<i32>,
+}
+
+impl TgTaskDetailQuery {
+    pub fn paged(&self) -> bool {
+        self.page.is_some()
+            || self.album_page.is_some()
+            || self.reply_page.is_some()
+            || self.grouped_id.is_some()
+            || self.reply_to_message_id.is_some()
+    }
+}
+
+#[derive(Default, Debug, Deserialize, Validate)]
+pub struct TgTaskListQuery {
+    #[serde(default)]
+    pub view: TaskView,
+    #[validate(range(min = 1))]
+    pub page: Option<usize>,
+    #[validate(length(max = 256))]
+    pub keyword: Option<String>,
+    // Older clients also pass matching account IDs for local aliases.
+    pub account_ids: Option<String>,
+    pub selected_task_id: Option<i64>,
+}
+
+#[derive(Default, Debug, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskView {
+    #[default]
+    Full,
+    Analysis,
+    Workplace,
+    Download,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,17 +287,32 @@ pub struct TgDownloadRecord {
     pub message_id: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_media: Option<TgMediaIdentity>,
+    /// Only an atomic write during this attachment fetch may authorize the
+    /// sidecar. Legacy files and a failed eviction do not prove ownership.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_cover_cached: bool,
     pub file_name: String,
     pub original_file_name: String,
     pub local_path: Option<String>,
     pub processed_path: Option<String>,
+    /// Bytes of the final output, including any checksum marker. Source size is independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processed_size: Option<u64>,
     pub checksum: Option<String>,
     pub checksum_algorithm: Option<String>,
     pub published_message_ids: Vec<i32>,
+    /// Actual sends only. Reply roots referenced by other records aren't deliveries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cover_message_ids: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_frame_message_ids: Vec<i32>,
     #[serde(default)]
     pub publish_root_message_id: Option<i32>,
     #[serde(default)]
     pub cover_published: bool,
+    /// The publisher deliberately sent video without a cover or text root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_cover: bool,
     /// Legacy snapshots associated every non-video with the cover root. Only
     /// an explicit per-image receipt proves that this file was uploaded.
     #[serde(default)]
@@ -194,7 +344,7 @@ pub struct TgDownloadRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgDownloadTaskDetail {
     pub task: TgDownloadTask,
-    pub records: std::sync::Arc<Vec<TgDownloadRecord>>,
+    pub records: std::sync::Arc<RecordHistory>,
 }
 
 #[derive(Debug, Clone, Serialize)]

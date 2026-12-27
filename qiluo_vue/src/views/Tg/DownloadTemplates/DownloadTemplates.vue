@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, toRef, watch } from 'vue'
 import type { Ref } from 'vue'
 import {
+  ElAlert,
   ElCheckbox,
   ElCheckboxGroup,
   ElDialog,
@@ -33,6 +34,7 @@ import {
   SaveTgDownloadTemplate
 } from '@/api/tgdownload'
 import type {
+  InvalidTemplate,
   TgDownloadTemplate,
   TgDownloadTemplatePayload,
   TgKeywordLibrary,
@@ -55,6 +57,8 @@ let librariesGeneration = 0
 const saving = ref(false)
 const deletingId = ref<string | null>(null)
 const templates = ref<TgDownloadTemplate[]>([])
+const invalidTemplates = ref<InvalidTemplate[]>([])
+const brokenLink = ref<{ id: string; reason: string }>()
 const dialogVisible = ref(false)
 const activeTab = ref('scope')
 const keywordDraft = ref('')
@@ -85,6 +89,9 @@ const form = reactive<TgDownloadTemplatePayload & { rules: TgTemplateRules }>({
   rules: defaultRules()
 })
 const rules = toRef(form, 'rules')
+const libraryWarning = computed(() =>
+  brokenLink.value?.id === rules.value.keyword_library_id ? brokenLink.value?.reason : ''
+)
 const mode = computed(() => taskMode(rules.value))
 const isForwardMode = computed(() => mode.value === 'forward')
 const groupAlbums = computed({
@@ -159,6 +166,7 @@ const loadTemplates = async () => {
     const res = await GetTgDownloadTemplates()
     if (!active || generation !== listGeneration) return
     templates.value = res.data?.list || []
+    invalidTemplates.value = res.data?.invalid || []
     loadError.value = ''
   } catch (e: any) {
     if (active && generation === listGeneration) {
@@ -225,6 +233,7 @@ const saveLibrary = async () => {
   }
 }
 const resetForm = () => {
+  brokenLink.value = undefined
   form.id = undefined
   form.name = ''
   form.remark = ''
@@ -251,6 +260,10 @@ const openEdit = (template: TgDownloadTemplate) => {
   form.media_types = [...template.media_types]
   form.caption_keywords = [...template.caption_keywords]
   form.rules = normalizeRules(template.rules)
+  brokenLink.value =
+    template.unavailable_reason && form.rules.keyword_library_id
+      ? { id: form.rules.keyword_library_id, reason: template.unavailable_reason }
+      : undefined
   keywordDraft.value = ''
   excludeKeywordDraft.value = ''
   publishDraft = undefined
@@ -263,14 +276,16 @@ const copyTemplate = (template: TgDownloadTemplate) => {
   form.name = template.name + ' 副本'
   ElMessage.info('已复制模板配置，请确认后保存')
 }
+const editorSnapshot = () => JSON.stringify([form, keywordDraft.value, excludeKeywordDraft.value])
 const saveTemplate = async () => {
-  if (!form.name.trim() || saving.value) return
+  if (!form.name.trim() || saving.value || libraryWarning.value) return
   addTag(form.caption_keywords, keywordDraft)
   addTag(rules.value.exclude_keywords, excludeKeywordDraft)
   const currentEditor = editorGeneration
+  const submitted = editorSnapshot()
   saving.value = true
   try {
-    await SaveTgDownloadTemplate({
+    const saved = await SaveTgDownloadTemplate({
       ...form,
       name: form.name.trim(),
       remark: form.remark?.trim() || undefined,
@@ -280,11 +295,20 @@ const saveTemplate = async () => {
       rules: rulesForSave(rules.value)
     })
     if (!active) return
-    if (currentEditor === editorGeneration) dialogVisible.value = false
-    ElMessage.success('模板已保存')
+    if (currentEditor === editorGeneration) {
+      if (submitted !== editorSnapshot()) {
+        // A retry of a newly inserted draft must update the same row.
+        if (!form.id) form.id = saved.data.id
+        ElMessage.warning('已保存提交时的模板。你又修改了内容，请再次保存。')
+      } else {
+        dialogVisible.value = false
+        ElMessage.success(form.id ? '模板已保存，关联任务将自动同步' : '模板已保存')
+      }
+    }
     await loadTemplates()
   } catch (e: any) {
-    if (active) ElMessage.error(e?.response?.data?.message || e?.message || '保存模板失败')
+    if (active && currentEditor === editorGeneration)
+      ElMessage.error(e?.response?.data?.message || e?.message || '保存模板失败')
   } finally {
     saving.value = false
   }
@@ -349,8 +373,16 @@ onMounted(() => {
         </BaseButton>
       </div>
     </div>
+    <ElAlert
+      v-for="row in invalidTemplates"
+      :key="row.id"
+      type="error"
+      :closable="false"
+      :title="row.name + '（' + row.id + '）暂不可用'"
+      :description="row.reason + '。请从备份恢复该条规则后刷新。'"
+    />
     <ElEmpty
-      v-if="!templates.length && !loading"
+      v-if="!templates.length && !invalidTemplates.length && !loading"
       :description="loadError || '还没有任务模板，点击「新建模板」开始设置。'"
     />
     <div v-else v-loading="loading" class="tg-template__list" :aria-busy="loading">
@@ -373,6 +405,16 @@ onMounted(() => {
       destroy-on-close
       class="tg-template__dialog"
     >
+      <ElAlert
+        v-if="libraryWarning"
+        type="warning"
+        :closable="false"
+        :title="libraryWarning"
+        description="请在筛选设置中更换屏蔽词库，或明确清空关联后再保存。"
+      />
+      <p v-if="form.id" class="tg-template__hint">
+        保存后，关联任务自动更新。正在处理的批次结束后切换，已暂停的任务保持暂停。
+      </p>
       <div class="tg-template__identity">
         <ElInput v-model="form.name" maxlength="80" show-word-limit placeholder="模板名称" />
         <ElInput v-model="form.remark" maxlength="255" placeholder="用途说明（选填）" />
@@ -396,6 +438,18 @@ onMounted(() => {
               <ElRadioButton value="both">历史并持续监听</ElRadioButton>
             </ElRadioGroup>
           </div>
+          <p class="tg-template__hint">
+            <template v-if="rules.download_mode === 'history'"
+              >历史处理完即结束，后续新消息不会自动下载或转发。</template
+            >
+            <template v-else-if="rules.download_mode === 'monitor'"
+              >新任务从首次启动时的最新消息开始监听，跳过此前已有的消息。</template
+            >
+            <template v-else>新任务先按下方范围处理历史，再持续检查新消息。</template>
+            <template v-if="form.id && rules.download_mode !== 'history'"
+              >已完成的关联任务会从上次扫描位置继续，已处理的消息不会重发。</template
+            >
+          </p>
           <template v-if="rules.download_mode !== 'monitor'">
             <div class="tg-template__field">
               <span>历史回溯</span>
@@ -561,7 +615,7 @@ onMounted(() => {
         ><BaseButton
           type="primary"
           :loading="saving"
-          :disabled="!form.name.trim()"
+          :disabled="!form.name.trim() || !!libraryWarning"
           @click="saveTemplate"
           >保存模板</BaseButton
         ></template
@@ -666,6 +720,12 @@ onMounted(() => {
 }
 .tg-template__field > span {
   color: var(--el-text-color-regular);
+}
+.tg-template__field > .tg-template__hint {
+  grid-column: -2 / -1;
+  color: var(--el-text-color-secondary);
+  line-height: 1.5;
+  margin-top: -6px;
 }
 .tg-template__field--vertical {
   grid-template-columns: 1fr;

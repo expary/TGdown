@@ -1,9 +1,11 @@
+use super::mtg_keyword_library::TgKeywordLibraryModel;
 use crate::common::error::{Error, Result};
 use crate::model::prelude::*;
 use crate::model::tg::args::atg_download_template::*;
 use crate::model::tg::entity::tg_download_template::{self, ActiveModel};
 use chrono::Local;
 use sea_orm::{ConnectionTrait, EntityTrait, QueryOrder, Set};
+use sha2::{Digest, Sha256};
 
 pub struct TgDownloadTemplateModel;
 
@@ -74,6 +76,8 @@ impl TgDownloadTemplateModel {
     fn to_dto(model: tg_download_template::Model) -> Result<TgDownloadTemplate> {
         let rules = decode_rules(model.id, &model.rules_json)?;
         Ok(TgDownloadTemplate {
+            revision: String::new(),
+            unavailable_reason: None,
             id: model.id,
             name: model.name,
             remark: model.remark,
@@ -93,26 +97,127 @@ impl TgDownloadTemplateModel {
         })
     }
 
-    pub async fn list() -> Result<Vec<TgDownloadTemplate>> {
-        Self::ensure_table().await?;
-        let db = DB_WRITE().await;
-        tg_download_template::Entity::find()
-            .order_by_desc(tg_download_template::Column::UpdatedAt)
-            .all(db)
-            .await?
-            .into_iter()
-            .map(Self::to_dto)
-            .collect()
+    // Hash a stable projection rather than updated_at, which may have only
+    // second precision. Never re-read mutable rules after checking a revision.
+    fn stamp(template: &mut TgDownloadTemplate, keywords: &[String]) -> Result<()> {
+        let bytes = serde_json::to_vec(&(
+            template.id,
+            &template.name,
+            &template.remark,
+            template.initial_limit,
+            &template.order,
+            &template.media_types,
+            &template.caption_keywords,
+            &template.rules,
+            keywords,
+        ))?;
+        template.revision = hex::encode(Sha256::digest(bytes));
+        Ok(())
     }
 
-    pub async fn get(id: i64) -> Result<Option<TgDownloadTemplate>> {
+    pub async fn list() -> Result<TgDownloadTemplateList> {
         Self::ensure_table().await?;
         let db = DB_WRITE().await;
-        tg_download_template::Entity::find_by_id(id)
-            .one(db)
+        TgKeywordLibraryModel::ensure_table_on(db).await?;
+        Self::list_on(db).await
+    }
+    async fn list_on(db: &DatabaseConnection) -> Result<TgDownloadTemplateList> {
+        let models = tg_download_template::Entity::find()
+            .order_by_desc(tg_download_template::Column::UpdatedAt)
+            .all(db)
+            .await?;
+        let mut list = Vec::with_capacity(models.len());
+        let mut invalid = Vec::new();
+        let mut libraries = std::collections::HashMap::new();
+        for model in models {
+            let (id, name) = (model.id, model.name.clone());
+            let mut template = match Self::to_dto(model) {
+                Ok(t) => t,
+                Err(err) => {
+                    invalid.push(InvalidTemplate {
+                        id,
+                        name,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if let Some(id) = template.rules.keyword_library_id {
+                let cached = match libraries.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(TgKeywordLibraryModel::read_on(db, id, false).await?)
+                    }
+                };
+                match cached {
+                    Ok(words) => Self::stamp(&mut template, words)?,
+                    Err(reason) => template.unavailable_reason = Some(reason.clone()),
+                }
+            } else {
+                Self::stamp(&mut template, &[])?;
+            }
+            list.push(template);
+        }
+        Ok(TgDownloadTemplateList { list, invalid })
+    }
+
+    pub async fn confirmed(id: i64, revision: Option<&str>) -> Result<TgDownloadTemplate> {
+        Self::confirmed_on(Self::ensure_bindings().await?, id, revision).await
+    }
+    async fn confirmed_on(
+        db: &DatabaseConnection,
+        id: i64,
+        revision: Option<&str>,
+    ) -> Result<TgDownloadTemplate> {
+        let template = Self::current_on(db, id)
             .await?
-            .map(Self::to_dto)
-            .transpose()
+            .ok_or_else(|| Error::not_found("任务模板不存在，请重新选择"))?;
+        if revision != Some(template.revision.as_str()) {
+            return Err(Error::conflict(
+                "模板版本缺失或已变更，任务未创建。请重新查看模板用途、目标、清理设置和词库后确认",
+            ));
+        }
+        Ok(template)
+    }
+
+    /// For reconciling existing bindings at startup. A deleted template leaves
+    /// the last applied task snapshot intact. Creation still requires confirmed().
+    pub(crate) async fn ensure_bindings() -> Result<&'static DatabaseConnection> {
+        Self::ensure_table().await?;
+        let db = DB_WRITE().await;
+        TgKeywordLibraryModel::ensure_table_on(db).await?;
+        Ok(db)
+    }
+
+    pub(crate) async fn current_on(
+        db: &DatabaseConnection,
+        id: i64,
+    ) -> Result<Option<TgDownloadTemplate>> {
+        let Some(model) = tg_download_template::Entity::find_by_id(id).one(db).await? else {
+            return Ok(None);
+        };
+        let mut template = Self::to_dto(model)?;
+        let keywords = match template.rules.keyword_library_id {
+            Some(id) => TgKeywordLibraryModel::read_on(db, id, false)
+                .await?
+                .map_err(Error::bad_request)?,
+            None => Vec::new(),
+        };
+        Self::stamp(&mut template, &keywords)?;
+        template
+            .rules
+            .validate_rules()
+            .map_err(Error::bad_request)?;
+        Ok(Some(Self::effective(template, keywords)))
+    }
+
+    fn effective(mut template: TgDownloadTemplate, keywords: Vec<String>) -> TgDownloadTemplate {
+        for keyword in keywords {
+            if !template.rules.exclude_keywords.contains(&keyword) {
+                template.rules.exclude_keywords.push(keyword);
+            }
+        }
+        template
     }
 
     pub async fn get_model(id: i64) -> Result<Option<tg_download_template::Model>> {
@@ -121,8 +226,32 @@ impl TgDownloadTemplateModel {
         Ok(tg_download_template::Entity::find_by_id(id).one(db).await?)
     }
 
-    pub async fn save(arg: TgDownloadTemplateSave) -> Result<TgDownloadTemplate> {
+    /// Return both the editable DTO and the task rules from the same transaction.
+    pub async fn save(
+        arg: TgDownloadTemplateSave,
+    ) -> Result<(TgDownloadTemplate, TgDownloadTemplate)> {
         Self::ensure_table().await?;
+        let db = DB_WRITE().await;
+        if arg.rules.keyword_library_id.is_some() {
+            TgKeywordLibraryModel::ensure_table_on(db).await?;
+        }
+        Self::save_with_rules_on(db, arg).await
+    }
+
+    #[cfg(test)]
+    async fn save_on(
+        db: &DatabaseConnection,
+        arg: TgDownloadTemplateSave,
+    ) -> Result<TgDownloadTemplate> {
+        Self::save_with_rules_on(db, arg)
+            .await
+            .map(|(editable, _)| editable)
+    }
+
+    async fn save_with_rules_on(
+        db: &DatabaseConnection,
+        arg: TgDownloadTemplateSave,
+    ) -> Result<(TgDownloadTemplate, TgDownloadTemplate)> {
         arg.validate()
             .map_err(|error| Error::bad_request(format!("模板校验失败: {error}")))?;
         if !matches!(arg.order.as_str(), "asc" | "desc") {
@@ -160,7 +289,14 @@ impl TgDownloadTemplateModel {
             return Err(Error::bad_request("模板规则序列化后不能超过 1 MiB"));
         }
         let now = Local::now().naive_local();
-        let db = DB_WRITE().await;
+        let tx = db.begin().await?;
+        let db = &tx;
+        let keywords = match arg.rules.keyword_library_id {
+            Some(id) => TgKeywordLibraryModel::read_on(db, id, true)
+                .await?
+                .map_err(Error::bad_request)?,
+            None => Vec::new(),
+        };
         let model = if let Some(id) = arg.id {
             let existing = tg_download_template::Entity::find_by_id(id)
                 .one(db)
@@ -192,7 +328,11 @@ impl TgDownloadTemplateModel {
             .exec_with_returning(db)
             .await?
         };
-        Self::to_dto(model)
+        let mut template = Self::to_dto(model)?;
+        Self::stamp(&mut template, &keywords)?;
+        tx.commit().await?;
+        let effective = Self::effective(template.clone(), keywords);
+        Ok((template, effective))
     }
 
     pub async fn delete(id: i64) -> Result<()> {
@@ -208,7 +348,7 @@ impl TgDownloadTemplateModel {
     }
 }
 
-fn decode_rules(id: i64, json: &str) -> Result<TgTemplateRules> {
+pub(super) fn decode_rules(id: i64, json: &str) -> Result<TgTemplateRules> {
     let invalid = || {
         Error::Message(format!(
             "模板 {id} 的规则无法读取，已保留原始配置，请修复后再使用"
@@ -275,6 +415,10 @@ fn add_rules_column_sql(backend: DbBackend) -> &'static str {
         "ALTER TABLE tg_download_template ADD COLUMN rules_json TEXT NOT NULL DEFAULT '{}'"
     }
 }
+
+#[cfg(test)]
+#[path = "download_template_cases.rs"]
+mod download_template_cases;
 
 #[cfg(test)]
 mod schema_tests {

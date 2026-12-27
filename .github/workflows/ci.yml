@@ -14,6 +14,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  media-runtime:
+    name: Docker media runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Probe a synthetic MP4 and extract its cover as the application user
+        run: |
+          docker build --build-arg RUST_IMAGE=rust:alpine --build-arg ALPINE_IMAGE=alpine:latest --target media-runtime -t tgdown-media-test .
+          docker run --rm --network=none tgdown-media-test sh -ec 'test "$(id -un)" = qiluo && ffmpeg -version && ffprobe -version'
+
   backend:
     name: Rust and SQLite
     runs-on: ubuntu-latest
@@ -29,7 +42,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config ffmpeg
+      - run: python3 tests/check_tg_download_architecture.py
       - run: cargo test --locked
+      - name: Verify frozen task recovery and read-only resources in isolated processes
+        env:
+          environment: lowmem
+          TGDOWN_DATABASE_URL: 'sqlite::memory:'
+          TGDOWN_JWT_SECRET: offline-test-only
+        run: |
+          set -o pipefail
+          for scenario in sqlite_worker_resumes_frozen_files_across_failed_cursor_commit \
+            sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot \
+            sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten \
+            sqlite_idle_monitor_details_and_resume_use_the_same_durable_version \
+            sqlite_template_sync_and_live_account_names_survive_restart \
+            overview_uses_the_correct_account_and_keeps_task_state; do
+            cargo test --locked --lib "$scenario" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/$scenario.log"
+            grep -F '1 passed; 0 failed' "$RUNNER_TEMP/$scenario.log"
+          done
+      - name: Verify local media handling with FFmpeg
+        run: |
+          cargo test --locked --lib media_pipeline:: -- --ignored --test-threads=1
       - run: cargo build --locked --bin qiluo
       - name: Verify SQLite recovery on loopback
         run: |

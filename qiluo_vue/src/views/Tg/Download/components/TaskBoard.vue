@@ -279,6 +279,7 @@ const cards = computed(() => {
           <ProgressMeter
             :task-status="task.status"
             label="重新上传"
+            :transfer="task.transfer_progress"
             :done="delivery.upload.confirmed"
             :total="delivery.upload.total"
             upload
@@ -296,6 +297,7 @@ const cards = computed(() => {
           :task-status="task.status"
           v-if="primary"
           label="上传进度"
+          :transfer="task.transfer_progress"
           :done="confirmed"
           :total="ready && total != null ? Math.max(0, total - delivery.excluded) : undefined"
           upload
@@ -315,8 +317,18 @@ const cards = computed(() => {
         forwardNote
       }}</span>
       <span v-else-if="delivery.excluded"
-        >{{ delivery.excluded }} 项仅作封面或标题，未计入单独上传进度。</span
+        >{{ delivery.excluded }} 项按原规则无需单独上传，已从上传进度中扣除。</span
       >
+      <span v-if="task.template_update" class="warning" role="status">{{
+        task.template_update.message
+      }}</span>
+      <span v-else-if="task.status === 'completed' && task.monitor === false">
+        仅处理历史消息，刷新资源只更新统计。{{
+          task.template_id || task.template_name
+            ? '在关联模板中开启监听并保存，任务会从上次扫描位置继续。'
+            : '要自动处理新消息，请选用监听模板新建任务。'
+        }}
+      </span>
       <span class="refresh">
         <span v-if="checkedAt && !resourcesLoading">资源更新于 {{ checkedAt }}</span>
         <button type="button" :disabled="resourcesLoading" @click="emit('refresh-resources')">

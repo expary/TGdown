@@ -3,12 +3,12 @@
 //! These primitives intentionally operate through the account's MTProto session;
 //! the task orchestrator remains responsible for batching, retries and persistence.
 
+use super::delivery_error::{SendFailure, SendResult};
 use super::media_pipeline::video::Video;
 use crate::common::error::{Error, Result};
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::service::tg::transfer::{
-    acquire, current_scope, upload_chunk_concurrency, ProgressReader, TransferDirection,
-    TransferScope,
+    acquire, current_scope, upload_chunk_concurrency, Phase, ProgressReader, TransferScope,
 };
 use crate::service::tg::{
     login_pool,
@@ -68,6 +68,7 @@ pub(super) fn compatible_album_ranges<T>(
 
 #[derive(Debug, Clone)]
 pub struct AccountUploadItem {
+    pub message_id: i32,
     pub path: String,
     pub(crate) source_cover: Option<std::path::PathBuf>,
     pub(crate) video: Option<Video>,
@@ -176,7 +177,7 @@ async fn upload_item_file(
     let mut file = File::open(path).await.map_err(account_error)?;
     let metadata = file.metadata().await.map_err(account_error)?;
     let size = usize::try_from(metadata.len()).map_err(account_error)?;
-    let scope = current_scope(TransferDirection::Upload, Some(size as u64));
+    let scope = current_scope(item.message_id, Phase::Uploading, Some(size as u64));
     if let Some(scope) = &scope {
         scope.start();
     }
@@ -209,13 +210,13 @@ async fn upload_item_file(
     })
 }
 
-pub async fn send_account_text(
+pub(super) async fn send_account_text(
     account_id: i64,
     chat_id: &str,
     chat_type: &str,
     text: &str,
     reply_to: Option<i32>,
-) -> Result<i32> {
+) -> SendResult<i32> {
     let (client, session) = authorized_client(account_id).await?;
     let peer = resolve_target(&client, &session, chat_id, chat_type).await?;
     let message = client
@@ -226,7 +227,8 @@ pub async fn send_account_text(
                 .reply_to(reply_to),
         )
         .await
-        .map_err(account_error)?;
+        .map_err(account_error)
+        .map_err(SendFailure::submitted)?;
     Ok(message.id())
 }
 
@@ -257,7 +259,7 @@ fn check_account_receipt(
     info.check_receipt("account", position, size, cover);
 }
 
-pub async fn send_account_one(
+pub(super) async fn send_account_one(
     account_id: i64,
     chat_id: &str,
     chat_type: &str,
@@ -265,7 +267,7 @@ pub async fn send_account_one(
     caption: &str,
     reply_to: Option<i32>,
     send_mode: &str,
-) -> Result<i32> {
+) -> SendResult<i32> {
     let _permit = acquire(account_id).await?;
     let (client, session) = authorized_client(account_id).await?;
     let peer = resolve_target(&client, &session, chat_id, chat_type).await?;
@@ -279,9 +281,20 @@ pub async fn send_account_one(
                 .media(media),
         )
         .await
-        .map_err(account_error)?;
+        .map_err(account_error)
+        .map_err(SendFailure::submitted)?;
     check_account_receipt(item, 1, &message);
     Ok(message.id())
+}
+
+// Re-uploaded forwards (None) retain each source caption. An explicit album
+// title belongs only on the first message, even if its source had no caption.
+fn album_caption<'a>(caption: Option<&'a str>, index: usize, source: &'a str) -> &'a str {
+    match caption {
+        Some(first) if index == 0 => first,
+        Some(_) => "",
+        None => source,
+    }
 }
 
 pub(super) async fn send_account_album(
@@ -292,12 +305,12 @@ pub(super) async fn send_account_album(
     caption: Option<&str>,
     reply_to: Option<i32>,
     send_mode: &str,
-) -> Result<Vec<i32>> {
+) -> SendResult<Vec<i32>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
     if items.len() > ALBUM_LIMIT {
-        return Err(Error::bad_request("单次 Telegram 相册最多发送 10 个媒体"));
+        return Err(Error::bad_request("单次 Telegram 相册最多发送 10 个媒体").into());
     }
     if compatible_album_ranges(items, |item| {
         album_class(&item.media_type, effective_send_mode(item, send_mode))
@@ -305,7 +318,7 @@ pub(super) async fn send_account_album(
     .len()
         != 1
     {
-        return Err(Error::bad_request("相册包含不兼容的媒体发送类型"));
+        return Err(Error::bad_request("相册包含不兼容的媒体发送类型").into());
     }
     let _permit = acquire(account_id).await?;
     let (client, session) = authorized_client(account_id).await?;
@@ -313,13 +326,6 @@ pub(super) async fn send_account_album(
     let mut medias = Vec::with_capacity(items.len());
     let mut scopes = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        // Re-uploaded forwards keep each original caption. Regular album
-        // templates provide a single explicit caption for the first item.
-        let item_caption = match caption {
-            Some(first) if index == 0 => first,
-            Some(_) => "",
-            None => &item.caption,
-        };
         // Resolve temporary parts before starting the next file. Only the
         // send_album call below can publish a message.
         let position = index + 1;
@@ -333,10 +339,13 @@ pub(super) async fn send_account_album(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "Telegram 相册文件准备失败，未提交本组"
                 );
-                Error::Message(format!(
-                    "相册第 {position}/{} 个文件准备失败，本组尚未发送。{error}",
-                    items.len()
-                ))
+                SendFailure::preparing(
+                    index,
+                    Error::Message(format!(
+                        "相册第 {position}/{} 个文件准备失败，本组尚未发送。{error}",
+                        items.len()
+                    )),
+                )
             })?;
         tracing::info!(
             position,
@@ -347,7 +356,7 @@ pub(super) async fn send_account_album(
         medias.push(
             InputMedia::new()
                 .media(media)
-                .caption(item_caption)
+                .caption(album_caption(caption, index, &item.caption))
                 .reply_to(reply_to),
         );
         scopes.push(scope);
@@ -355,12 +364,14 @@ pub(super) async fn send_account_album(
     let sent = client
         .send_album(peer, medias)
         .await
-        .map_err(account_error)?;
+        .map_err(account_error)
+        .map_err(SendFailure::submitted)?;
     drop(scopes);
     let ids = checked_receipts(
         items.len(),
         sent.iter().map(|message| message.as_ref().map(|m| m.id())),
-    )?;
+    )
+    .map_err(SendFailure::submitted)?;
     for (i, (item, message)) in items.iter().zip(&sent).enumerate() {
         if let Some(message) = message {
             check_account_receipt(item, i + 1, message);
@@ -406,14 +417,14 @@ fn forward_error(error: grammers_mtsender::InvocationError) -> Error {
 }
 
 /// Forward source messages without downloading or re-uploading their media.
-pub async fn forward_account_messages(
+pub(super) async fn forward_account_messages(
     account_id: i64,
     source_chat_id: &str,
     source_chat_type: &str,
     destination_chat_id: &str,
     destination_chat_type: &str,
     message_ids: &[i32],
-) -> Result<Vec<i32>> {
+) -> SendResult<Vec<i32>> {
     if message_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -424,7 +435,7 @@ pub async fn forward_account_messages(
     .await
     .map_err(|reason| Error::Message(format!("转发账号无法读取来源会话。{reason}")))?;
     if source.access.protected {
-        return Err(Error::Message(task_chat::PROTECTED.into()));
+        return Err(Error::Message(task_chat::PROTECTED.into()).into());
     }
     let destination = TaskChat::load(
         account_id,
@@ -433,24 +444,41 @@ pub async fn forward_account_messages(
     .await
     .map_err(|reason| Error::Message(format!("无法读取转发目标。{reason}")))?;
     if destination.access.read_only {
-        return Err(Error::Message(task_chat::NO_SEND.into()));
+        return Err(Error::Message(task_chat::NO_SEND.into()).into());
     }
     let forwarded = source
         .client
         .forward_messages(destination.peer, message_ids, source.peer)
         .await
-        .map_err(forward_error)?;
+        .map_err(forward_error)
+        .map_err(SendFailure::submitted)?;
     checked_receipts(
         message_ids.len(),
         forwarded
             .into_iter()
             .map(|message| message.map(|item| item.id())),
     )
+    .map_err(SendFailure::submitted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{album_class, compatible_album_ranges};
+
+    #[test]
+    fn account_album_places_the_shared_title_once_and_does_not_change_forwards() {
+        let sources = ["", "", "", "", "#旅行"];
+        let captions = |title| {
+            sources
+                .iter()
+                .enumerate()
+                .map(|(index, text)| super::album_caption(title, index, text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(captions(Some("#旅行")), ["#旅行", "", "", "", ""]);
+        assert_eq!(captions(None), sources);
+        assert_eq!(captions(Some("")), [""; 5]);
+    }
 
     #[test]
     fn albums_separate_documents_from_photos_and_videos_without_reordering() {

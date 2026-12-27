@@ -20,6 +20,8 @@ workers:
   tg_max_backfill_items: 500
   tg_image_memory_mib: 128
   tg_ffmpeg_threads: 1
+  # 仅主视频主动转码。减少预读会改变画质和体积，省略时保留编码器预设。
+  # tg_x264_lookahead: 8
   tg_ffmpeg_low_priority: true
   tg_sequential_downloads: true
 

@@ -4,13 +4,16 @@
 //! deliberately does not retry publish requests because a timeout can occur after Telegram has
 //! accepted a message, and blindly retrying would create duplicates.
 
+use super::delivery_error::{DeliveryFailure, DeliveryResult, SendFailure, SendResult};
+use super::media_files::{self, bounded_file_name, covers};
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_proxy::TgProxyModel;
 use crate::service::tg::account_publish::{self as account_publish, AccountUploadItem};
-use crate::service::tg::transfer;
+use crate::service::tg::receipts;
+use crate::service::tg::transfer::{self, Phase};
 use image::{imageops::FilterType, ImageDecoder, ImageFormat, ImageReader};
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
@@ -20,8 +23,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio_util::io::ReaderStream;
 
+mod bot_upload;
+use bot_upload::BotUpload;
+mod captions;
+#[cfg(test)]
+use captions::process_hashtags;
+use captions::{render_caption, rendered_file_name};
+mod local;
+pub(super) use local::interruptible;
 mod photo;
 pub(super) mod video;
 use video::Video;
@@ -29,20 +39,18 @@ use video::Video;
 const CLOUD_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const LOCAL_UPLOAD_LIMIT: u64 = 2_000 * 1024 * 1024;
 const ALBUM_ITEM_LIMIT: usize = 10;
-const TELEGRAM_CAPTION_LIMIT: usize = 1024;
 static PROCESSED_COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A send must be admitted durably after its rate-limit delay. After each
 /// response, commit the batch before doing any more work, including previews.
 pub(super) trait Journal: Sync {
-    async fn begin(&self, batch: &[TgDownloadRecord], interval: u16) -> Result<bool>;
+    async fn begin(&self, batch: &[TgDownloadRecord], ids: &[i32], interval: u16) -> Result<bool>;
     async fn confirm(&self, batch: &[TgDownloadRecord]) -> Result<()>;
 
-    // A retry can start with the previous attempt's in-flight marker. The
-    // journal tracks the whole batch, and cleanup reads this working copy.
-    // Only normalize it after the send returned a complete set of receipts.
-    async fn confirm_delivery(&self, batch: &mut [TgDownloadRecord]) -> Result<()> {
-        for record in &mut *batch {
+    // Confirmation is scoped to the submitted request. Other members may
+    // still have unresolved errors from previous attempts.
+    async fn confirm_delivery(&self, batch: &mut [TgDownloadRecord], ids: &[i32]) -> Result<()> {
+        for record in batch.iter_mut().filter(|r| ids.contains(&r.message_id)) {
             record.publish_in_progress = false;
             record.error = None;
         }
@@ -80,6 +88,7 @@ pub(super) fn requires_local_copy(record: &TgDownloadRecord, rules: &TgTemplateR
 struct PreparedMedia {
     message_id: i32,
     processed_path: PathBuf,
+    processed_size: Option<u64>,
     source_cover: Option<PathBuf>,
     video: Option<Video>,
     file_name: String,
@@ -99,26 +108,6 @@ fn file_stem_or_default(path: &Path) -> &str {
         .unwrap_or("media.bin")
 }
 
-// The local component limit is in bytes, including a message prefix and extension.
-// Keep a stable suffix so long names with the same first characters stay distinct.
-pub(super) fn bounded_file_name(name: String) -> String {
-    const MAX_BYTES: usize = 255;
-    if name.len() <= MAX_BYTES {
-        return name;
-    }
-    let extension = name
-        .rfind('.')
-        .map(|dot| &name[dot..])
-        .filter(|suffix| (2..=33).contains(&suffix.len()))
-        .unwrap_or_default();
-    let tag = hex::encode(&Sha256::digest(name.as_bytes())[..8]);
-    let mut end = MAX_BYTES - 1 - tag.len() - extension.len();
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}-{tag}{extension}", &name[..end])
-}
-
 fn sanitized_name(name: &str) -> String {
     let name = name
         .chars()
@@ -136,127 +125,6 @@ fn sanitized_name(name: &str) -> String {
     }
 }
 
-fn render_template(
-    template: &str,
-    record: &TgDownloadRecord,
-    batch: &[TgDownloadRecord],
-) -> String {
-    let videos = batch
-        .iter()
-        .filter(|item| item.media_type == "video")
-        .count();
-    let images = batch
-        .iter()
-        .filter(|item| item.media_type == "image")
-        .count();
-    let total_size = batch.iter().filter_map(|item| item.size).sum::<u64>();
-    let variables = [
-        ("{original_caption}", record.caption.clone()),
-        ("{original_filename}", record.original_file_name.clone()),
-        ("{video_count}", videos.to_string()),
-        ("{image_count}", images.to_string()),
-        ("{total_size}", total_size.to_string()),
-        ("{date}", record.date.clone()),
-        (
-            "{index}",
-            batch
-                .iter()
-                .position(|item| item.message_id == record.message_id)
-                .map(|index| (index + 1).to_string())
-                .unwrap_or_else(|| "1".into()),
-        ),
-    ];
-    variables
-        .into_iter()
-        .fold(template.to_string(), |text, (key, value)| {
-            text.replace(key, &value)
-        })
-}
-
-fn is_hashtag_token(token: &str) -> bool {
-    let mut chars = token.chars();
-    if chars.next() != Some('#') {
-        return false;
-    }
-    chars.any(|character| character.is_alphanumeric() || character == '_')
-}
-
-fn process_hashtags(caption: &str, mode: &str) -> String {
-    match mode {
-        "remove" => caption
-            .split_whitespace()
-            .filter(|token| !is_hashtag_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "only" => caption
-            .split_whitespace()
-            .filter(|token| is_hashtag_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "normalize" => caption
-            .split_whitespace()
-            .map(|token| {
-                if is_hashtag_token(token) {
-                    format!("#{}", token.trim_start_matches('#'))
-                } else {
-                    token.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => caption.to_string(),
-    }
-}
-
-fn render_caption(
-    task: &TgDownloadTask,
-    record: &TgDownloadRecord,
-    batch: &[TgDownloadRecord],
-) -> String {
-    let rules = &task.rules;
-    let mut caption = if rules.caption_mode == "template" {
-        render_template(&rules.caption_template, record, batch)
-    } else {
-        record.caption.clone()
-    };
-    for replacement in &rules.caption_replacements {
-        if !replacement.from.is_empty() {
-            caption = caption.replace(&replacement.from, &replacement.to);
-        }
-    }
-    if rules.block_links {
-        let mut blocked = String::with_capacity(caption.len());
-        for token in caption.split_whitespace() {
-            if token.starts_with("http://")
-                || token.starts_with("https://")
-                || token.starts_with("www.")
-                || token.contains("t.me/")
-            {
-                blocked.push_str("[链接已屏蔽]");
-            } else {
-                blocked.push_str(token);
-            }
-            blocked.push(' ');
-        }
-        caption = blocked.trim_end().to_string();
-    }
-    caption = process_hashtags(&caption, &rules.hashtag_mode);
-    caption.chars().take(TELEGRAM_CAPTION_LIMIT).collect()
-}
-
-fn rendered_file_name(
-    task: &TgDownloadTask,
-    record: &TgDownloadRecord,
-    batch: &[TgDownloadRecord],
-) -> String {
-    let name = if task.rules.filename_mode == "template" {
-        render_template(&task.rules.filename_template, record, batch)
-    } else {
-        record.original_file_name.clone()
-    };
-    sanitized_name(&name)
-}
-
 // Use the same bounded name for the atomic write and for restart validation.
 // A template can omit the original suffix or end in an episode number.
 fn output_name(name: String, extension: Option<&str>) -> String {
@@ -264,6 +132,28 @@ fn output_name(name: String, extension: Option<&str>) -> String {
         Some(ext) => photo::with_extension(&name, ext),
         None => bounded_file_name(name),
     }
+}
+
+// Treat episode numbers, dates and dotted titles as part of the base name.
+// Recognize explicit video containers even if the input uses a different one.
+fn needs_remux_suffix(name: &str) -> bool {
+    let suffix = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    ![
+        "mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "avi", "ts", "m2ts", "mts", "mpg",
+        "mpeg", "vob", "flv", "wmv", "asf", "ogv", "ogg", "mxf", "nut", "f4v",
+    ]
+    .iter()
+    .any(|valid| suffix.eq_ignore_ascii_case(valid))
+}
+
+fn media_output_name(name: String, extension: Option<&str>, remux: bool) -> String {
+    if let Some(ext) = extension.filter(|_| remux) {
+        return bounded_file_name(format!("{name}.{ext}"));
+    }
+    output_name(name, extension)
 }
 
 fn processed_file_path(task_id: i64, record: &TgDownloadRecord, file_name: &str) -> PathBuf {
@@ -294,11 +184,12 @@ pub(super) fn valid_local_copy(
     source: &Path,
     check_digest: bool,
 ) -> Result<bool> {
-    let name = rendered_file_name(task, record, batch);
+    let name =
+        media_files::output_file_name(record, source, rendered_file_name(task, record, batch))?;
     let mut converts_image = false;
     let extension = match record.media_type.as_str() {
         "video" if task.rules.video_mode == "transcode" => Some("mp4"),
-        "video" if task.rules.video_mode == "remux" && Path::new(&name).extension().is_none() => {
+        "video" if task.rules.video_mode == "remux" && needs_remux_suffix(&name) => {
             // Retain a probed container suffix on restart without re-running ffprobe.
             // Do not use any directory or base name from the persisted path.
             let extension = record
@@ -321,7 +212,11 @@ pub(super) fn valid_local_copy(
         }
         _ => None,
     };
-    let name = output_name(name, extension);
+    let name = media_output_name(
+        name,
+        extension,
+        record.media_type == "video" && task.rules.video_mode == "remux",
+    );
     let expected = processed_file_path(task.task_id, record, &name);
     if record.processed_path.as_deref().map(Path::new) != Some(&expected) {
         return Ok(false);
@@ -331,7 +226,12 @@ pub(super) fn valid_local_copy(
     let transformed =
         (record.media_type == "video" && rules.video_mode != "original") || converts_image;
     let size = if transformed {
-        None
+        // Pre-size snapshots cannot establish that a nonempty transform is
+        // complete. Only uncommitted outputs reach this recovery path.
+        let Some(size) = record.processed_size else {
+            return Ok(false);
+        };
+        Some(size)
     } else {
         let extra = if rules.checksum_rewrite && algorithm != "none" {
             checksum_marker(record.message_id).len() as u64
@@ -340,7 +240,7 @@ pub(super) fn valid_local_copy(
         };
         Some(std::fs::metadata(source)?.len() + extra)
     };
-    if !super::stg_download::file_complete(&expected, size) {
+    if !media_files::file_complete(&expected, size) {
         return Ok(false);
     }
     // Only re-read a saved digest on recovery. New output was just hashed
@@ -381,6 +281,7 @@ impl Drop for PendingCopy {
 async fn media_io<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    local::check()?;
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| pipeline_error(format!("媒体处理线程异常: {error}")))?
@@ -636,7 +537,20 @@ fn ffmpeg_seek(source: &Path, seek: f64) -> Command {
     ffmpeg_input(source, seek, workers.tg_ffmpeg_threads, nice)
 }
 
-async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask) -> Result<()> {
+fn main_video_rate_control(command: &mut Command, crf: u8, lookahead: Option<u8>) {
+    command.arg("-crf:v:0").arg(crf.min(51).to_string());
+    if let Some(frames) = lookahead {
+        command.arg("-rc-lookahead:v:0").arg(frames.to_string());
+    }
+}
+
+async fn process_video(
+    message_id: i32,
+    source: &Path,
+    destination: &Path,
+    task: &TgDownloadTask,
+    lookahead: Option<u8>,
+) -> Result<()> {
     let mode = task.rules.video_mode.as_str();
     if mode == "original" {
         tokio::fs::copy(source, destination).await?;
@@ -645,11 +559,21 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
     if !matches!(mode, "remux" | "transcode") {
         return Err(pipeline_error("视频处理方式不受支持"));
     }
+    let scope = transfer::processing(
+        message_id,
+        if mode == "remux" {
+            Phase::Remuxing
+        } else {
+            Phase::Transcoding
+        },
+    );
+    let mut duration = None;
     let mut command = ffmpeg(source);
     if mode == "remux" {
         command.args(["-map", "0", "-c", "copy"]);
     } else {
         let info = Video::probe(source).await?;
+        duration = Some(info.duration);
         command.args([
             "-map",
             &info.mapping(),
@@ -660,8 +584,7 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
             "-preset:v:0",
             "medium",
         ]);
-        command.arg("-crf:v:0");
-        command.arg(task.rules.video_crf.clamp(0, 51).to_string());
+        main_video_rate_control(&mut command, task.rules.video_crf, lookahead);
         command.args([
             "-filter:v:0",
             &info.encode_filter(task.rules.video_width),
@@ -687,14 +610,11 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
     {
         command.args(["-movflags", "+faststart"]);
     }
-    let output = command
-        .arg(destination)
-        .kill_on_drop(true)
-        .output()
+    let output = local::encode(command.arg(destination), scope.as_ref(), duration)
         .await
         .map_err(|error| pipeline_error(format!("无法启动 ffmpeg，视频原件已保留: {error}")))?;
     if !output.status.success() {
-        let _ = std::fs::remove_file(destination);
+        // The owner of the temporary output handles cleanup on every exit.
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(pipeline_error(format!(
             "ffmpeg 视频处理失败，视频原件已保留: {}",
@@ -764,8 +684,8 @@ fn rewrite_checksum_marker(path: &Path, message_id: i32) -> Result<()> {
 
 fn source_cover(task_id: i64, record: &TgDownloadRecord) -> Option<PathBuf> {
     let path = Path::new(record.local_path.as_deref()?);
-    (record.media_type == "video" && record.source_media.is_some())
-        .then(|| super::stg_download::video_cover_path(path, task_id, record.message_id))
+    (record.source_cover_cached && record.media_type == "video" && record.source_media.is_some())
+        .then(|| media_files::video_cover_path(path, task_id, record.message_id))
         .filter(|path| {
             path.symlink_metadata()
                 .is_ok_and(|m| m.is_file() && m.len() > 0)
@@ -775,7 +695,7 @@ fn source_cover(task_id: i64, record: &TgDownloadRecord) -> Option<PathBuf> {
 async fn prepare_media(
     task: &TgDownloadTask,
     records: &[TgDownloadRecord],
-) -> Result<Vec<PreparedMedia>> {
+) -> DeliveryResult<Vec<PreparedMedia>> {
     let mut prepared = Vec::with_capacity(records.len());
     // An unfinished cover sequence still needs its original source ordering.
     // For all other sends, retain the whole album for template expansion only.
@@ -791,88 +711,129 @@ async fn prepare_media(
         {
             continue;
         }
-        let source = super::stg_download::verified_source(task, record)?;
-        let name = rendered_file_name(task, record, records);
-        let mut convert = record.media_type == "image" && rules.image_format != "original";
-        let extension = if convert {
-            if let Some(ext) = photo::animation(&source).await? {
-                convert = false;
-                tracing::info!("检测到动图，跳过静态转换以保留所有帧");
-                Some(ext)
-            } else {
-                Some(rules.image_format.as_str())
-            }
-        } else if record.media_type == "video" && rules.video_mode == "transcode" {
-            Some("mp4")
-        } else if record.media_type == "video"
-            && rules.video_mode == "remux"
-            && Path::new(&name).extension().is_none()
-        {
-            Some(Video::probe(&source).await?.extension)
-        } else {
-            None
-        };
-        let file_name = output_name(name, extension);
-        let destination = processed_file_path(task.task_id, record, &file_name);
-        let checksum_algorithm = checksum_algorithm(rules);
-        let rewrite_checksum = rules.checksum_rewrite && checksum_algorithm != "none";
-        let video = record.media_type == "video" && rules.video_mode != "original";
-        let image = convert.then(|| {
-            (
-                rules.image_max_width,
-                rules.image_format.clone(),
-                rules.image_quality,
-            )
-        });
-        let algorithm = checksum_algorithm.to_owned();
-        let message_id = record.message_id;
-        let (destination, checksum) = async {
-            if let Some(parent) = destination.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let temporary = PendingCopy::new(&destination, video)?;
-            if video {
-                process_video(&source, &temporary.0, task).await?;
-            }
-            media_io(move || {
-                let path = &temporary.0;
-                if let Some((width, format, quality)) = image {
-                    convert_image(&source, path, width, &format, quality)?;
-                } else if !video {
-                    std::fs::copy(&source, path)?;
-                }
-                if !super::stg_download::file_complete(path, None) {
-                    return Err(pipeline_error("处理副本为空"));
-                }
-                if rewrite_checksum {
-                    rewrite_checksum_marker(path, message_id)?;
-                }
-                let checksum = calculate_checksum(path, &algorithm)?;
-                std::fs::rename(path, &destination)?;
-                Ok((destination, checksum))
-            })
+        local::check()?;
+        let item = prepare_item(task, records, record)
             .await
-        }
-        .await
-        .map_err(|error: Error| {
-            pipeline_error(format!(
-                "消息 {message_id} 的处理副本生成失败，已保留进度: {error}"
-            ))
-        })?;
-        prepared.push(PreparedMedia {
-            message_id: record.message_id,
-            processed_path: destination,
-            source_cover: source_cover(task.task_id, record),
-            video: None,
-            file_name,
-            media_type: record.media_type.clone(),
-            caption: render_caption(task, record, records),
-            checksum,
-            checksum_algorithm: (checksum_algorithm != "none")
-                .then(|| checksum_algorithm.to_string()),
-        });
+            .map_err(|err| DeliveryFailure::preparing(record.message_id, err))?;
+        prepared.push(item);
     }
     Ok(prepared)
+}
+
+async fn prepare_item(
+    task: &TgDownloadTask,
+    records: &[TgDownloadRecord],
+    record: &TgDownloadRecord,
+) -> Result<PreparedMedia> {
+    let rules = &task.rules;
+    let source = media_files::verified_source(task, record)?;
+    let name =
+        media_files::output_file_name(record, &source, rendered_file_name(task, record, records))?;
+    let mut convert = record.media_type == "image" && rules.image_format != "original";
+    let extension = if convert {
+        if let Some(ext) = photo::animation(&source).await? {
+            convert = false;
+            tracing::info!("检测到动图，跳过静态转换以保留所有帧");
+            Some(ext)
+        } else {
+            Some(rules.image_format.as_str())
+        }
+    } else if record.media_type == "video" && rules.video_mode == "transcode" {
+        Some("mp4")
+    } else if record.media_type == "video"
+        && rules.video_mode == "remux"
+        && needs_remux_suffix(&name)
+    {
+        Some(Video::probe(&source).await?.extension)
+    } else {
+        None
+    };
+    let file_name = media_output_name(
+        name,
+        extension,
+        record.media_type == "video" && rules.video_mode == "remux",
+    );
+    let destination = processed_file_path(task.task_id, record, &file_name);
+    let checksum_algorithm = checksum_algorithm(rules);
+    let rewrite_checksum = rules.checksum_rewrite && checksum_algorithm != "none";
+    let video = record.media_type == "video" && rules.video_mode != "original";
+    let image = convert.then(|| {
+        (
+            rules.image_max_width,
+            rules.image_format.clone(),
+            rules.image_quality,
+        )
+    });
+    let algorithm = checksum_algorithm.to_owned();
+    let message_id = record.message_id;
+    let (destination, checksum, processed_size) = async {
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let temporary = PendingCopy::new(&destination, video)?;
+        if video {
+            process_video(
+                message_id,
+                &source,
+                &temporary.0,
+                task,
+                crate::config::APPCOFIG.workers.tg_x264_lookahead,
+            )
+            .await?;
+            if rules.video_mode == "transcode" {
+                let _stage = transfer::processing(message_id, Phase::Probing);
+                let actual = Video::probe(&temporary.0).await?;
+                if actual.extension != "mp4" || actual.codec != Some("h264") {
+                    return Err(pipeline_error("转码输出不是 H.264 MP4，已保留原副本"));
+                }
+            }
+        }
+        let _stage = transfer::processing(
+            message_id,
+            if convert {
+                Phase::Converting
+            } else {
+                Phase::Preparing
+            },
+        );
+        media_io(move || {
+            let path = &temporary.0;
+            if let Some((width, format, quality)) = image {
+                convert_image(&source, path, width, &format, quality)?;
+            } else if !video {
+                std::fs::copy(&source, path)?;
+            }
+            if !media_files::file_complete(path, None) {
+                return Err(pipeline_error("处理副本为空"));
+            }
+            if rewrite_checksum {
+                rewrite_checksum_marker(path, message_id)?;
+            }
+            let checksum = calculate_checksum(path, &algorithm)?;
+            let processed_size = std::fs::metadata(path)?.len();
+            std::fs::rename(path, &destination)?;
+            Ok((destination, checksum, processed_size))
+        })
+        .await
+    }
+    .await
+    .map_err(|error: Error| {
+        pipeline_error(format!(
+            "消息 {message_id} 的处理副本生成失败，已保留进度: {error}"
+        ))
+    })?;
+    Ok(PreparedMedia {
+        message_id: record.message_id,
+        processed_path: destination,
+        processed_size: Some(processed_size),
+        source_cover: source_cover(task.task_id, record),
+        video: None,
+        file_name,
+        media_type: record.media_type.clone(),
+        caption: render_caption(task, record, records),
+        checksum,
+        checksum_algorithm: (checksum_algorithm != "none").then(|| checksum_algorithm.to_string()),
+    })
 }
 
 fn telegram_endpoint(api_url: &str, token: &str, method: &str) -> String {
@@ -913,51 +874,6 @@ async fn telegram_client() -> Result<reqwest::Client> {
     builder
         .build()
         .map_err(|error| pipeline_error(format!("创建 Bot API 客户端失败: {error}")))
-}
-
-fn upload_limit(api_url: &str) -> u64 {
-    if api_url.starts_with("http://") || api_url.starts_with("https://") {
-        if api_url.contains("api.telegram.org") {
-            CLOUD_UPLOAD_LIMIT
-        } else {
-            LOCAL_UPLOAD_LIMIT
-        }
-    } else {
-        CLOUD_UPLOAD_LIMIT
-    }
-}
-
-fn ensure_upload_size(path: &Path, api_url: &str) -> Result<u64> {
-    let size = std::fs::metadata(path)?.len();
-    let limit = upload_limit(api_url);
-    if size > limit {
-        return Err(pipeline_error(format!(
-            "文件 {} 大小 {} 字节超过当前 Bot API 上限 {} 字节。大型视频请配置支持大文件的本地 Bot API 服务",
-            path.display(), size, limit
-        )));
-    }
-    Ok(size)
-}
-
-async fn file_part(item: &PreparedMedia) -> Result<Part> {
-    let path = &item.processed_path;
-    let name = &item.file_name;
-    let mime = item
-        .video
-        .as_ref()
-        .map(|info| info.mime)
-        .or_else(|| mime_guess::from_path(name).first_raw())
-        .unwrap_or("application/octet-stream");
-    let file = tokio::fs::File::open(path).await?;
-    let file_length = file.metadata().await?.len();
-    let file = transfer::ProgressReader::tracked(file, Some(file_length));
-    Ok(Part::stream_with_length(
-        reqwest::Body::wrap_stream(ReaderStream::new(file)),
-        file_length,
-    )
-    .file_name(name.to_string())
-    .mime_str(mime)
-    .map_err(|_| pipeline_error("上传文件 MIME 类型无效"))?)
 }
 
 async fn send_form(
@@ -1004,12 +920,20 @@ async fn send_form(
     Ok(value)
 }
 
-fn message_id(value: &Value) -> Result<i32> {
-    value["result"]["message_id"]
+fn bot_message_id(message: &Value, chat_id: &str) -> Result<i32> {
+    let expected = chat_id.trim().parse::<i64>().ok().filter(|id| *id != 0);
+    if expected.is_none() || message["chat"]["id"].as_i64() != expected {
+        return Err(pipeline_error(
+            "Bot API 回执的群组编号缺失或与目标不符，请人工核对目标群组和消息号",
+        ));
+    }
+    message["message_id"]
         .as_i64()
         .and_then(|id| i32::try_from(id).ok())
         .filter(|id| *id > 0)
-        .ok_or_else(|| pipeline_error("Bot API 响应缺少有效 message_id"))
+        .ok_or_else(|| {
+            pipeline_error("Bot API 响应缺少有效 message_id，请人工核对目标群组和消息号")
+        })
 }
 
 fn reply_fields(reply_to: Option<i32>) -> Value {
@@ -1059,7 +983,7 @@ async fn send_text(
                 .replace(token, "[已隐藏]")
         )));
     }
-    message_id(&value)
+    bot_message_id(&value["result"], chat_id)
 }
 
 // Both account and bot paths must agree on the final group type. Classify
@@ -1068,6 +992,7 @@ async fn preflight(item: &mut PreparedMedia, rules: &TgTemplateRules, bot: bool)
     match (item.media_type.as_str(), media_send_mode(item, rules)) {
         ("image", "photo") => photo::classify(item).await?,
         ("video", "video") => {
+            let _stage = transfer::processing(item.message_id, Phase::Probing);
             let info = Video::probe(&item.processed_path).await?;
             item.file_name = photo::with_extension(&item.file_name, info.extension);
             if bot && info.mime != "video/mp4" {
@@ -1091,9 +1016,11 @@ async fn video_fields(
         .video
         .as_ref()
         .ok_or_else(|| pipeline_error("上传视频缺少显示尺寸"))?;
-    let posters = info
-        .posters(&item.processed_path, item.source_cover.as_deref())
-        .await?;
+    let posters = {
+        let _stage = transfer::processing(item.message_id, Phase::Cover);
+        info.posters(&item.processed_path, item.source_cover.as_deref())
+            .await?
+    };
     let mut metadata = json!({"width":info.width,"height":info.height,
         "duration":info.duration.as_secs_f64().round().max(1.) as i32,
         "supports_streaming":info.streaming});
@@ -1144,7 +1071,7 @@ async fn send_one(
     caption: &str,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
-) -> Result<i32> {
+) -> SendResult<i32> {
     let use_photo = item.media_type == "image" && rules.image_send_mode == "photo";
     let use_video = item.media_type == "video" && rules.video_send_mode == "video";
     let method = if use_photo {
@@ -1161,7 +1088,7 @@ async fn send_one(
     } else {
         "document"
     };
-    ensure_upload_size(&item.processed_path, api_url)?;
+    let mut upload = BotUpload::new(api_url);
     let mut form = Form::new().text("chat_id", chat_id.to_string());
     if !caption.is_empty() {
         form = form.text("caption", caption.to_string());
@@ -1175,9 +1102,11 @@ async fn send_one(
     if !use_video && !use_photo {
         form = form.text("disable_content_type_detection", "true");
     }
-    form = form.part(field, file_part(item).await?);
-    let response = send_form(client, api_url, token, method, form).await?;
-    let id = message_id(&response)?;
+    form = form.part(field, upload.part(item).await?);
+    let response = send_form(client, api_url, token, method, form)
+        .await
+        .map_err(SendFailure::submitted)?;
+    let id = bot_message_id(&response["result"], chat_id).map_err(SendFailure::submitted)?;
     check_bot_receipt(item, 1, &response["result"]);
     Ok(id)
 }
@@ -1191,14 +1120,15 @@ async fn send_album(
     caption: &str,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
-) -> Result<Vec<i32>> {
+) -> SendResult<Vec<i32>> {
     let mut form = Form::new().text("chat_id", chat_id.to_string());
     if let Some(reply_to) = reply_to {
         form = form.text("reply_to_message_id", reply_to.to_string());
     }
+    let mut upload = BotUpload::new(api_url);
     let mut media = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        ensure_upload_size(&item.processed_path, api_url)?;
+        let preparing = |error| SendFailure::preparing(index, error);
         let attachment = format!("attach://file{index}");
         let use_photo = item.media_type == "image" && rules.image_send_mode == "photo";
         let use_video = item.media_type == "video" && rules.video_send_mode == "video";
@@ -1214,27 +1144,34 @@ async fn send_album(
             entry["caption"] = json!(caption);
         }
         if use_video {
-            form = video_fields(form, item, Some((&mut entry, index))).await?;
+            form = video_fields(form, item, Some((&mut entry, index)))
+                .await
+                .map_err(preparing)?;
         }
         if !use_video && !use_photo {
             entry["disable_content_type_detection"] = json!(true);
         }
         media.push(entry);
-        form = form.part(format!("file{index}"), file_part(item).await?);
+        form = form.part(
+            format!("file{index}"),
+            upload.part(item).await.map_err(preparing)?,
+        );
     }
-    form = form.text("media", serde_json::to_string(&media)?);
-    let value = send_form(client, api_url, token, "sendMediaGroup", form).await?;
+    form = form.text("media", serde_json::to_string(&media).map_err(Error::from)?);
+    let value = send_form(client, api_url, token, "sendMediaGroup", form)
+        .await
+        .map_err(SendFailure::submitted)?;
     let messages = value["result"]
         .as_array()
-        .ok_or_else(|| pipeline_error("Bot API sendMediaGroup 响应缺少消息列表"))?;
-    let ids = account_publish::checked_receipts(
-        items.len(),
-        messages.iter().map(|message| {
-            message["message_id"]
-                .as_i64()
-                .and_then(|id| i32::try_from(id).ok())
-        }),
-    )?;
+        .ok_or_else(|| pipeline_error("Bot API sendMediaGroup 响应缺少消息列表"))
+        .map_err(SendFailure::submitted)?;
+    let ids = messages
+        .iter()
+        .map(|message| bot_message_id(message, chat_id))
+        .collect::<Result<Vec<_>>>()
+        .map_err(SendFailure::submitted)?;
+    let ids = account_publish::checked_receipts(items.len(), ids.into_iter().map(Some))
+        .map_err(SendFailure::submitted)?;
     for (i, (item, message)) in items.iter().zip(messages).enumerate() {
         check_bot_receipt(item, i + 1, message);
     }
@@ -1265,6 +1202,7 @@ fn account_upload_item(
 ) -> AccountUploadItem {
     let send_mode = media_send_mode(item, rules);
     AccountUploadItem {
+        message_id: item.message_id,
         path: item.processed_path.to_string_lossy().into_owned(),
         source_cover: item.source_cover.clone(),
         video: item.video.clone(),
@@ -1282,7 +1220,7 @@ async fn publish_text(
     chat_type: &str,
     text: &str,
     reply_to: Option<i32>,
-) -> Result<i32> {
+) -> SendResult<i32> {
     match publisher {
         Publisher::Account => {
             account_publish::send_account_text(account_id, chat_id, chat_type, text, reply_to).await
@@ -1292,7 +1230,9 @@ async fn publish_text(
             api_url,
             token,
             ..
-        } => send_text(client, api_url, token, chat_id, text, reply_to).await,
+        } => send_text(client, api_url, token, chat_id, text, reply_to)
+            .await
+            .map_err(SendFailure::submitted),
     }
 }
 
@@ -1305,7 +1245,7 @@ async fn publish_one(
     caption: &str,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
-) -> Result<i32> {
+) -> SendResult<i32> {
     match publisher {
         Publisher::Account => {
             let upload_item = account_upload_item(item, rules);
@@ -1344,7 +1284,7 @@ async fn publish_album(
     caption: &str,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
-) -> Result<Vec<i32>> {
+) -> SendResult<Vec<i32>> {
     match publisher {
         Publisher::Account => {
             let upload_items = items
@@ -1398,12 +1338,13 @@ async fn extract_cover_at(
     timestamp: f64,
     index: usize,
 ) -> Result<()> {
-    let temporary = destination.with_extension("part.jpg");
+    let temp = PendingCopy(destination.with_extension("part.jpg"));
+    let temporary = &temp.0;
     // A one-frame clip or a seek beyond the final PTS can yield a successful
     // command with no file. Retry from the start of this exact video only.
     let mut seek = timestamp;
     loop {
-        if let Err(error) = tokio::fs::remove_file(&temporary).await {
+        if let Err(error) = tokio::fs::remove_file(temporary).await {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(error.into());
             }
@@ -1411,36 +1352,36 @@ async fn extract_cover_at(
         // Be explicit about JPEG's full range. FFmpeg 8 can reject the
         // default limited-range input when a seek yields no decoded frames.
         let filter = info.jpeg_filter(4096);
-        let output = ffmpeg_seek(video, seek)
-            .args([
-                "-map",
-                &info.mapping(),
-                "-vf",
-                &filter,
-                "-frames:v",
-                "1",
-                "-q:v",
-                "3",
-            ])
-            .arg(&temporary)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|error| {
-                pipeline_error(format!("无法启动 ffmpeg 截取封面，原视频已保留: {error}"))
-            })?;
-        if seek > 0.0 && !super::stg_download::file_complete(&temporary, None) {
+        let output = local::output(
+            ffmpeg_seek(video, seek)
+                .args([
+                    "-map",
+                    &info.mapping(),
+                    "-vf",
+                    &filter,
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                ])
+                .arg(temporary),
+        )
+        .await
+        .map_err(|error| {
+            pipeline_error(format!("无法启动 ffmpeg 截取封面，原视频已保留: {error}"))
+        })?;
+        if seek > 0.0 && !media_files::file_complete(temporary, None) {
             seek = 0.0;
             continue;
         }
         if !output.status.success() {
-            let _ = tokio::fs::remove_file(&temporary).await;
+            let _ = tokio::fs::remove_file(temporary).await;
             return Err(pipeline_error(format!(
                 "视频封面截取失败（视频 {}），原视频已保留",
                 index + 1
             )));
         }
-        return finish_generated_file(&temporary, destination).await;
+        return finish_generated_file(temporary, destination).await;
     }
 }
 
@@ -1457,26 +1398,19 @@ async fn write_cover(
     finish_generated_file(&temporary, destination).await
 }
 
-async fn layout_cover(
-    source: PathBuf,
-    layout: &str,
-    number: usize,
-    generated: &mut Vec<PathBuf>,
-) -> Result<PathBuf> {
+async fn layout_cover(source: PathBuf, layout: &str, number: usize) -> Result<PathBuf> {
     if layout == "original" || photo::animation(&source).await?.is_some() {
         return Ok(source);
     }
     // Generated files live under the task/message-specific processing directory.
     // Rebuild on every attempt, including after an interrupted older version.
-    let dir = source.with_file_name(".tgdown-normalized");
-    tokio::fs::create_dir_all(&dir).await?;
-    let destination = dir.join(format!("cover-{layout}-{number}.jpg"));
+    let destination = covers::normalized(&source, layout, number);
+    tokio::fs::create_dir_all(destination.parent().unwrap()).await?;
     let layout = layout.to_owned();
     write_cover(&destination, move |path| {
         normalize_cover(&source, path, &layout)
     })
     .await?;
-    generated.push(destination.clone());
     Ok(destination)
 }
 
@@ -1485,7 +1419,6 @@ async fn extract_video_covers(
     message_id: i32,
     count: usize,
     layout: &str,
-    generated: &mut Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
     let info = Video::probe(video).await?;
     let duration = info.duration.as_secs_f64();
@@ -1498,30 +1431,27 @@ async fn extract_video_covers(
         .enumerate()
     {
         let number = index + 1;
-        let center = parent.join(format!("cover-{message_id}-frame-{number}.jpg"));
+        let center = covers::frame(video, message_id, number, "");
         extract_cover_at(video, &info, &center, timestamp, index).await?;
-        generated.push(center.clone());
         if index == 0 && layout == "landscape" {
             portrait = cover_is_portrait(&center)?;
         }
         if !portrait {
-            paths.push(layout_cover(center, layout, number, generated).await?);
+            paths.push(layout_cover(center, layout, number).await?);
             continue;
         }
         // The already sampled midpoint is the middle column. Sample the
         // other two thirds of this segment without reusing their filenames.
         let offset = duration / (3.0 * count as f64);
-        let left = parent.join(format!("cover-{message_id}-frame-{number}-left.jpg"));
-        let right = parent.join(format!("cover-{message_id}-frame-{number}-right.jpg"));
+        let left = covers::frame(video, message_id, number, "-left");
+        let right = covers::frame(video, message_id, number, "-right");
         extract_cover_at(video, &info, &left, timestamp - offset, index).await?;
         extract_cover_at(video, &info, &right, timestamp + offset, index).await?;
-        generated.extend([left.clone(), right.clone()]);
-        let collage = parent.join(format!("cover-{message_id}-collage-{number}.jpg"));
+        let collage = covers::collage(video, message_id, number);
         write_cover(&collage, move |path| {
             normalize_portrait_collage(&[left, center, right], path, "landscape")
         })
         .await?;
-        generated.push(collage.clone());
         paths.push(collage);
     }
     Ok(paths)
@@ -1539,7 +1469,7 @@ fn preview_frame_path(source: &Path, message_id: i32, index: usize) -> PathBuf {
 }
 
 async fn finish_generated_file(temporary: &Path, destination: &Path) -> Result<()> {
-    if !super::stg_download::file_complete(temporary, None) {
+    if !media_files::file_complete(temporary, None) {
         let _ = tokio::fs::remove_file(temporary).await;
         return Err(pipeline_error("封面或预览文件生成不完整，已保留原件"));
     }
@@ -1550,39 +1480,51 @@ async fn finish_generated_file(temporary: &Path, destination: &Path) -> Result<(
     Ok(())
 }
 
-async fn create_preview_video(source: &Path, destination: &Path, duration_secs: u16) -> Result<()> {
+async fn create_preview_video(
+    message_id: i32,
+    source: &Path,
+    destination: &Path,
+    duration_secs: u16,
+) -> Result<()> {
+    let scope = transfer::processing(message_id, Phase::Preview);
     // Old files may have been interrupted partway through encoding. Only use
     // the output of this successful invocation, in the per-message directory.
-    let temporary = destination.with_extension("part.mp4");
+    let temp = PendingCopy(destination.with_extension("part.mp4"));
+    let temporary = &temp.0;
     let info = Video::probe(source).await?;
-    let output = ffmpeg(source)
-        .args([
-            "-t",
-            &duration_secs.to_string(),
-            "-map",
-            &info.mapping(),
-            "-vf",
-            &info.encode_filter(0),
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "28",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&temporary)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| pipeline_error(format!("无法启动 ffmpeg 生成预览视频: {error}")))?;
+    let output = local::encode(
+        ffmpeg(source)
+            .args([
+                "-t",
+                &duration_secs.to_string(),
+                "-map",
+                &info.mapping(),
+                "-vf",
+                &info.encode_filter(0),
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "28",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(temporary),
+        scope.as_ref(),
+        Some(
+            info.duration
+                .min(Duration::from_secs(u64::from(duration_secs))),
+        ),
+    )
+    .await
+    .map_err(|error| pipeline_error(format!("无法启动 ffmpeg 生成预览视频: {error}")))?;
     if !output.status.success() {
-        let _ = tokio::fs::remove_file(&temporary).await;
+        let _ = tokio::fs::remove_file(temporary).await;
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(pipeline_error(format!(
             "生成预览视频失败: {}",
@@ -1593,7 +1535,7 @@ async fn create_preview_video(source: &Path, destination: &Path, duration_secs: 
             }
         )));
     }
-    finish_generated_file(&temporary, destination).await
+    finish_generated_file(temporary, destination).await
 }
 
 fn preview_timestamps(
@@ -1675,8 +1617,7 @@ async fn publisher(task: &TgDownloadTask) -> Result<Publisher> {
 async fn prepare_covers(
     media: &[PreparedMedia],
     rules: &TgTemplateRules,
-    generated_cover_paths: &mut Vec<PathBuf>,
-) -> Result<Vec<PreparedMedia>> {
+) -> DeliveryResult<Vec<PreparedMedia>> {
     let mut cover_paths: Vec<PathBuf> = Vec::new();
     let mut image_sources = Vec::new();
     if rules.publish_mode == "cover_reply"
@@ -1692,9 +1633,9 @@ async fn prepare_covers(
                     item.processed_path.clone(),
                     &rules.cover_layout,
                     image_sources.len() + 1,
-                    generated_cover_paths,
                 )
-                .await?,
+                .await
+                .map_err(|err| DeliveryFailure::preparing(item.message_id, err))?,
             );
             image_sources.push(item.message_id);
         }
@@ -1711,28 +1652,27 @@ async fn prepare_covers(
         let video_count = videos.len();
         for (index, video) in videos.into_iter().take(total).enumerate() {
             let count = total / video_count + usize::from(index < total % video_count);
-            cover_paths.extend(
-                extract_video_covers(
-                    &video.processed_path,
-                    video.message_id,
-                    count,
-                    &rules.cover_layout,
-                    generated_cover_paths,
-                )
-                .await?,
-            );
+            let _stage = transfer::processing(video.message_id, Phase::Cover);
+            let frames = extract_video_covers(
+                &video.processed_path,
+                video.message_id,
+                count,
+                &rules.cover_layout,
+            )
+            .await
+            .map_err(|err| DeliveryFailure::preparing(video.message_id, err))?;
+            image_sources.extend(std::iter::repeat_n(video.message_id, frames.len()));
+            cover_paths.extend(frames);
         }
     }
     Ok(cover_paths
         .into_iter()
-        .enumerate()
-        .map(|(index, path)| PreparedMedia {
-            // Generated video frames do not represent an uploaded source image.
-            message_id: image_sources
-                .get(index)
-                .copied()
-                .unwrap_or(i32::MIN + index as i32),
+        .zip(image_sources)
+        .map(|(path, message_id)| PreparedMedia {
+            // The original video owns its frames; only image sources get photo receipts.
+            message_id,
             file_name: file_stem_or_default(&path).to_owned(),
+            processed_size: None,
             processed_path: path,
             source_cover: None,
             video: None,
@@ -1753,12 +1693,31 @@ struct Destination<'a> {
 }
 
 impl Destination<'_> {
+    async fn preflight(&self, item: &mut PreparedMedia) -> Result<()> {
+        let bot = if let Publisher::BotApi { api_url, .. } = self.publisher {
+            BotUpload::new(api_url).preflight(item).await?;
+            true
+        } else {
+            false
+        };
+        preflight(item, self.rules, bot).await
+    }
+
     async fn send(
         &self,
         items: &[PreparedMedia],
         caption: &str,
         reply_to: Option<i32>,
-    ) -> Result<Vec<i32>> {
+    ) -> SendResult<Vec<i32>> {
+        local::admitted(Box::pin(self.send_admitted(items, caption, reply_to))).await
+    }
+
+    async fn send_admitted(
+        &self,
+        items: &[PreparedMedia],
+        caption: &str,
+        reply_to: Option<i32>,
+    ) -> SendResult<Vec<i32>> {
         let Self {
             publisher,
             account,
@@ -1767,7 +1726,7 @@ impl Destination<'_> {
             rules,
         } = self;
         let ids = match items {
-            [] if caption.trim().is_empty() => return Err(pipeline_error("不能发送空标题")),
+            [] if caption.trim().is_empty() => return Err(pipeline_error("不能发送空标题").into()),
             [] => vec![
                 publish_text(publisher, *account, chat_id, chat_type, caption, reply_to).await?,
             ],
@@ -1785,6 +1744,7 @@ impl Destination<'_> {
             }
         };
         account_publish::checked_receipts(items.len().max(1), ids.into_iter().map(Some))
+            .map_err(SendFailure::submitted)
     }
 }
 
@@ -1801,10 +1761,10 @@ async fn publish_primary(
     batch: &mut [TgDownloadRecord],
     media: &[PreparedMedia],
     journal: &impl Journal,
-) -> Result<bool> {
+) -> DeliveryResult<bool> {
     let rules = target.rules;
     let mode = rules.publish_mode.as_str();
-    let bot = matches!(target.publisher, Publisher::BotApi { .. });
+    let scope = receipts::Scope::new(rules, Some(target.chat_id));
     // A bad video must fail before a separate cover or title is posted.
     // Classify only the send copy so persisted records stay resumable.
     let mut pending = batch
@@ -1813,48 +1773,91 @@ async fn publish_primary(
         .filter(|(_, record)| needs_primary(record, rules))
         .map(|(index, record)| prepared_for(media, record).map(|item| (index, item.clone())))
         .collect::<Result<Vec<_>>>()?;
-    for (_, item) in &mut pending {
-        preflight(item, rules, bot).await?;
+    let reply = matches!(mode, "cover_reply" | "text_reply");
+    let title_item = if reply {
+        captions::reply_title(batch, media, rules)
+    } else {
+        None
+    };
+    let title = title_item
+        .as_ref()
+        .map(|(_, text)| text.as_str())
+        .unwrap_or_default();
+    for (index, item) in &mut pending {
+        // Cover mode only replies with videos. Selected (possibly normalized)
+        // cover images are checked below; unused originals are never uploaded.
+        if mode == "cover_reply" && batch[*index].media_type != "video" {
+            continue;
+        }
+        if reply && item.caption == title {
+            item.caption.clear();
+        }
+        if mode != "album" {
+            captions::check_length(item.message_id, &item.caption, false)?;
+        }
+        target
+            .preflight(item)
+            .await
+            .map_err(|e| DeliveryFailure::preparing(item.message_id, e))?;
     }
     let mut root = batch.iter().find_map(|r| r.publish_root_message_id);
-    let mut generated = Vec::new();
     if matches!(mode, "cover_reply" | "text_reply") {
         let cover_sent = batch.iter().any(|r| r.cover_published);
         if cover_sent && root.is_none() {
-            return Err(pipeline_error(
-                "历史封面已发但回复目标未知，请先在目标群组手动核对",
-            ));
+            return Err(
+                pipeline_error("历史封面已发但回复目标未知，请先在目标群组手动核对").into(),
+            );
         }
         let sent = batch.iter().map(|r| r.cover_frames_sent).max().unwrap_or(0);
         if !cover_sent && (root.is_none() || sent > 0) {
-            let mut covers = prepare_covers(media, rules, &mut generated).await?;
-            let title = media
-                .iter()
-                .find(|m| !m.caption.trim().is_empty())
-                .map(|m| m.caption.as_str())
-                .unwrap_or_default();
-            if sent > covers.len() || (sent > 0 && root.is_none()) {
-                return Err(pipeline_error("封面进度与当前文件不符，请核对发布记录"));
+            let mut covers = prepare_covers(media, rules).await?;
+            if let Some((id, _)) = &title_item {
+                if sent == 0 {
+                    captions::check_length(*id, title, covers.is_empty())?;
+                }
             }
-            if covers.is_empty() && !title.is_empty() {
-                if !journal.begin(batch, rules.send_interval_secs).await? {
+            if sent > covers.len() || (sent > 0 && root.is_none()) {
+                return Err(pipeline_error("封面进度与当前文件不符，请核对发布记录").into());
+            }
+            if let Some((title_source, _)) = title_item.as_ref().filter(|_| covers.is_empty()) {
+                let sources = [*title_source];
+                if !journal
+                    .begin(batch, &sources, rules.send_interval_secs)
+                    .await?
+                {
                     return Ok(false);
                 }
-                let id = target.send(&[], title, None).await?[0];
+                let id = target
+                    .send(&[], title, None)
+                    .await
+                    .map_err(|e| e.for_sources("标题发送", &sources))?[0];
+                receipts::check_new(batch, &[id], false, scope)
+                    .map_err(|e| SendFailure::submitted(e).for_sources("标题发送", &sources))?;
+                if let Some(owner) = batch.iter_mut().find(|r| r.message_id == sources[0]) {
+                    owner.cover_message_ids.push(id);
+                }
                 root = Some(id);
                 record_cover(batch, id, 0, true);
-                journal.confirm_delivery(batch).await?;
+                journal.confirm_delivery(batch, &sources).await?;
             } else if covers.is_empty()
                 && mode == "cover_reply"
                 && media.iter().any(|m| m.media_type != "video")
             {
-                return Err(pipeline_error(
-                    "没有可用的封面或标题，未发布非视频媒体，已保留原件",
-                ));
+                return Err(
+                    pipeline_error("没有可用的封面或标题，未发布非视频媒体，已保留原件").into(),
+                );
+            }
+            if mode == "cover_reply" && covers.is_empty() && title.is_empty() {
+                for record in &mut *batch {
+                    record.without_cover = true;
+                }
             }
             let mut done = sent;
             for cover in &mut covers[sent..] {
-                preflight(cover, rules, bot).await?;
+                target
+                    .preflight(cover)
+                    .await
+                    .map_err(|e| DeliveryFailure::preparing(cover.message_id, e))?;
             }
             let remaining = &covers[sent..];
             let groups = account_publish::compatible_album_ranges(remaining, |m| {
@@ -1862,12 +1865,19 @@ async fn publish_primary(
             });
             for range in groups {
                 let chunk = &remaining[range];
-                if !journal.begin(batch, rules.send_interval_secs).await? {
+                let sources: Vec<_> = chunk.iter().map(|m| m.message_id).collect();
+                if !journal
+                    .begin(batch, &sources, rules.send_interval_secs)
+                    .await?
+                {
                     return Ok(false);
                 }
                 let ids = target
                     .send(chunk, if done == 0 { title } else { "" }, root)
-                    .await?;
+                    .await
+                    .map_err(|e| e.for_sources("封面发送", &sources))?;
+                receipts::check_new(batch, &ids, false, scope)
+                    .map_err(|e| SendFailure::submitted(e).for_sources("封面发送", &sources))?;
                 let id = *root.get_or_insert(ids[0]);
                 done += ids.len();
                 for (cover, receipt) in chunk.iter().zip(ids) {
@@ -1877,10 +1887,14 @@ async fn publish_primary(
                     {
                         record.published_message_ids.push(receipt);
                         record.cover_image_confirmed = true;
+                    } else if let Some(owner) =
+                        batch.iter_mut().find(|r| r.message_id == cover.message_id)
+                    {
+                        owner.cover_message_ids.push(receipt);
                     }
                 }
                 record_cover(batch, id, done, done == covers.len());
-                journal.confirm_delivery(batch).await?;
+                journal.confirm_delivery(batch, &sources).await?;
             }
         }
     }
@@ -1894,16 +1908,42 @@ async fn publish_primary(
     let groups = account_publish::compatible_album_ranges(&pending, |(_, item)| {
         account_publish::album_class(&item.media_type, media_send_mode(item, rules))
     });
+    if mode == "album" {
+        // Check actual captions of all outgoing chunks before the first send.
+        for range in &groups {
+            for chunk in pending[range.clone()].chunks(limit) {
+                if let Some((_, item)) = chunk.iter().find(|(_, m)| !m.caption.trim().is_empty()) {
+                    captions::check_length(item.message_id, &item.caption, false)?;
+                }
+            }
+        }
+    }
     for range in groups {
         for chunk in pending[range].chunks(limit) {
             let items = chunk
                 .iter()
                 .map(|(_, item)| item.clone())
                 .collect::<Vec<_>>();
-            if !journal.begin(batch, rules.send_interval_secs).await? {
+            let sources: Vec<_> = items.iter().map(|m| m.message_id).collect();
+            if !journal
+                .begin(batch, &sources, rules.send_interval_secs)
+                .await?
+            {
                 return Ok(false);
             }
-            let ids = target.send(&items, &items[0].caption, root).await?;
+            // Telegram uses the first item's caption for a media group. Use
+            // the first non-empty rendered caption in *this* outgoing chunk,
+            // so reordering, splitting, and retrying do not move receipts.
+            let caption = items
+                .iter()
+                .map(|i| i.caption.as_str())
+                .find(|caption| !caption.trim().is_empty())
+                .unwrap_or_default();
+            let ids = transfer::primary_upload(target.send(&items, caption, root))
+                .await
+                .map_err(|e| e.for_sources("媒体发布", &sources))?;
+            receipts::check_new(batch, &ids, false, scope)
+                .map_err(|e| SendFailure::submitted(e).for_sources("媒体发布", &sources))?;
             if root.is_none() && matches!(mode, "album" | "individual") {
                 root = Some(ids[0]);
                 for record in &mut *batch {
@@ -1913,12 +1953,11 @@ async fn publish_primary(
             for ((index, _), id) in chunk.iter().zip(ids) {
                 batch[*index].published_message_ids.push(id);
             }
-            journal.confirm_delivery(batch).await?;
+            journal.confirm_delivery(batch, &sources).await?;
         }
     }
-    if rules.cleanup_local_files {
-        remove_generated(generated).await;
-    }
+    // Receipt-backed cleanup runs after the entire batch (including preview)
+    // commits. It also reconstructs covers generated before a pause or crash.
     Ok(true)
 }
 
@@ -1934,60 +1973,70 @@ async fn remove_generated(paths: Vec<PathBuf>) {
 
 async fn publish_previews(
     target: &Destination<'_>,
+    scope: receipts::Scope,
     batch: &mut [TgDownloadRecord],
     media: &[PreparedMedia],
     journal: &impl Journal,
-) -> Result<bool> {
+) -> DeliveryResult<bool> {
     let rules = target.rules;
     for index in 0..batch.len() {
         if !needs_preview(&batch[index], rules) {
             continue;
         }
-        let item = prepared_for(media, &batch[index])?;
+        let sources = [batch[index].message_id];
+        let preparing = |e| DeliveryFailure::preparing(sources[0], e);
+        let item = prepared_for(media, &batch[index]).map_err(preparing)?;
         let sent = batch[index].preview_frames_sent;
         let clip = preview_video_path(&item.processed_path, item.message_id);
         let root = match batch[index].preview_root_message_id {
             Some(root) if root > 0 => root,
             None if sent == 0 => {
-                create_preview_video(&item.processed_path, &clip, rules.preview_duration_secs)
-                    .await?;
-                let caption = if rules.preview_caption_mode == "original" {
-                    item.caption.as_str()
-                } else {
-                    ""
-                };
+                create_preview_video(
+                    item.message_id,
+                    &item.processed_path,
+                    &clip,
+                    rules.preview_duration_secs,
+                )
+                .await
+                .map_err(preparing)?;
+                let caption = captions::preview_caption(rules, &batch[index], &item.caption, batch);
                 let mut preview = PreparedMedia {
+                    processed_size: None,
                     processed_path: clip.clone(),
                     source_cover: None,
                     video: None,
                     file_name: format!("preview-{}.mp4", item.message_id),
                     ..item.clone()
                 };
-                preflight(
-                    &mut preview,
-                    rules,
-                    matches!(target.publisher, Publisher::BotApi { .. }),
-                )
-                .await?;
+                target.preflight(&mut preview).await.map_err(preparing)?;
                 if !journal
-                    .begin(batch, rules.preview_send_interval_secs)
+                    .begin(batch, &sources, rules.preview_send_interval_secs)
                     .await?
                 {
                     return Ok(false);
                 }
-                let root = target.send(&[preview], caption, None).await?[0];
+                let root = target
+                    .send(&[preview], &caption, None)
+                    .await
+                    .map_err(|e| e.for_sources("预览视频发送", &sources))?[0];
+                receipts::check_new(batch, &[root], true, scope)
+                    .map_err(|e| SendFailure::submitted(e).for_sources("预览视频发送", &sources))?;
                 batch[index].preview_root_message_id = Some(root);
                 batch[index].preview_published = rules.preview_frame_count == 0;
-                journal.confirm_delivery(batch).await?;
+                journal.confirm_delivery(batch, &sources).await?;
                 root
             }
-            _ => return Err(pipeline_error("预览回执异常，请核对预览目标群组")),
+            _ => return Err(pipeline_error("预览回执异常，请核对预览目标群组").into()),
         };
         // Store the clip receipt before extracting frames. A failed ffmpeg run
         // or a later album failure must never cause a second clip to be sent.
         remove_generated(vec![clip]).await;
-        let frames =
-            extract_preview_frames(&item.processed_path, item.message_id, rules, sent).await?;
+        let frames = {
+            let _stage = transfer::processing(item.message_id, Phase::PreviewFrames);
+            extract_preview_frames(&item.processed_path, item.message_id, rules, sent)
+                .await
+                .map_err(preparing)?
+        };
         let total = sent + frames.len();
         remove_generated(
             (0..sent)
@@ -2000,6 +2049,7 @@ async fn publish_previews(
             .enumerate()
             .map(|(i, path)| PreparedMedia {
                 message_id: item.message_id,
+                processed_size: None,
                 processed_path: path,
                 source_cover: None,
                 video: None,
@@ -2011,12 +2061,7 @@ async fn publish_previews(
             })
             .collect::<Vec<_>>();
         for frame in &mut remaining {
-            preflight(
-                frame,
-                rules,
-                matches!(target.publisher, Publisher::BotApi { .. }),
-            )
-            .await?;
+            target.preflight(frame).await.map_err(preparing)?;
         }
         let groups = account_publish::compatible_album_ranges(&remaining, |m| {
             account_publish::album_class(&m.media_type, media_send_mode(m, rules))
@@ -2024,15 +2069,23 @@ async fn publish_previews(
         for range in groups {
             let chunk = &remaining[range];
             if !journal
-                .begin(batch, rules.preview_send_interval_secs)
+                .begin(batch, &sources, rules.preview_send_interval_secs)
                 .await?
             {
                 return Ok(false);
             }
-            let ids = target.send(chunk, "", Some(root)).await?;
+            let ids = target
+                .send(chunk, "", Some(root))
+                .await
+                .map_err(|e| e.for_sources("预览帧发送", &sources))?;
+            receipts::check_new(batch, &ids, true, scope)
+                .map_err(|e| SendFailure::submitted(e).for_sources("预览帧发送", &sources))?;
+            batch[index]
+                .preview_frame_message_ids
+                .extend_from_slice(&ids);
             batch[index].preview_frames_sent += ids.len();
             batch[index].preview_published = batch[index].preview_frames_sent == total;
-            journal.confirm_delivery(batch).await?;
+            journal.confirm_delivery(batch, &sources).await?;
             remove_generated(chunk.iter().map(|m| m.processed_path.clone()).collect()).await;
         }
         if !batch[index].preview_published {
@@ -2045,22 +2098,31 @@ async fn publish_previews(
 
 // The temporary source has already been verified by the downloader. Keep the
 // original filename, caption and bytes, independent of any legacy template edits.
-fn forward_media(task: &TgDownloadTask, batch: &[TgDownloadRecord]) -> Result<Vec<PreparedMedia>> {
+fn forward_media(
+    task: &TgDownloadTask,
+    batch: &[TgDownloadRecord],
+) -> DeliveryResult<Vec<PreparedMedia>> {
     batch
         .iter()
         .filter(|r| needs_primary(r, &task.rules))
         .map(|record| {
             if !record.forward_via_upload || record.media_type == "message" {
-                return Err(pipeline_error(
-                    "相册转发方式不一致，已停止发送，请核对来源消息",
-                ));
+                return Err(
+                    pipeline_error("相册转发方式不一致，已停止发送，请核对来源消息").into(),
+                );
             }
+            let source = media_files::verified_source(task, record)
+                .map_err(|e| DeliveryFailure::preparing(record.message_id, e))?;
+            let file_name =
+                media_files::output_file_name(record, &source, record.original_file_name.clone())
+                    .map_err(|e| DeliveryFailure::preparing(record.message_id, e))?;
             Ok(PreparedMedia {
                 message_id: record.message_id,
-                processed_path: super::stg_download::verified_source(task, record)?,
+                processed_size: None,
+                processed_path: source,
                 source_cover: source_cover(task.task_id, record),
                 video: None,
-                file_name: record.original_file_name.clone(),
+                file_name,
                 media_type: record.media_type.clone(),
                 caption: record.caption.clone(),
                 checksum: None,
@@ -2074,7 +2136,8 @@ pub(super) async fn process_and_publish(
     task: &TgDownloadTask,
     batch: &mut [TgDownloadRecord],
     journal: &impl Journal,
-) -> Result<bool> {
+) -> DeliveryResult<bool> {
+    receipts::validate(task, batch.iter())?;
     let rules = &task.rules;
     let account = task.upload_account_id.unwrap_or(task.account_id);
     let chat_id = task.target_chat_id.as_deref().unwrap_or_default();
@@ -2083,9 +2146,7 @@ pub(super) async fn process_and_publish(
     let preview = batch.iter().any(|r| needs_preview(r, rules));
     if rules.publish_mode == "forward" {
         if rules.preview_enabled || rules.upload_mode != "account" {
-            return Err(pipeline_error(
-                "原样转发只支持已登录账号，不能同时生成视频预览",
-            ));
+            return Err(pipeline_error("原样转发只支持已登录账号，不能同时生成视频预览").into());
         }
         if !primary {
             return Ok(true);
@@ -2109,7 +2170,7 @@ pub(super) async fn process_and_publish(
             .filter(|r| needs_primary(r, rules))
             .map(|r| r.message_id)
             .collect::<Vec<_>>();
-        if !journal.begin(batch, rules.send_interval_secs).await? {
+        if !journal.begin(batch, &ids, rules.send_interval_secs).await? {
             return Ok(false);
         }
         let receipts = account_publish::forward_account_messages(
@@ -2120,7 +2181,10 @@ pub(super) async fn process_and_publish(
             chat_type,
             &ids,
         )
-        .await?;
+        .await
+        .map_err(|e| e.for_sources("原样转发", &ids))?;
+        receipts::check_new(batch, &receipts, false, receipts::Scope::for_task(task))
+            .map_err(|e| SendFailure::submitted(e).for_sources("原样转发", &ids))?;
         for (record, id) in batch
             .iter_mut()
             .filter(|r| needs_primary(r, rules))
@@ -2128,7 +2192,7 @@ pub(super) async fn process_and_publish(
         {
             record.published_message_ids.push(id);
         }
-        journal.confirm_delivery(batch).await?;
+        journal.confirm_delivery(batch, &ids).await?;
         return Ok(true);
     }
     if !primary && !preview && !batch.iter().any(|r| needs_processing(r, rules)) {
@@ -2162,7 +2226,6 @@ fn record_prepared(
     // A restored batch can contain previously cleaned members. Preflight each
     // pending message before the first send and leave completed metadata intact.
     for record in batch {
-        record.publish_in_progress = false;
         if !needs_primary(record, rules)
             && !needs_preview(record, rules)
             && !needs_processing(record, rules)
@@ -2171,11 +2234,14 @@ fn record_prepared(
         }
         let item = prepared_for(media, record)?;
         record.processed_path = Some(item.processed_path.to_string_lossy().into_owned());
+        record.processed_size = item.processed_size;
         record.checksum.clone_from(&item.checksum);
         record
             .checksum_algorithm
             .clone_from(&item.checksum_algorithm);
-        record.error = None;
+        if rules.publish_mode == "none" && !rules.preview_enabled {
+            record.error = None;
+        }
     }
     Ok(())
 }
@@ -2186,9 +2252,20 @@ async fn publish_prepared(
     batch: &mut [TgDownloadRecord],
     media: &[PreparedMedia],
     journal: &impl Journal,
-) -> Result<bool> {
+) -> DeliveryResult<bool> {
     let rules = &task.rules;
+    receipts::validate(task, batch.iter())?;
     record_prepared(batch, media, rules)?;
+    if rules.preview_enabled && rules.preview_caption_mode == "original" {
+        for record in batch
+            .iter()
+            .filter(|row| needs_preview(row, rules) && row.preview_root_message_id.is_none())
+        {
+            let item = prepared_for(media, record)?;
+            let caption = captions::preview_caption(rules, record, &item.caption, batch);
+            captions::check_length(item.message_id, &caption, false)?;
+        }
+    }
     let account = task.upload_account_id.unwrap_or(task.account_id);
     if batch.iter().any(|r| needs_primary(r, rules)) {
         let target = Destination {
@@ -2220,7 +2297,14 @@ async fn publish_prepared(
                 .unwrap_or_default(),
             rules: &preview_rules,
         };
-        return publish_previews(&target, batch, media, journal).await;
+        return publish_previews(
+            &target,
+            receipts::Scope::for_task(task),
+            batch,
+            media,
+            journal,
+        )
+        .await;
     }
     Ok(true)
 }
@@ -2231,6 +2315,23 @@ mod tests {
         cover_canvas_size, process_hashtags, sample_video_timestamps, sanitized_name,
         valid_bot_api_url,
     };
+
+    #[test]
+    fn lookahead_is_specific_to_the_main_video_stream_and_keeps_the_old_default() {
+        for frames in [None, Some(0), Some(8)] {
+            let mut command = super::Command::new("ffmpeg");
+            super::main_video_rate_control(&mut command, 23, frames);
+            let mut args = command.as_std().get_args();
+            assert!(args.by_ref().take(2).eq(["-crf:v:0", "23"]));
+            if let Some(n) = frames {
+                assert!(args
+                    .by_ref()
+                    .take(2)
+                    .eq(["-rc-lookahead:v:0", &n.to_string()]));
+            }
+            assert!(args.next().is_none());
+        }
+    }
 
     #[test]
     fn optional_nice_preserves_ffmpeg_arguments_and_handles_missing_utility() {
@@ -2292,7 +2393,7 @@ mod tests {
 
     #[test]
     fn hashtags_can_be_removed_or_selected() {
-        assert_eq!(process_hashtags("标题 #xxx #1ddd", "remove"), "标题");
+        assert_eq!(process_hashtags("标题 #xxx #1ddd", "remove"), "标题  ");
         assert_eq!(process_hashtags("标题 #xxx #1ddd", "only"), "#xxx #1ddd");
     }
 
@@ -2315,10 +2416,17 @@ mod tests {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
-    use crate::service::tg::stg_download::tests::{download_record, filter_task};
+    use crate::service::tg::test_fixtures::download_record;
+    fn filter_task() -> TgDownloadTask {
+        let mut task = crate::service::tg::test_fixtures::filter_task();
+        task.target_chat_id = Some("-123".into());
+        task
+    }
     use std::sync::{Arc, Mutex};
 
     include!("media_pipeline/delivery_cases.rs");
+    include!("media_pipeline/bot_upload_cases.rs");
+    include!("media_pipeline/caption_cases.rs");
 
     #[derive(Default)]
     struct Checkpoints {
@@ -2327,7 +2435,7 @@ mod delivery_tests {
     }
 
     impl Journal for Checkpoints {
-        async fn begin(&self, _: &[TgDownloadRecord], _: u16) -> Result<bool> {
+        async fn begin(&self, _: &[TgDownloadRecord], _: &[i32], _: u16) -> Result<bool> {
             Ok(self.pause_after != Some(self.saved.lock().unwrap().len()))
         }
         async fn confirm(&self, batch: &[TgDownloadRecord]) -> Result<()> {
@@ -2474,12 +2582,15 @@ mod delivery_tests {
     }
 
     fn reply(id: i32) -> String {
-        format!("{}", json!({"ok":true,"result":{"message_id":id}}))
+        format!(
+            "{}",
+            json!({"ok":true,"result":{"message_id":id,"chat":{"id":-123}}})
+        )
     }
     fn album(ids: std::ops::Range<i32>) -> String {
         format!(
             "{}",
-            json!({"ok":true,"result":ids.map(|id|json!({"message_id":id})).collect::<Vec<_>>()})
+            json!({"ok":true,"result":ids.map(|id|json!({"message_id":id,"chat":{"id":-123}})).collect::<Vec<_>>()})
         )
     }
     fn file_record(dir: &TempDir, id: i32, kind: &str) -> TgDownloadRecord {
@@ -2723,9 +2834,11 @@ mod delivery_tests {
             Ok(())
         }));
         ready.await.unwrap();
-        let response = crate::service::tg::stg_download::list_tasks()
-            .await
-            .into_response();
+        let response = crate::service::tg::stg_download::task_list(
+            crate::common::validatedquery::VQuery(Default::default()),
+        )
+        .await
+        .into_response();
         assert!(response.status().is_success());
         resume.send(()).unwrap();
         job.await.unwrap().unwrap();
@@ -3063,10 +3176,14 @@ mod delivery_tests {
         record.local_path = Some(video.to_string_lossy().into_owned());
         let media = prepare_media(&task, &[record]).await.unwrap();
         for attempt in 0..2 {
-            let mut generated = Vec::new();
-            let covers = prepare_covers(&media, &task.rules, &mut generated)
-                .await
-                .unwrap();
+            let video_path = &media[0].processed_path;
+            let generated = vec![
+                covers::frame(video_path, 7, 1, ""),
+                covers::frame(video_path, 7, 1, "-left"),
+                covers::frame(video_path, 7, 1, "-right"),
+                covers::collage(video_path, 7, 1),
+            ];
+            let covers = prepare_covers(&media, &task.rules).await.unwrap();
             assert_eq!(covers.len(), 1);
             let canvas = image::open(&covers[0].processed_path).unwrap().into_rgb8();
             assert_eq!(canvas.dimensions(), (1280, 720));
@@ -3088,15 +3205,17 @@ mod delivery_tests {
         }
         // For a regular cover the video contributes just its middle frame.
         task.rules.cover_layout = "square".into();
-        let mut generated = Vec::new();
-        let square = prepare_covers(&media, &task.rules, &mut generated)
-            .await
-            .unwrap();
+        let square = prepare_covers(&media, &task.rules).await.unwrap();
         let canvas = image::open(&square[0].processed_path).unwrap().into_rgb8();
         assert_eq!(canvas.dimensions(), (1080, 1080));
         assert!(canvas.get_pixel(540, 540).0[1] > 200);
-        assert_eq!(generated.len(), 2);
-        remove_generated(generated).await;
+        let frame = covers::frame(&media[0].processed_path, 7, 1, "");
+        assert_eq!(
+            square[0].processed_path,
+            covers::normalized(&frame, "square", 1)
+        );
+        assert!(frame.is_file());
+        remove_generated(vec![frame, square[0].processed_path.clone()]).await;
         assert_eq!(
             std::fs::read(&video).unwrap(),
             std::fs::read(&media[0].processed_path).unwrap()
@@ -3159,11 +3278,11 @@ mod delivery_tests {
         assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "96,72");
         let (publisher, requests, handle) = mock_publisher(vec![
             reply(501),
-            reply(502),
-            album(510..520),
+            reply(502).replace("-123", "-12345"),
+            album(510..520).replace("-123", "-12345"),
             "invalid".into(),
-            album(520..522),
-            reply(600),
+            album(520..522).replace("-123", "-12345"),
+            reply(600).replace("-123", "-12345"),
         ])
         .await;
         let journal = Checkpoints::default();

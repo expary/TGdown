@@ -77,6 +77,18 @@ function browse() {
     until.value = view.value?.latest
   }
 }
+function seek(event: Event) {
+  const slider = event.target as HTMLInputElement
+  until.value = Number(slider.value)
+  // Reset the thumb even when two successive inputs select the same bucket.
+  if (view.value) slider.value = String(view.value.end)
+}
+function nudge(direction: number) {
+  const current = view.value
+  if (!current) return
+  const step = current.raw ? 2000 : 60000
+  until.value = Math.max(current.minEnd, Math.min(current.latest, current.end + direction * step))
+}
 function move(direction: number) {
   const current = view.value
   if (!current) return
@@ -325,7 +337,9 @@ const options = computed<EChartsOption>(() => {
             :max="view.latest"
             step="any"
             :value="view.end"
-            @input="until = Number(($event.target as HTMLInputElement).value)"
+            @input="seek"
+            @keydown.left.prevent="nudge(-1)"
+            @keydown.right.prevent="nudge(1)"
           />
           <button
             type="button"

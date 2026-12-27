@@ -32,7 +32,7 @@ const formatDuration = (seconds?: number | null) => {
 
 const transfer = computed(() => {
   const progress = props.progress
-  if (!progress || progress.phase === 'idle') return null
+  if (!progress || progress.phase === 'idle' || progress.phase === 'processing') return null
   if (props.taskStatus && !['pending', 'running', 'pausing'].includes(props.taskStatus)) {
     return null
   }

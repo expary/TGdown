@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElAvatar, ElButton, ElCard, ElCol, ElEmpty, ElRow, ElSkeleton, ElTag } from 'element-plus'
 import { useI18n } from '@/hooks/web/useI18n'
@@ -7,31 +7,38 @@ import { useUserStore } from '@/store/modules/user'
 import type { getDashboardTemplates } from '@/api/dashboard/tg'
 import PeerIdentity from '@/views/Tg/Download/components/PeerIdentity.vue'
 import RecentTasks from './components/RecentTasks.vue'
-import { useTgDashboard, isActiveTask } from './useTgDashboard'
+import { dashboardDate } from './taskHistory'
+import { useTgDashboard } from './useTgDashboard'
 
 const { t } = useI18n()
 const router = useRouter()
 const userStore = useUserStore()
-const { personal, bots, tasks, templates, statusLabel, loading, error, refresh, tasksUnavailable } =
-  useTgDashboard(true)
-const updatedAt = ref('')
-watch(tasks, () => {
-  updatedAt.value = new Date().toLocaleTimeString([], { hour12: false })
-})
+const {
+  personal,
+  bots,
+  tasks,
+  taskTotal,
+  taskPage,
+  activeCount,
+  changePage,
+  updatedAt,
+  templates,
+  statusLabel,
+  loading,
+  error,
+  refresh,
+  tasksUnavailable
+} = useTgDashboard(true, 'workplace')
 const accounts = computed(() => [...(personal.value?.list ?? []), ...(bots.value?.list ?? [])])
 const stats = computed(() => [
   { label: t('analysis.telegramAccounts'), value: personal.value?.total },
   { label: t('analysis.botAccounts'), value: bots.value?.total },
   {
     label: t('workplace.activeTasks'),
-    value: tasks.value?.filter(isActiveTask).length
+    value: activeCount.value
   }
 ])
 const accountName = (id: string) => accounts.value.find((account) => account.id === id)?.name || id
-const formatDate = (value: string) => {
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
-}
 type DashboardTemplate = Awaited<ReturnType<typeof getDashboardTemplates>>['list'][number]
 const rangeLabel = (item: DashboardTemplate) => {
   if (item.download_mode === 'monitor') return t('workplace.monitorOnly')
@@ -92,7 +99,7 @@ const shortcuts = computed(() =>
             <div class="heading recent-heading">
               <span class="task-heading">
                 {{ t('workplace.recentTasks') }}
-                <span v-if="tasks" class="task-count">{{ tasks.length.toLocaleString() }}</span>
+                <span v-if="tasks" class="task-count">{{ taskTotal?.toLocaleString() }}</span>
               </span>
               <span v-if="updatedAt" class="task-update" :class="{ stale: tasksUnavailable }">
                 {{
@@ -110,6 +117,9 @@ const shortcuts = computed(() =>
             <RecentTasks
               v-if="tasks?.length"
               :tasks="tasks"
+              :total="taskTotal ?? 0"
+              :page="taskPage"
+              @change-page="changePage"
               :account-name="accountName"
               :status-label="statusLabel"
               :unavailable="tasksUnavailable"
@@ -156,7 +166,7 @@ const shortcuts = computed(() =>
                         ·
                         {{
                           account.last_login_at
-                            ? formatDate(account.last_login_at)
+                            ? dashboardDate(account.last_login_at, t('workplace.unknownZone'))
                             : t('workplace.noLogin')
                         }}</template
                       ></span

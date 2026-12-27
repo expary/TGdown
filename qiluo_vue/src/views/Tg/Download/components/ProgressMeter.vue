@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import type { TgTransferProgress } from '@/api/tgdownload'
 
 const props = defineProps<{
   label: string
@@ -8,6 +9,7 @@ const props = defineProps<{
   taskStatus?: string
   compact?: boolean
   upload?: boolean
+  transfer?: TgTransferProgress | null
 }>()
 
 const emptyText = computed(() => {
@@ -26,32 +28,79 @@ const emptyText = computed(() => {
   }
 })
 
-// Avoid rounding an incomplete batch up to 100%, even for large histories.
-const percent = computed(() => {
+// Each confirmed source contributes one item. A pending album contributes
+// the uploaded fraction of each primary file, including members already
+// staged in Telegram. The server commits their receipts together.
+const live = computed(() => {
+  const { transfer, taskStatus, total, done } = props
+  if (
+    !total ||
+    done == null ||
+    done >= total ||
+    taskStatus !== 'running' ||
+    transfer?.phase !== 'uploading'
+  )
+    return null
+  const files = transfer.files?.filter((file) => file.phase === 'uploading' && file.primary_upload)
+  if (!files?.length || files.length > total - done) return null
+  let points = 0
+  let pending = 0
+  for (const file of files) {
+    const value = file.percent
+    if (value == null || !Number.isFinite(value) || value < 0 || value > 100) continue
+    points += value
+    if (value === 100) pending++
+  }
+  return { points, pending, sending: files.length - pending, awaiting: done + pending === total }
+})
+const confirmedPercent = computed(() => {
   if (!props.total || props.done == null) return null
   return Math.min(100, Math.max(0, Math.floor((props.done * 1000) / props.total) / 10))
+})
+const percent = computed(() => {
+  if (!live.value || props.done == null || !props.total) return confirmedPercent.value
+  return Math.floor(((props.done * 100 + live.value.points) * 10) / props.total) / 10
+})
+const progressText = computed(() => {
+  if (percent.value == null) return '—'
+  if (live.value?.awaiting) return '等待确认'
+  return percent.value + '%'
 })
 </script>
 
 <template>
-  <div class="meter" :class="{ compact, upload, complete: percent === 100 }">
+  <div class="meter" :class="{ compact, upload, complete: confirmedPercent === 100, live: !!live }">
     <div class="meter-label">
       <strong>{{ label }}</strong>
       <span v-if="total && done != null"
-        >{{ done.toLocaleString() }} / {{ total.toLocaleString() }}</span
+        >{{ live ? '已确认 ' : '' }}{{ done.toLocaleString() }} / {{ total.toLocaleString() }}</span
       >
       <span v-else>{{ emptyText }}</span>
+      <span v-if="live?.pending">{{ live.pending }} 个待确认</span>
+      <span v-if="live?.sending">{{ live.sending }} 个上传中</span>
     </div>
     <div
       class="meter-track"
       role="progressbar"
       :aria-label="label"
       :aria-valuenow="percent ?? undefined"
-      :aria-valuetext="percent === null ? emptyText : undefined"
+      :aria-valuetext="
+        percent === null
+          ? emptyText
+          : live
+            ? progressText + '，已确认 ' + done + ' / ' + total
+            : undefined
+      "
+      :title="live ? '按文件数计算，蓝色为正在上传或等待确认，绿色为目标已确认' : undefined"
     >
       <div :style="{ width: (percent ?? 0) + '%' }"></div>
+      <div
+        v-if="live"
+        class="meter-receipts"
+        :style="{ width: (confirmedPercent ?? 0) + '%' }"
+      ></div>
     </div>
-    <strong class="meter-value">{{ percent === null ? '—' : percent + '%' }}</strong>
+    <strong class="meter-value">{{ progressText }}</strong>
   </div>
 </template>
 
@@ -86,7 +135,11 @@ const percent = computed(() => {
   color: var(--meter-color);
   font-size: 16px;
 }
+.live {
+  --meter-color: var(--el-color-primary);
+}
 .meter-track {
+  position: relative;
   grid-column: 1 / -1;
   height: 9px;
   overflow: hidden;
@@ -97,6 +150,11 @@ const percent = computed(() => {
   height: 100%;
   border-radius: inherit;
   background: var(--meter-color);
+}
+.meter-track > .meter-receipts {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--el-color-success);
 }
 .compact {
   grid-template-columns: auto minmax(60px, 1fr) auto;

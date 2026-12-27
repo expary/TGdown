@@ -57,6 +57,7 @@ function mount(relative, overrides = {}, names = []) {
     )
   )
   const env = {
+    ...require('./tg-template-modules.cjs').loadModule('../../api/tgaccount/names.ts'),
     ref: vue.ref,
     reactive: vue.reactive,
     watch: vue.watch,
@@ -126,6 +127,25 @@ async function test(name, run) {
   console.log('PASS ' + name)
 }
 ;(async () => {
+  await test('new personal accounts use no timestamp and labels follow the Telegram profile', async () => {
+    let payload
+    const h = mount('TgUser/TgUser.vue', {
+      AddTgAccount: async (data) => {
+        payload = data
+        return { data: 'Successfully added record with id: 7539461212472251392' }
+      }
+    }, ['addAction', 'loginRef', 'profiles', 'displayName'])
+    let title
+    h.state.loginRef.value = { open: (_, value) => { title = value } }
+    await h.state.addAction()
+    assert.deepEqual(payload, { account_type: 'tg' })
+    assert.equal(title, '待登录 · 251392')
+    const row = { account_type: 'tg', id: '1', name: '新TG账号 1700000000001', display_name: '小林' }
+    assert.equal(h.state.displayName(row), '小林')
+    h.state.profiles.value['1'] = { display_name: '秋月' }
+    assert.equal(h.state.displayName(row), '秋月')
+    h.destroy()
+  })
   for (const page of ['TgBot/TgBot.vue', 'Account/Account.vue']) {
     await test(page + ' prevents duplicate save and reports mutation failure', async () => {
       const validation = deferred()
@@ -486,6 +506,26 @@ async function test(name, run) {
     assert.equal(saved[0].password, undefined)
     assert.equal(saved[1].password, '')
     h.destroy()
+  })
+  await test('group refresh follows continuation pages before replacing the selector', async () => {
+    const file = fs.readFileSync(path.join(root, 'src/api/tglogin/index.ts'), 'utf8')
+    const { outputText } = ts.transpileModule(file, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+    })
+    const api = {}
+    const calls = []
+    const responses = [{ continuation: 'next' }, [{ peer_id: '-42' }], [], { continuation: 'n' }, { continuation: 'n' }]
+    const get = async ({ params }) => {
+      calls.push(params)
+      return { data: responses.shift() }
+    }
+    new Function('exports', 'require', outputText)(api, () => ({ default: { get } }))
+    const result = await api.GetTgGroups({ id: '7', refresh: true })
+    assert.deepEqual(result.data, [{ peer_id: '-42' }])
+    assert.equal(calls[1].continuation, 'next')
+    assert.equal(calls[1].id, '7')
+    assert.deepEqual((await api.GetTgGroups({ id: '7' })).data, [])
+    await assert.rejects(api.GetTgGroups({ id: '7' }), /群组同步未完成/)
   })
   if (process.env.TG_AUDIT_REPORT)
     fs.writeFileSync(

@@ -1,9 +1,11 @@
 //! Decide before the first send. A missing Telegram receipt or a network error
 //! is never a reason to start a second upload.
-use super::{
-    check_download_source, ensure_message_peer, media_info, needs_primary, peer_ref,
+use super::source::{check_download_source, ensure_message_peer, media_info, peer_ref};
+use crate::common::error::{Error, Result};
+use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask, TgMediaItem};
+use crate::service::tg::{
+    media_pipeline::needs_primary,
     task_chat::{self, Access, TaskChat},
-    Error, Result, TgDownloadRecord, TgDownloadTask, TgMediaItem,
 };
 
 // Keep a Telegram album on one transport. This runs on one filtered group,
@@ -38,7 +40,7 @@ pub(super) async fn plan(task: &TgDownloadTask, items: &[TgMediaItem]) -> Result
     if task.rules.publish_mode != "forward" || items.is_empty() {
         return Ok(false);
     }
-    let (account, id, kind) = super::resources::destination(task)
+    let (account, id, kind) = super::source::destination(task)
         .ok_or_else(|| Error::Message("缺少转发目标群组或频道".into()))?;
     let target = TaskChat::load(account, peer_ref(id, kind)?)
         .await
@@ -107,8 +109,8 @@ pub(super) async fn check_batch(task: &TgDownloadTask, batch: &[TgDownloadRecord
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::media_item;
     use super::*;
+    use crate::service::tg::test_fixtures::media_item;
 
     #[test]
     fn protected_text_is_not_queued_as_a_file_or_sent_as_an_empty_message() {

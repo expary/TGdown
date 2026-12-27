@@ -2,6 +2,7 @@
 import { onBeforeUnmount, reactive, ref, unref, watch } from 'vue'
 import { GetTgAccountList, AddTgAccount, DelTgAccount } from '@/api/tgaccount'
 import type { TgAccountType } from '@/api/tgaccount'
+import { accountTitle } from '@/api/tgaccount/names'
 import { GetTgProfile } from '@/api/tglogin'
 import type { TgProfile } from '@/api/tglogin'
 import { useTable } from '@/hooks/web/useTable'
@@ -77,10 +78,7 @@ onBeforeUnmount(() => {
   profileGeneration++
 })
 
-const displayName = (row: TgAccountType) =>
-  profiles.value[row.id]?.display_name ||
-  row.display_name ||
-  (/^新TG账号 \d+$/.test(row.name) ? (row.last_login_at ? 'TG 账号' : '待登录') : row.name)
+const displayName = (row: TgAccountType) => accountTitle(row, profiles.value[row.id]?.display_name)
 
 const onLoggedIn = (id: string) => {
   profileGeneration++
@@ -218,20 +216,9 @@ const openLogin = (row: any) => {
 
 const addAction = async () => {
   if (creatingAccount.value) return
-  // 临时别名仅用于本地去重，登录后显示 Telegram 名称。
   creatingAccount.value = true
   try {
-    const name = '新TG账号 ' + Date.now()
-    const res = await AddTgAccount({
-      account_type: 'tg',
-      name,
-      api_id: 0,
-      api_hash: '',
-      bot_token: '',
-      phone: '',
-      status: '0',
-      remark: ''
-    })
+    const res = await AddTgAccount({ account_type: 'tg' })
     if (!active) return
     const matched = String(res?.data || '').match(/id:\s*(\d+)\s*$/)
     if (!matched) {
@@ -240,7 +227,7 @@ const addAction = async () => {
       return
     }
     await getList()
-    if (active) loginRef.value?.open(matched[1], '新 TG 账号')
+    if (active) loginRef.value?.open(matched[1], accountTitle({ id: matched[1] }))
   } catch (error: any) {
     if (active) ElMessage.error(error?.response?.data?.message || error?.message || '新增账号失败')
   } finally {

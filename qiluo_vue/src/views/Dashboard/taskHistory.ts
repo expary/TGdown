@@ -1,12 +1,24 @@
 import type { DashboardTask } from '@/api/dashboard/tg'
 
-export const tasksPerPage = 5
+// Preserve ambiguous wall times from older services instead of interpreting
+// them as the browser's timezone.
+export function dashboardDate(value: string, unknownZone: string) {
+  if (!value) return '—'
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return value + ' · ' + unknownZone
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
 
-export function historyPage(tasks: DashboardTask[], requested: number) {
-  const last = Math.max(1, Math.ceil(tasks.length / tasksPerPage))
-  const page = Math.min(Math.max(1, requested), last)
-  const offset = (page - 1) * tasksPerPage
-  return { page, offset, items: tasks.slice(offset, offset + tasksPerPage) }
+export function receiptLabels(task: DashboardTask, published: string, previewed: string) {
+  const labels: string[] = []
+  for (const [label, confirmed, total] of [
+    [published, task.published_count, task.publish_total],
+    [previewed, task.preview_count, task.preview_total]
+  ] as const) {
+    if (count(confirmed) != null && count(total) != null)
+      labels.push(label + ' ' + confirmed + ' / ' + total)
+  }
+  return labels
 }
 
 function count(value?: number | null) {
@@ -15,8 +27,12 @@ function count(value?: number | null) {
 
 // A partial batch must never round up to 100%.
 function percentage(done?: number, total?: number) {
-  if (done == null || !total) return null
-  return Math.min(100, Math.floor((done * 1000) / total) / 10)
+  if (done == null || !total || !Number.isSafeInteger(done)) return null
+  if (done >= total) return 100
+  const tenths = Number.isSafeInteger(done * 1000)
+    ? Math.floor((done * 1000) / total)
+    : Number((BigInt(done) * BigInt(1000)) / BigInt(total))
+  return Math.min(999, tenths) / 10
 }
 
 export function taskProgress(task: DashboardTask, stale: boolean) {

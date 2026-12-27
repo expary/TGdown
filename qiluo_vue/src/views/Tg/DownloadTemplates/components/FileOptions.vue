@@ -26,6 +26,70 @@ const rules = defineModel<TgTemplateRules>({ required: true })
     <ElInput v-model="rules.filename_template" placeholder="{date}_{index}_{original_filename}" />
   </div>
   <div class="tg-template__field">
+    <span>视频处理</span>
+    <ElSelect v-model="rules.video_mode" aria-label="视频处理">
+      <ElOption label="保留原视频" value="original" />
+      <ElOption label="重新封装（不转码）" value="remux" />
+      <ElOption label="转码为 MP4" value="transcode" />
+    </ElSelect>
+  </div>
+  <div v-if="rules.video_mode === 'transcode'" class="tg-template__field">
+    <span>视频最大宽度</span>
+    <div class="tg-template__inline-fields">
+      <ElInputNumber
+        v-model="rules.video_width"
+        aria-label="视频最大宽度"
+        :min="0"
+        :precision="0"
+      />
+      <span class="tg-template__hint">像素，0 表示不限宽度</span>
+    </div>
+  </div>
+  <div v-if="rules.video_mode === 'transcode'" class="tg-template__field">
+    <span>视频质量（CRF）</span>
+    <div class="tg-template__inline-fields">
+      <ElInputNumber
+        v-model="rules.video_crf"
+        aria-label="视频质量"
+        :min="0"
+        :max="51"
+        :precision="0"
+      />
+      <span class="tg-template__hint">0 至 51，数值越小画质越高</span>
+    </div>
+  </div>
+  <div class="tg-template__field">
+    <span>静态图片格式</span>
+    <ElSelect v-model="rules.image_format" aria-label="静态图片格式">
+      <ElOption label="保留原图片" value="original" />
+      <ElOption label="JPEG" value="jpg" />
+      <ElOption label="PNG" value="png" />
+      <ElOption label="WebP" value="webp" />
+    </ElSelect>
+  </div>
+  <div v-if="rules.image_format !== 'original'" class="tg-template__field">
+    <span>图片最大宽度</span>
+    <div class="tg-template__inline-fields">
+      <ElInputNumber
+        v-model="rules.image_max_width"
+        aria-label="图片最大宽度"
+        :min="0"
+        :precision="0"
+      />
+      <span class="tg-template__hint">像素，0 表示不限宽度</span>
+    </div>
+  </div>
+  <div v-if="rules.image_format === 'jpg'" class="tg-template__field">
+    <span>JPEG 质量</span>
+    <ElInputNumber
+      v-model="rules.image_quality"
+      aria-label="JPEG 质量"
+      :min="1"
+      :max="100"
+      :precision="0"
+    />
+  </div>
+  <div class="tg-template__field">
     <span>校验和</span>
     <ElSelect v-model="rules.checksum_mode">
       <ElOption label="不计算校验和" value="none" />

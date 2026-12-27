@@ -1,10 +1,13 @@
 pub mod account_publish;
 pub mod bot_api;
 pub mod bot_check;
+mod delivery_error;
 mod download_scheduler;
 pub mod login_pool;
+mod media_files;
 pub mod media_pipeline;
 pub mod proxy_test;
+mod receipts;
 pub mod stg_account;
 pub mod stg_app_config;
 pub mod stg_bot_chat;
@@ -14,6 +17,8 @@ pub mod stg_keyword_library;
 pub mod stg_login;
 pub mod stg_proxy;
 mod task_chat;
+#[cfg(test)]
+mod test_fixtures;
 pub mod tg_groups;
 pub mod tg_login;
 mod transfer;

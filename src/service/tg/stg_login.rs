@@ -199,7 +199,7 @@ async fn login_impl_attempt(
 }
 /// 列出已加入的群组与频道
 pub async fn groups(VQuery(arg): VQuery<super::tg_groups::GroupQuery>) -> impl IntoResponse {
-    let r = groups_impl(arg.id, arg.refresh).await;
+    let r = groups_impl(arg).await;
     ApiResponse::from_result(r)
 }
 
@@ -290,12 +290,21 @@ pub(super) async fn cached_groups(
         .and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-async fn groups_impl(id: i64, refresh: bool) -> Result<Vec<tg_groups::TgChatItem>> {
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum GroupPage {
+    Complete(Vec<tg_groups::TgChatItem>),
+    More { continuation: String },
+}
+
+async fn groups_impl(query: tg_groups::GroupQuery) -> Result<GroupPage> {
+    let id = query.id;
+    let refresh = query.refresh || query.continuation.is_some();
     let db = DB_WRITE().await;
     TgAccountModel::ensure_logged_in_personal(id).await?;
     if !refresh {
         if let Some(items) = cached_groups(db, id).await? {
-            return Ok(items);
+            return Ok(GroupPage::Complete(items));
         }
     }
     let cfg = TgAccountModel::get_login_config(id).await?;
@@ -304,7 +313,7 @@ async fn groups_impl(id: i64, refresh: bool) -> Result<Vec<tg_groups::TgChatItem
     // A concurrent first open may have populated the cache while we waited.
     if !refresh {
         if let Some(items) = cached_groups(db, id).await? {
-            return Ok(items);
+            return Ok(GroupPage::Complete(items));
         }
     }
     sess.expire_pending();
@@ -312,7 +321,56 @@ async fn groups_impl(id: i64, refresh: bool) -> Result<Vec<tg_groups::TgChatItem
     if !tg_groups::is_logged_in(&sess.client).await? {
         return Err(Error::Message("该账号尚未登录，请先完成登录".into()));
     }
-    let (items, peers) = tg_groups::list_joined_with_peers(&sess.client).await?;
+    let mut scan = if let Some(token) = query.continuation {
+        if !query.paged
+            || !sess
+                .group_scan
+                .as_ref()
+                .is_some_and(|scan| scan.continuation == token)
+        {
+            return Err(Error::bad_request("群组同步进度已失效，请重新刷新"));
+        }
+        sess.group_scan.take().unwrap()
+    } else {
+        sess.group_scan = None;
+        tg_groups::GroupScan::new(&sess.client)
+    };
+    // Legacy callers still receive an array. They share the same bounded
+    // batches and timeout, never a truncated array masquerading as complete.
+    let complete = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        loop {
+            let done = scan.advance().await?;
+            if done || query.paged {
+                return Ok::<_, Error>(done);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| Error::Message("群组同步超时，已保留原列表，请重新刷新".into()))??;
+    if !complete {
+        let continuation = scan.continuation.clone();
+        // Drop abandoned refreshes even if an authorized account stays in the
+        // login pool for the lifetime of this server.
+        let owner = std::sync::Arc::downgrade(&entry);
+        let expected = continuation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+            if let Some(entry) = owner.upgrade() {
+                let mut session = entry.lock().await;
+                if session
+                    .group_scan
+                    .as_ref()
+                    .is_some_and(|s| s.continuation == expected)
+                {
+                    session.group_scan = None;
+                }
+            }
+        });
+        sess.group_scan = Some(scan);
+        return Ok(GroupPage::More { continuation });
+    }
+    let tg_groups::JoinedGroups { items, peers } = scan.groups;
     let snapshot =
         serde_json::to_string(&items).map_err(|_| Error::Message("保存群组列表失败".into()))?;
     let photos = items
@@ -321,5 +379,5 @@ async fn groups_impl(id: i64, refresh: bool) -> Result<Vec<tg_groups::TgChatItem
         .collect();
     group_cache::replace(db, id, &snapshot, &photos).await?;
     sess.group_peers = peers;
-    Ok(items)
+    Ok(GroupPage::Complete(items))
 }

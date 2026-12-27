@@ -6,7 +6,8 @@ const projectRequire = require('node:module').createRequire(
 )
 const vue = projectRequire('vue')
 const { parse, compileScript } = projectRequire('vue/compiler-sfc')
-const { compile, taskMode, rules } = require('./tg-template-modules.cjs')
+const { compile, loadModule, taskMode, rules } = require('./tg-template-modules.cjs')
+const messages = []
 const callbacks = [],
   calls = { groups: [], saves: [], libraries: [] }
 const defer = () => {
@@ -53,12 +54,18 @@ function setup(name, props = {}) {
         onBeforeUnmount: (fn) => callbacks.push(fn),
         useModel: (props, key) => vue.toRef(props, key)
       }
+    if (name === '../../selection-pages') return loadModule('selection-pages.ts')
     if (name === '../task-mode') return taskMode
     if (name === './rules') return rules
     if (name === 'vue-router') return { useRouter: () => ({ push: noop }) }
     if (name === 'element-plus')
       return new Proxy(
-        { ElMessage: new Proxy({}, { get: () => noop }) },
+        {
+          ElMessage: new Proxy(
+            {},
+            { get: (_, kind) => (message) => messages.push([kind, message]) }
+          )
+        },
         { get: (t, k) => t[k] || noop }
       )
     if (name.startsWith('@/api/')) return api
@@ -95,6 +102,21 @@ const template = () => ({
 const passed = []
 ;(async () => {
   assert(!s.mediaOptions.some((x) => x.value === 'message'))
+  for (const count of [0, 1, 9, 12, 36]) {
+    const draft = {
+      ...rules.defaultRules(),
+      publish_mode: 'album',
+      preview_enabled: true,
+      preview_frame_count: count
+    }
+    draft.frame_mode = 'interval'
+    draft.frame_interval_secs = 60
+    const reopened = rules.normalizeRules(rules.rulesForSave(draft))
+    assert.equal(reopened.frame_mode, 'interval')
+    assert.equal(reopened.preview_frame_count, count)
+    assert.equal(reopened.frame_interval_secs, 60)
+  }
+  passed.push('interval preview exposes its saved cap and preserves clip-only templates')
   const original = template()
   s.openEdit(original)
   await flush()
@@ -110,6 +132,20 @@ const passed = []
       return s.rules.value
     }
   })
+  const accountAPI = api.GetTgAccountList
+  api.GetTgAccountList = async ({ page_num }) => ({
+    data: {
+      total: 101,
+      list:
+        page_num === 1
+          ? Array.from({ length: 100 }, (_, i) => ({ id: String(i + 1) }))
+          : [{ id: '101' }]
+    }
+  })
+  await preview.loadPreviewAccounts()
+  assert.equal(preview.tgAccounts.value[100].id, '101')
+  api.GetTgAccountList = accountAPI
+  passed.push('preview accounts include the final page')
   const a = calls.groups.at(-1)
   s.rules.value.preview_account_id = 'B'
   preview.handlePreviewAccountChange()
@@ -155,6 +191,67 @@ const passed = []
   await saving
   assert.equal(s.dialogVisible.value, true)
   passed.push('draft keywords saved, IME ignored, previous save leaves reopened editor open')
+  s.form.name = 'New template'
+  saveDeferred = defer()
+  const pendingEdit = s.saveTemplate()
+  s.form.remark = 'typed after sending'
+  s.keywordDraft.value = 'pending tag'
+  saveDeferred.resolve({ data: { id: 'new-id' } })
+  await pendingEdit
+  assert.equal(s.dialogVisible.value, true)
+  assert.equal(s.form.id, 'new-id')
+  assert.equal(s.form.remark, 'typed after sending')
+  assert.equal(s.keywordDraft.value, 'pending tag')
+  assert.equal(messages.at(-1)[0], 'warning')
+  saveDeferred = { promise: Promise.reject(new Error('failed')) }
+  await s.saveTemplate()
+  assert.equal(s.dialogVisible.value, true)
+  assert.equal(s.saving.value, false)
+  assert.equal(messages.at(-1)[0], 'error')
+  saveDeferred = undefined
+  await s.saveTemplate()
+  assert.equal(calls.saves.at(-1).id, 'new-id')
+  assert.deepEqual(calls.saves.at(-1).caption_keywords, ['pending tag'])
+  assert.equal(s.dialogVisible.value, false)
+  passed.push('edits while saving retain the draft and retry the same row after rejection')
+  for (const publish_mode of ['none', 'album']) {
+    const processing = {
+      video_mode: 'transcode',
+      video_width: 480,
+      video_crf: 27,
+      image_format: 'jpg',
+      image_max_width: 320,
+      image_quality: 61
+    }
+    const row = template()
+    Object.assign(row.rules, processing, { publish_mode })
+    s.openEdit(row)
+    s.form.remark = 'only edit remark'
+    await s.saveTemplate()
+    for (const [key, value] of Object.entries(processing))
+      assert.equal(calls.saves.at(-1).rules[key], value)
+    s.openEdit(calls.saves.at(-1))
+    s.form.rules.video_mode = 'original'
+    s.form.rules.image_format = 'original'
+    await s.saveTemplate()
+    s.openEdit(calls.saves.at(-1))
+    assert.equal(s.form.rules.video_mode, 'original')
+    assert.equal(s.form.rules.image_format, 'original')
+    s.dialogVisible.value = false
+  }
+  const invalid = template()
+  invalid.unavailable_reason = 'missing 401'
+  invalid.rules.keyword_library_id = '401'
+  s.openEdit(invalid)
+  assert.equal(s.libraryWarning.value, 'missing 401')
+  const before = calls.saves.length
+  await s.saveTemplate()
+  assert.equal(calls.saves.length, before)
+  s.form.rules.keyword_library_id = '402'
+  await s.saveTemplate()
+  assert.equal(calls.saves.at(-1).rules.keyword_library_id, '402')
+  passed.push('processing options round-trip and invalid libraries require explicit correction')
+  s.openCreate()
   s.openLibraryDialog()
   s.libraryForm.name = 'Library'
   s.libraryKeywordDraft.value = ' pending keyword '

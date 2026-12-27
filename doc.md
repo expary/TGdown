@@ -7,6 +7,7 @@
 | 调整下载任务的模块边界、状态、快照或回执 | [下载任务架构与职责拆分](docs/TG_DOWNLOAD_ARCHITECTURE.md) · [迁移、故障测试与回滚](docs/TG_DOWNLOAD_MIGRATION.md) |
 | 排查传输、恢复、清理和进度 | [传输约定](docs/TELEGRAM_TRANSFERS.md) · [链路审计与人工恢复](docs/TG_FULL_AUDIT.md) |
 | 评估单核、小内存服务器 | [低配部署](docs/TG_LOWMEM.md) · [运行性能与复测记录](docs/TG_RUNTIME_AUDIT.md) |
+| 核对机器人同步、会话权限和数据库升级 | [Bot 会话同步与升级](docs/TG_BOT_SYNC.md) |
 | 修改下载页、模板、账号或轮询 | [前端启动](qiluo_vue/README.zh-CN.md) · [维护指南](docs/TG_FRONTEND_GUIDE.md) · [请求开销](docs/TG_FRONTEND_EXPERIENCE.md) · [界面验证](docs/TG_FRONTEND_UI_VALIDATION.md) |
 
 ## 从请求追到持久化
@@ -15,7 +16,7 @@
 2. 从 [下载服务](src/service/tg/stg_download.rs) 区分手动操作与后台任务。后台任务的并发由 [调度器](src/service/tg/download_scheduler.rs) 控制，文件读写由 [传输模块](src/service/tg/transfer.rs) 限流。
 3. 对照 [媒体流水线](src/service/tg/media_pipeline.rs) 的发送步骤和 [任务快照](src/model/tg/download_persistence.rs)。查重启问题时从 [启动入口](src/app.rs) 反向核对。
 
-[拆分提案 #21](https://github.com/expary/TGdown/issues/21) 描述后续实现。排障时以实际部署的提交、配置和已保存的回执为准。不要在生产库执行故障注入测试。
+[#21](https://github.com/expary/TGdown/issues/21) 已在本分支拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，七类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。排障时以实际部署的提交、配置和已保存的回执为准。不要在生产库执行故障注入测试。
 
 ## 本地开发与构建
 

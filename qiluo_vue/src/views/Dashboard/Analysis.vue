@@ -16,6 +16,8 @@ const {
   personal,
   bots,
   tasks,
+  taskTotal,
+  updatedAt,
   templates,
   statusLabel,
   loading,
@@ -58,7 +60,7 @@ const accountTypeOptions = computed<EChartsOption>(() => ({
     <PanelGroup
       :personal="personal?.total"
       :bots="bots?.total"
-      :tasks="tasks?.length"
+      :tasks="taskTotal"
       :templates="templates?.total"
       :loading="loading"
     />
@@ -92,6 +94,7 @@ const accountTypeOptions = computed<EChartsOption>(() => ({
           :tasks="tasks"
           :loading="loading"
           :unavailable="tasksUnavailable"
+          :updated-at="updatedAt"
           :status-label="statusLabel"
           :refresh="refreshTasks"
         />

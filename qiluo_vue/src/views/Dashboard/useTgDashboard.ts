@@ -8,6 +8,7 @@ import {
   shallowRef
 } from 'vue'
 import { getDashboardAccounts, getDashboardTasks, getDashboardTemplates } from '@/api/dashboard/tg'
+import type { DashboardView } from '@/api/tgdownload'
 import { useI18n } from '@/hooks/web/useI18n'
 
 const statusKeys: Record<string, string> = {
@@ -24,7 +25,7 @@ export function isActiveTask({ status }: { status: string }) {
   return ['running', 'monitoring', 'pausing'].includes(status)
 }
 
-export function useTgDashboard(liveTasks = false) {
+export function useTgDashboard(liveTasks = false, view: DashboardView = 'analysis') {
   const { t } = useI18n()
   const statusLabel = (status: string) =>
     Object.hasOwn(statusKeys, status) ? t(statusKeys[status]) : status
@@ -37,6 +38,7 @@ export function useTgDashboard(liveTasks = false) {
   function source<T>(label: string, request: () => Promise<T>) {
     const data = shallowRef<T>()
     const failed = ref(false)
+    const updatedAt = ref('')
     let sequence = 0
     const load = async (current: number) => {
       const requestId = ++sequence
@@ -44,18 +46,27 @@ export function useTgDashboard(liveTasks = false) {
         const result = await request()
         if (current === generation && requestId === sequence) {
           data.value = result
+          updatedAt.value = new Date().toLocaleTimeString([], { hour12: false })
           failed.value = false
         }
       } catch {
         if (current === generation && requestId === sequence) failed.value = true
       }
     }
-    return { data, load, label, failed }
+    return { data, load, label, failed, updatedAt }
   }
 
   const personal = source('analysis.telegramAccounts', () => getDashboardAccounts('tg'))
   const bots = source('analysis.botAccounts', () => getDashboardAccounts('bot'))
-  const tasks = source('analysis.downloadTasks', getDashboardTasks)
+  let requestedPage = 1
+  const tasks = source('analysis.downloadTasks', () => getDashboardTasks(view, requestedPage))
+  const taskList = computed(() => tasks.data.value?.list)
+  const taskCount = (status: string) => tasks.data.value?.counts[status] ?? 0
+  const activeCount = computed(
+    () =>
+      tasks.data.value &&
+      ['running', 'monitoring', 'pausing'].reduce((sum, status) => sum + taskCount(status), 0)
+  )
   const templates = source('analysis.downloadTemplates', getDashboardTemplates)
   const sources = [personal, bots, tasks, templates]
   const error = computed(() => {
@@ -68,14 +79,14 @@ export function useTgDashboard(liveTasks = false) {
   const scheduleTasks = (current: number) => {
     if (current !== generation || document.hidden || !active) return
     window.clearTimeout(timer)
-    const list = tasks.data.value || []
-    const busy = list.some(({ status }) => ['running', 'pausing', 'pending'].includes(status))
-    const monitoring = list.some(({ status }) => status === 'monitoring')
+    requestedPage = tasks.data.value?.page ?? 1
+    const busy = ['running', 'pausing', 'pending'].some((status) => taskCount(status) > 0)
+    const monitoring = taskCount('monitoring') > 0
     if (!liveTasks && (tasks.failed.value || (!busy && !monitoring))) return
     let delay = 15000
     if (liveTasks && !tasks.failed.value) {
       if (busy) delay = 2000
-      else if (monitoring || list.some(({ status }) => status === 'paused')) delay = 5000
+      else if (monitoring || taskCount('paused') > 0) delay = 5000
     }
     timer = window.setTimeout(refreshTasks, delay)
   }
@@ -85,6 +96,10 @@ export function useTgDashboard(liveTasks = false) {
     const current = generation
     await tasks.load(current)
     scheduleTasks(current)
+  }
+  const changePage = (page: number) => {
+    requestedPage = page
+    return refreshTasks()
   }
   const refresh = async () => {
     if (!active || loading.value) return
@@ -121,7 +136,12 @@ export function useTgDashboard(liveTasks = false) {
   return {
     personal: personal.data,
     bots: bots.data,
-    tasks: tasks.data,
+    tasks: taskList,
+    taskTotal: computed(() => tasks.data.value?.total),
+    taskPage: computed(() => tasks.data.value?.page ?? 1),
+    updatedAt: tasks.updatedAt,
+    activeCount,
+    changePage,
     templates: templates.data,
     statusLabel,
     refreshTasks,

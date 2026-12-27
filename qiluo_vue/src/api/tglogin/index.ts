@@ -52,11 +52,22 @@ export const DoTgLogin = (data: TgLoginParams): Promise<IResponse<TgLoginResult>
   return request.post({ url: TgLoginApi.Do, data, timeout: 45000 })
 }
 
-export const GetTgGroups = (params: {
+export const GetTgGroups = async (params: {
   id: string
   refresh?: boolean
 }): Promise<IResponse<TgChatItem[]>> => {
-  return request.get({ url: TgLoginApi.Groups, params, timeout: 30000 })
+  let continuation: string | undefined
+  for (;;) {
+    const result: IResponse<TgChatItem[] | { continuation: string }> = await request.get({
+      url: TgLoginApi.Groups,
+      params: { ...params, paged: true, continuation },
+      timeout: 30000
+    })
+    if (Array.isArray(result.data)) return { ...result, data: result.data }
+    const next = result.data?.continuation
+    if (!next || next === continuation) throw new Error('群组同步未完成，请重新刷新')
+    continuation = next
+  }
 }
 
 export const GetTgGroupAvatar = (params: {

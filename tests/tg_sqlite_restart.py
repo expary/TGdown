@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import ssl
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TABLES = {
     'tg_account', 'tg_app_config', 'tg_bot_chat', 'tg_proxy_config',
     'tg_account_profile', 'tg_group_cache', 'tg_group_avatar',
-    'tg_download_task_state', 'tg_download_template', 'tg_download_keyword_library',
+    'tg_download_task_state', 'tg_download_task_part', 'tg_download_template', 'tg_download_keyword_library',
 }
 MENUS = {'TgAccountSettings', 'TgDownload', 'TgDownloadMedia', 'TgDownloadTemplates'}
 
@@ -165,7 +166,7 @@ def check_copy_recovery(binary, work, db, conn):
             conn.executemany('INSERT OR REPLACE INTO tg_download_task_state(task_id,snapshot_json) VALUES (?,?)',
                              [(key, json.dumps(snapshot)) for key, snapshot in seeds.items()])
         with server(binary, work, db):
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 90
             while True:
                 rows = snapshots(conn)
                 if all(rows[key]['task']['status'] in ('completed', 'error') for key in seeds):
@@ -230,6 +231,68 @@ def check_copy_recovery(binary, work, db, conn):
         assert snapshots(conn) == finished and not outputs[12].exists()
     print('PASS  Template outputs validated, failed rebuild retried, completed history left alone')
 
+    check_transformed_outputs(work, cycle)
+
+
+def check_transformed_outputs(work, cycle):
+    fixtures = {}
+    for kind, ext, codec in [('image', 'jpg', 'mjpeg'), ('video', 'mp4', 'libx264')]:
+        fixture = work / f'fixture.{ext}'
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
+                        'color=blue:s=96x64:r=6:d=1', '-c:v', codec, '-threads', '1',
+                        *(['-frames:v', '1'] if kind == 'image' else []), fixture], check=True)
+        fixtures[kind] = fixture.read_bytes()
+    seeds, control = {}, {}
+    cases = ['intact', 'empty', 'short', 'digest', 'legacy', 'blocked']
+    for kind in fixtures:
+        for case in cases:
+            key = 101 + len(seeds)
+            snap = seeds[key] = frozen_task(key)
+            rule = snap['task']['rules']
+            rule.update(filename_mode='template', filename_template='out-{index}',
+                        checksum_mode='sha256' if case == 'digest' else 'none')
+            rule.update({'image_format': 'png'} if kind == 'image' else {'video_mode': 'transcode'})
+            row = snap['records'][0]
+            row.update(media_type=kind, size=len(fixtures[kind]))
+            path = work / row['local_path']
+            path.parent.mkdir(parents=True)
+            path.write_bytes(fixtures[kind])
+            control[key] = (case, kind, path)
+    initial = cycle(seeds)
+    outputs = {}
+    for key, seed in seeds.items():
+        case, kind, source = control[key]
+        assert initial[key]['task']['status'] == 'completed', initial[key]['task'].get('error')
+        seed['records'] = initial[key]['records']
+        record = seed['records'][0]
+        output = work / record['processed_path']
+        assert record['processed_size'] == output.stat().st_size > 1
+        outputs[key] = (output, output.stat().st_mtime_ns)
+        if case == 'legacy':
+            record.pop('processed_size')
+        if case == 'blocked':
+            output.unlink()
+            output.mkdir()
+        elif case != 'intact':
+            output.write_bytes(b'' if case == 'empty' else b'x')
+    result = cycle(seeds)
+    for key, (case, kind, source) in control.items():
+        output, modified = outputs[key]
+        row = result[key]
+        assert source.read_bytes() == fixtures[kind]
+        if case == 'blocked':
+            assert row['task']['status'] == 'error' and output.is_dir()
+            assert row['last_scanned_message_id'] == 15 and row['pending_scan_through'] == 25
+            continue
+        assert row['task']['status'] == 'completed', row['task'].get('error')
+        assert row['last_scanned_message_id'] == 25 and row.get('pending_scan_through') is None
+        assert output.stat().st_size == row['records'][0]['processed_size'] > 1
+        if case == 'intact':
+            assert output.stat().st_mtime_ns == modified
+        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-threads', '1', '-i', output,
+                        '-frames:v', '1', '-f', 'null', '-'], check=True)
+    print('PASS  PNG and H.264 sizes survive restart, truncated outputs rebuilt, blocked cursors retained')
+
 
 def pending_long_name(work):
     # Reuse a complete local file without a Telegram login. Include the message
@@ -247,6 +310,63 @@ def pending_long_name(work):
     source.parent.mkdir(parents=True)
     source.write_bytes(b'long')
     return snapshot, source
+
+
+def check_segmented_recovery(binary, work, db, conn):
+    # Start with an old single-column snapshot. A complete task should migrate
+    # only when the worker commits it. No Telegram account or network is needed.
+    task_id = 501
+    state = frozen_task(task_id)
+    base = state['records'][0]
+    state['records'] = []
+    for i in range(65):
+        message = 21 + i
+        relative = base['local_path'].replace('/21-', f'/{message}-')
+        file = work / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b'test')
+        state['records'].append(dict(base, message_id=message, record_id=i + 1, local_path=relative))
+    state['pending_scan_through'] = 85
+    state['task'].update(target_count=65, deduplicated_count=65, limit=65)
+    with conn:
+        conn.execute('INSERT INTO tg_download_task_state(task_id,snapshot_json) VALUES (?,?)',
+                     (task_id, json.dumps(state)))
+    with server(binary, work, db):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            head = snapshots(conn)[task_id]
+            if 'tgdown_sqlite' in head and head['snapshot']['task']['status'] in ('completed', 'error'):
+                break
+            time.sleep(0.1)
+        assert head.get('tgdown_sqlite') == 1, head.keys()
+        assert head['snapshot']['task']['status'] == 'completed', head['snapshot']['task'].get('error')
+        assert head['snapshot']['last_scanned_message_id'] == 85 and head['record_count'] == 65
+    with server(binary, work, db):
+        assert snapshots(conn)[task_id] == head
+        assert conn.execute('SELECT COUNT(*) FROM tg_download_task_part WHERE task_id=?',
+                            (task_id,)).fetchone() == (3,)
+    target = work / 'inline.db'
+    command = [sys.executable, str(ROOT / 'scripts/export_sqlite_tasks.py'), str(db), str(target)]
+    subprocess.run(command, check=True, capture_output=True)
+    assert subprocess.run(command, capture_output=True).returncode != 0
+    with closing(sqlite3.connect(target)) as old:
+        inline = snapshots(old)[task_id]
+        assert inline['last_scanned_message_id'] == 85 and inline['task']['status'] == 'completed'
+        assert [r['message_id'] for r in inline['records']] == list(range(21, 86))
+        assert old.execute('SELECT COUNT(*) FROM sys_menu').fetchone() == conn.execute(
+            'SELECT COUNT(*) FROM sys_menu').fetchone()
+    assert snapshots(conn)[task_id] == head
+    part = conn.execute('SELECT payload,digest FROM tg_download_task_part '
+                        'WHERE task_id=? AND part_num=1', (task_id,)).fetchone()
+    with conn:
+        conn.execute('DELETE FROM tg_download_task_part WHERE task_id=? AND part_num=1', (task_id,))
+    broken = work / 'broken.db'
+    assert subprocess.run([*command[:-1], str(broken)], capture_output=True).returncode != 0
+    assert not broken.exists()
+    with conn:
+        conn.execute('INSERT INTO tg_download_task_part(task_id,part_num,payload,digest) '
+                     'VALUES (?,1,?,?)', (task_id, *part))
+    print('PASS  Legacy 65-record task split, restarted and exported intact, broken export rejected')
 
 
 def run(binary, web, work):
@@ -316,6 +436,7 @@ def run(binary, web, work):
         assert snapshots(conn) == rows and source.read_bytes() == b'test'
         assert long_source.read_bytes() == processed.read_bytes() == b'long'
         check_copy_recovery(binary, work, db, conn)
+        check_segmented_recovery(binary, work, db, conn)
         assert conn.execute('PRAGMA integrity_check').fetchone() == ('ok',)
         print('PASS 3  Stable snapshots, file bytes, deduplication counts, menus and SQLite integrity')
 

@@ -11,6 +11,9 @@ pub struct TgAccountResp {
     pub name: String,
     #[serde(default)]
     pub display_name: Option<String>,
+    /// Optional, manually assigned alias. Never a generated login placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
     pub api_id: i32,
     /// api_hash 仅回显掩码，避免泄露
     pub api_hash: String,
@@ -20,9 +23,9 @@ pub struct TgAccountResp {
     pub session_path: String,
     pub status: String,
     pub remark: Option<String>,
-    pub last_login_at: Option<DateTime>,
-    pub created_at: Option<DateTime>,
-    pub updated_at: Option<DateTime>,
+    pub last_login_at: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
@@ -30,7 +33,8 @@ pub struct TgAccountAdd {
     /// tg=个人账号 bot=机器人
     #[validate(length(min = 1, max = 16))]
     pub account_type: String,
-    #[validate(length(min = 1, max = 64))]
+    #[serde(default)]
+    #[validate(length(max = 64))]
     pub name: String,
     /// 个人账号已不再需要（凭据移至全局设置），保留兼容旧数据
     #[serde(default)]

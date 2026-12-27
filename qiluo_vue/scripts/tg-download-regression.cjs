@@ -33,7 +33,7 @@ const deferred = () => {
 }
 const list = (items) => ({ data: { list: items } })
 const task = (id, monitor = true) => ({ task_id: id, monitor, status: 'pending' })
-const template = (id, rules) => ({ id, name: id, initial_limit: 45, order: 'asc', rules })
+const template = (id, rules) => ({ id, name: id, revision: 'version-'+id, initial_limit: 45, order: 'asc', rules })
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const tests = []
 async function test(name, callback) {
@@ -67,7 +67,8 @@ function harness(overrides = {}, query = {}) {
     }),
     CreateTgDownloadTask: async (payload) => {
       calls.push(['create', payload])
-      return { data: task('created', payload.monitor) }
+      const selected = state.templates.value.find((t) => t.id === payload.template_id)
+      return { data: task('created', selected ? selected.rules.download_mode !== 'history' : payload.monitor) }
     },
     DeleteTgDownloadTask: async () => ({}),
     PauseTgDownloadTask: async () => ({}),
@@ -85,6 +86,9 @@ function harness(overrides = {}, query = {}) {
         onDeactivated: (cb) => deactivated.push(cb),
         onUnmounted: (cb) => unmounted.push(cb)
       }
+    if (id === '@/api/tgaccount/names') return loadModule('../../api/tgaccount/names.ts')
+    if (id === '../selection-pages') return loadModule('selection-pages.ts')
+    if (id === './useSourceAvatar') return loadModule('Download/useSourceAvatar.ts',{vue:imports('vue'),'@/api/tglogin':api})
     if (id === '../task-mode') return taskMode
     if (id === './useTaskDetail') {
       return loadModule('Download/useTaskDetail.ts', {
@@ -105,9 +109,9 @@ function harness(overrides = {}, query = {}) {
         ElMessage: new Proxy({}, { get: (_, key) => (message) => messages.push([key, message]) }),
         ElMessageBox: { confirm: overrides.confirm || (async () => undefined) }
       }
-    if (id === './components/TaskBoard.vue' || id === './components/ProgressMeter.vue') return {}
+    if (['./components/TaskBoard.vue', './components/ProgressMeter.vue', './components/FileProgress.vue'].includes(id)) return {}
     if (id.startsWith('@/api/')) return api
-    if (id.startsWith('@/components/') || id === './components/TransferProgress.vue') return {}
+    if (id.startsWith('@/components/') || id === './components/TransferProgress.vue' || id === '../components/TgIdentitySelect.vue') return {}
     throw new Error('Unexpected import ' + id)
   }
   vm.runInNewContext(
@@ -133,7 +137,7 @@ function harness(overrides = {}, query = {}) {
   )
   const state = scope.run(() => module.exports.default.setup({}, { expose() {} }))
   return {
-    state,
+    state: Object.assign(state, state.taskDetail),
     messages,
     calls,
     mounted,
@@ -218,7 +222,7 @@ function harness(overrides = {}, query = {}) {
         },
         GetTgGroups: async () => {
           reads.groups++
-          return { data: [{ peer_id: '1', chat_type: 'channel' }] }
+          return { data: [{ peer_id: '1', chat_type: 'channel',photo_id:'1' }] }
         },
         GetTgGroupAvatar: async () => {
           reads.avatars++
@@ -231,11 +235,11 @@ function harness(overrides = {}, query = {}) {
     await tick()
     assert.deepEqual(reads, { tg: 1, bot: 1, templates: 1, tasks: 1, groups: 1, avatars: 1 })
     assert.equal(h.state.selectedTemplateId.value, 'history')
-    assert.equal(h.state.taskGroups.value[0].avatar_data_url, 'avatar')
-    assert.equal(h.state.uploadGroups.value[0].avatar_data_url, 'avatar')
+    assert.equal(h.state.sourceAvatar.value, 'avatar')
+    assert.equal(h.state.uploadGroups.value[0].avatar_data_url, undefined)
     h.state.taskDialogVisible.value = false
     await h.state.openTaskDialog()
-    assert.deepEqual(reads, { tg: 2, bot: 2, templates: 2, tasks: 1, groups: 2, avatars: 1 })
+    assert.deepEqual(reads, { tg: 2, bot: 2, templates: 2, tasks: 1, groups: 2, avatars: 2 })
     h.unmount()
   })
   await test('old group requests cannot be reused by the next dialog or remove its requests', async () => {
@@ -266,7 +270,7 @@ function harness(overrides = {}, query = {}) {
     const h = harness({
       GetTgGroups: async () => {
         if (++groups === 1) throw new Error('group unavailable')
-        return { data: [{ peer_id: 'same', chat_type: 'channel' }] }
+        return { data: [{ peer_id: 'same', chat_type: 'channel',photo_id:'2' }] }
       },
       GetTgGroupAvatar: async ({ id }) => {
         if (++avatars === 1) throw new Error('avatar unavailable')
@@ -282,11 +286,12 @@ function harness(overrides = {}, query = {}) {
     await Promise.all([s.handleTaskAccountChange('a'), s.handleUploadAccountChange('b')])
     await tick()
     assert.equal(groups, 4)
-    assert.equal(s.taskGroups.value[0].avatar_data_url, 'avatar-a')
-    assert.equal(s.uploadGroups.value[0].avatar_data_url, 'avatar-b')
+    assert.equal(s.sourceAvatar.value, 'avatar-a')
+    assert.equal(s.uploadGroups.value[0].avatar_data_url, undefined)
+    assert.equal(avatars, 2)
     await s.handleTaskAccountChange('account-current')
     await tick()
-    assert.equal(s.taskGroups.value[0].avatar_data_url, 'avatar-account-current')
+    assert.equal(s.sourceAvatar.value, 'avatar-account-current')
     h.unmount()
   })
   await test('slow initial tasks cannot reopen a manually dismissed template dialog', async () => {
@@ -331,11 +336,152 @@ function harness(overrides = {}, query = {}) {
     await s.loadTasks()
     fail = true
     await s.loadTasks()
-    assert.equal(s.tasksError.value, '任务读取失败')
+    assert.equal(s.tasksError.value, '任务状态未刷新，任务读取失败')
     assert.equal(s.tasks.value[0].task_id, 'saved')
     fail = false
     await s.loadTasks()
     assert.equal(s.tasksError.value, '')
+    h.unmount()
+  })
+  await test('paged list keeps the selected task off page and clamps an emptied last page', async () => {
+    const calls = []
+    const chosen = {...task('777'), status: 'running', record_version: 'v1'}
+    let count = 41
+    const h = harness({
+      GetTgDownloadTasks: async (params) => {
+        calls.push(params)
+        const page = Math.min(Math.ceil(count / 20), params.page)
+        return {data: {total: count, page, list: [task(String(20 * page))], selected: chosen}}
+      },
+      GetTgDownloadTaskDetail: async () => ({data: {task: chosen, records: []}})
+    })
+    const s = h.state
+    await s.loadTasks()
+    await s.openTaskDetail(chosen)
+    await s.changeTaskPage(3)
+    assert.equal(s.taskPage.value, 3)
+    assert.equal(calls.at(-1).selected_task_id, '777')
+    assert.equal(s.detailTask.value.task_id, '777')
+    assert.equal(s.pageTasks.value[0].task_id, '60')
+    count = 40
+    await s.loadTasks()
+    assert.equal(s.taskPage.value, 2)
+    s.accounts.value = [{id:'4001',name:'资料账号'}]
+    s.taskSearch.value = '资料'
+    await vue.nextTick()
+    await s.loadTasks()
+    assert.equal(calls.at(-1).view, 'download')
+    assert.equal(calls.at(-1).account_ids, '4001')
+    assert.equal(calls.at(-1).page, 1)
+    assert.equal(s.detailDialogVisible.value, true)
+    h.unmount()
+  })
+  await test('a failing list hides stale speeds and a newer completed header survives detail failure', async () => {
+    const active = { ...task('601'), status:'running', record_version:'v1', downloaded_count: 8,
+      transfer_progress:{phase:'downloading',bytes_per_second:1048576,eta_seconds:75,active_files:1} }
+    const finished = {...active, transfer_progress:undefined, status:'completed',record_version:'v2'}
+    let round = 1
+    let reads = 0
+    const h = harness({
+      GetTgDownloadTasks: async () => {
+        if (round === 2) throw new Error('列表 503')
+        return list([round < 3 ? active : finished])
+      },
+      GetTgDownloadTaskDetail: async () => {
+        reads++
+        if (round === 3) throw new Error('明细 503')
+        return { data: {task: round < 3 ? active : finished, records:[{message_id:round}]} }
+      }
+    })
+    const s = h.state
+    await s.loadTasks()
+    await s.openTaskDetail(active)
+    assert.equal(s.detailTask.value.transfer_progress.eta_seconds,75)
+    round = 2
+    await s.loadTasks()
+    assert.equal(s.tasks.value[0].transfer_progress,null)
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    assert.equal(s.detailTask.value.downloaded_count,8)
+    round = 3
+    await s.loadTasks()
+    await tick()
+    assert.equal(s.detailTask.value.status,'completed')
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    assert.match(s.detailError.value,/明细未刷新.*503/)
+    assert.equal(s.detailRecords.value[0].message_id,1)
+    round = 4
+    await s.loadTasks()
+    await tick()
+    assert.equal(s.detailRecords.value[0].message_id,4)
+    assert.equal(s.detailError.value,'')
+    await s.loadTasks()
+    assert.equal(reads,3)
+    h.unmount()
+  })
+  await test('late detail cannot revert a terminal status or re-enable live speed', async () => {
+    const old = deferred(), latest = deferred()
+    const active = { ...task('99'), status:'running', record_version:'1',transfer_progress:{eta_seconds:60} }
+    const terminal = {...active,status:'error',error:'failed',record_version:'2'}
+    let reads = 0
+    const h = harness({GetTgDownloadTaskDetail: () => (++reads === 1 ? old : latest).promise})
+    const s = h.state
+    const opening = s.openTaskDetail(active)
+    s.refreshTaskDetail([terminal])
+    assert.equal(s.detailTask.value.status,'error')
+    old.resolve({data: {task: active, records:[{message_id:1}]}})
+    await opening
+    assert.equal(s.detailTask.value.status,'error')
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    assert.equal(reads,2)
+    latest.resolve({data: {task:terminal,records:[{message_id:2}]}})
+    await tick()
+    assert.equal(s.detailRecords.value[0].message_id,2)
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    h.unmount()
+  })
+  await test('server windows and relationship searches preserve global delivery and exact IDs', async () => {
+    const calls = []
+    const t = {...task('603'),status:'running',record_version:'1',rules:{publish_mode:'forward'}}
+    const group = '9223372036854775806'
+    const h = harness({GetTgDownloadTaskDetail: async (params) => {
+      calls.push(params)
+      return {data: {task:t, page:params.page,total:5000,matched:params.grouped_id?5:params.reply_to_message_id?2:5000,
+        album_sizes:{[group]:5},reply_targets:[9],album_page:params.album_page,album_total:1000,album_items:5000,
+        reply_page:params.reply_page,reply_total:4999,delivery:{confirmed:4990,failed:10},
+        albums:[{group_id:group,count:5,total_size:800}],replies:[{message_id:11,reply_to_message_id:9,target_exists:true}],
+        records:[{message_id:params.page*10+1,grouped_id:group,reply_to_message_id:9}]}}
+    }})
+    const s = h.state
+    await s.openTaskDetail(t)
+    s.refreshTaskDetail([t])
+    assert.equal(calls.length,1)
+    await s.changeDetailPage('record',2)
+    assert.equal(s.pageRecords.value[0].message_id,21)
+    assert.equal(s.recordTotal.value,5000)
+    assert.equal(s.albumGroupSize(group),5)
+    assert.equal(s.replyTargetExists(9),true)
+    await s.changeDetailPage('album',4)
+    await s.changeDetailPage('reply',3)
+    s.filterByAlbum(group)
+    await tick()
+    assert.equal(calls.at(-1).grouped_id,group)
+    assert.equal(calls.at(-1).page,1)
+    assert.equal(calls.at(-1).album_page,4)
+    assert.equal(calls.at(-1).reply_page,3)
+    assert.equal(s.matchedTotal.value,5)
+    s.filterByReply(9)
+    await tick()
+    assert.equal(calls.at(-1).reply_to_message_id,9)
+    assert.equal(calls.at(-1).grouped_id,undefined)
+    assert.equal(s.matchedTotal.value,2)
+    s.detailRelationFilter.value=null
+    await tick()
+    assert.equal(s.matchedTotal.value,5000)
+    assert.equal(s.delivery.value.confirmed,4990)
+    s.detailDialogVisible.value=false
+    assert.equal(s.recordTotal.value,0)
+    assert.equal(s.albumTotal.value,0)
+    assert.equal(s.replyTotal.value,0)
     h.unmount()
   })
   await test('account and template load failures remain independent and recover separately', async () => {
@@ -402,7 +548,7 @@ function harness(overrides = {}, query = {}) {
     await b
     old.resolve(list([{ chat_id: 'old-chat', chat_type: 'channel' }]))
     await a
-    assert.equal(s.selectedTargetChatId.value, 'current-chat')
+    assert.equal(s.selectedTargetChatId.value, '')
     assert.equal(s.targetChats.value[0].chat_id, 'current-chat')
     h.unmount()
   })
@@ -587,7 +733,6 @@ function harness(overrides = {}, query = {}) {
     await result
     assert.equal(s.taskAccountId.value, 'account-current')
     assert.equal(s.selectedTemplateId.value, 'history')
-    assert.equal(s.taskLimit.value, 45)
     assert.equal(s.taskMonitors.value, false)
     assert.equal(s.taskDialogInitializing.value, false)
     assert.ok(
@@ -648,7 +793,7 @@ function harness(overrides = {}, query = {}) {
     const [, payload] = h.calls.find(([name]) => name === 'create')
     assert.equal(payload.bot_id, 'bot-current')
     assert.equal(payload.target_chat_id, undefined)
-    assert.equal(payload.monitor, false)
+    assert.equal('monitor' in payload, false)
     assert.ok(
       h.messages.some(([type, message]) => type === 'success' && message === '发布任务已创建')
     )
@@ -792,6 +937,7 @@ function harness(overrides = {}, query = {}) {
         list([
           { chat_id: 'private', chat_type: 'private' },
           { chat_id: 'unknown', chat_type: 'unknown' },
+          { chat_id: 'departed', chat_type: 'group', membership: 'left' },
           { chat_id: '-1001', chat_type: 'channel' },
           { chat_id: '-2', chat_type: 'group' },
           { chat_id: '-1003', chat_type: 'supergroup' }
@@ -799,12 +945,175 @@ function harness(overrides = {}, query = {}) {
     })
     await h.state.openTaskDialog('publish')
     assert.equal(h.state.targetChats.value.length, 3)
-    assert.equal(h.state.selectedTargetChatId.value, '-1001')
+    assert.equal(h.state.selectedTargetChatId.value, '')
+    assert.equal(h.state.canCreateTask.value,false)
+    h.state.selectedTargetChatId.value='-1001'
     assert.equal(h.state.canCreateTask.value, true)
     await h.state.createTask()
     const payload = h.calls.find(([name]) => name === 'create')[1]
     assert.equal(payload.target_chat_id, '-1001')
     assert.equal(payload.target_chat_type, 'channel')
+    h.unmount()
+  })
+  await test('last account and bot destination pages remain selectable after private-only pages',async()=>{
+    for (const extra of [0,1]) {
+      const reads=[]
+      const h=harness({
+        GetTgAccountList:async ({page_num,page_size,account_type})=>{
+          reads.push([account_type,page_num])
+          assert.equal(page_size,100)
+          return {data:{total:100+extra,list:Array.from({length:page_num===1?100:extra},(_,i)=>({id:account_type+((page_num-1)*100+i+1)}))}}
+        },
+        GetTgDownloadTemplates:async()=>list([template('publish',{upload_mode:'bot',publish_mode:'album'})]),
+        GetTgBotChatList:async({page_num,page_size})=>{
+          assert.equal(page_size,200)
+          reads.push(['chats',page_num])
+          return {data:{total:200+extra,list:page_num===1?Array.from({length:200},(_,i)=>({chat_id:String(i),chat_type:'private'})):[{chat_id:'201',chat_type:'channel'}]}}
+        }
+      })
+      const s=h.state
+      await s.openTaskDialog('publish')
+      await tick()
+      assert.equal(s.accounts.value.length,100+extra)
+      assert.equal(s.botAccounts.value.length,100+extra)
+      assert.equal(s.targetChats.value.length,extra)
+      for(const type of ['bot','tg','chats']) assert.deepEqual(reads.filter(r=>r[0]===type).map(r=>r[1]),extra?[1,2]:[1])
+      if(extra){
+        await s.handleTaskAccountChange('tg101')
+        await s.handleTaskBotChange('bot101')
+        s.selectedTargetChatId.value='201'
+        await s.createTask()
+        const payload=h.calls.find(([k])=>k==='create')[1]
+        assert.equal(payload.account_id,'tg101')
+        assert.equal(payload.bot_id,'bot101')
+        assert.equal(payload.target_chat_id,'201')
+      }
+      h.unmount()
+    }
+  })
+  await test('closing the dialog invalidates a delayed second account page', async()=>{
+    const second=deferred()
+    let reads=0
+    const h=harness({GetTgAccountList:({page_num,account_type})=>{
+      if(account_type==='bot') return Promise.resolve(list([]))
+      reads++
+      return page_num===1?Promise.resolve({data:{total:3,list:[{id:'first'}]}}):second.promise
+    }})
+    const open=h.state.openTaskDialog()
+    await tick()
+    h.state.taskDialogVisible.value=false
+    second.resolve({data:{total:3,list:[{id:'stale'}]}})
+    await open
+    assert.equal(reads,2)
+    assert.equal(h.state.accounts.value.length,0)
+    h.unmount()
+  })
+  await test('bot target selection survives reordering but never changes to a different chat, type or bot',async()=>{
+    let chats=[{chat_id:'a',chat_type:'channel'},{chat_id:'b',chat_type:'group'}]
+    let pending,fail=false
+    const h=harness({GetTgDownloadTemplates:async()=>list(['a','b'].map(k=>template(k,{upload_mode:'bot',publish_mode:'album'}))),
+      GetTgBotChatList:async()=>{if(fail)throw new Error('refresh failed');return pending?.promise || list(chats)}})
+    const s=h.state
+    await s.openTaskDialog('a')
+    s.selectedTargetChatId.value='b'
+    pending=deferred()
+    const previous=s.loadTargetChats()
+    const old=pending
+    pending=null
+    chats=[...chats].reverse()
+    s.applySelectedTemplate('b')
+    await tick()
+    old.resolve(list([chats[1]]))
+    await previous
+    assert.equal(s.selectedTargetChatId.value,'b')
+    assert.equal(s.canCreateTask.value,true)
+    chats=[{chat_id:'b',chat_type:'channel'}]
+    await s.loadTargetChats()
+    assert.equal(s.selectedTargetChatId.value,'')
+    s.selectedTargetChatId.value='b'
+    await s.handleTaskBotChange('other')
+    assert.equal(s.selectedTargetChatId.value,'')
+    s.selectedTargetChatId.value='b'
+    fail=true
+    await s.loadTargetChats()
+    assert.equal(s.selectedTargetChatId.value,'')
+    assert.equal(s.canCreateTask.value,false)
+    h.unmount()
+  })
+  await test('only active senders of the correct kind and logged-in personal accounts can be selected', async () => {
+    const h = harness({GetTgAccountList:async () => list([
+      {id:'active', account_type:'tg', name:'新TG账号 10000', display_name:'小林',session_path:'local',status:'0'},
+      {id:'pending', account_type:'tg', name:'新TG账号 10001',session_path:'',status:'0'},
+      {id:'inactive', account_type:'tg', session_path:'local',status:'1'},
+      {id:'bot', account_type:'bot', session_path:'',status:'0'},
+      {id:'disabled', account_type:'bot', status:'2'}
+    ])})
+    await h.state.openTaskDialog()
+    assert.equal(h.state.accounts.value.map(a=>a.id).join(','),'active')
+    assert.equal(h.state.accountName('active'),'小林')
+    assert.equal(h.state.botAccounts.value.map(a=>a.id).join(','),'bot')
+    await h.state.handleBotSetup()
+    assert.equal(h.calls.at(-1)[1].query.tab, 'bot')
+    h.unmount()
+  })
+  await test('a failed bot list does not block download and can be retried independently',async()=>{
+    let fail=true, personal=0
+    const h=harness({GetTgAccountList:async({account_type})=>{
+      if(account_type==='tg')personal++
+      else if(fail) throw new Error('bot failed')
+      return list([{id:account_type}])
+    },GetTgDownloadTemplates:async()=>list([template('bot',{upload_mode:'bot',preview_enabled:true,publish_mode:'none'})])})
+    const s=h.state
+    await s.openTaskDialog()
+    assert.equal(s.canCreateTask.value,true)
+    assert.equal(s.botAccountsError.value,'bot failed')
+    s.applySelectedTemplate('bot')
+    assert.equal(s.canCreateTask.value,false)
+    fail=false
+    await s.loadBotAccounts()
+    assert.equal(s.canCreateTask.value,true)
+    assert.equal(personal,1)
+    assert.equal(s.botAccountsError.value,'')
+    h.unmount()
+  })
+  await test('preview-only task visibly uses the frozen template account and rejects stale settings',async()=>{
+    const before=template('edit',{download_mode:'history',publish_mode:'none'})
+    let row=before
+    const sent=[]
+    const h=harness({GetTgAccountList:async()=>list([{id:'40',name:'source'},{id:'30',name:'preview'}]),GetTgDownloadTemplates:async()=>list([row]),
+      CreateTgDownloadTask:async(payload)=>{
+        sent.push(payload)
+        if(payload.template_revision!==row.revision)throw new Error('模板版本缺失或已变更')
+        return {data:{...task('created',false),rules:row.rules}}
+      }})
+    const s=h.state
+    await s.openTaskDialog('edit')
+    row={...before,revision:'new',rules:{...before.rules,preview_enabled:true,preview_account_id:'30',preview_target_chat_id:'-99',preview_target_chat_type:'channel',cleanup_local_files:true}}
+    await s.createTask()
+    assert.equal(s.taskDialogVisible.value,true)
+    assert.match(s.changedSettings.value,/只下载.*预览.*-99.*清理/)
+    assert.equal(s.canCreateTask.value,false)
+    assert.equal(s.fixedPreviewOnly.value,true)
+    assert.match(s.previewNotice.value,/preview.*30.*-99/)
+    await s.createTask()
+    assert.equal(sent.length,1)
+    s.changedSettings.value=''
+    await s.createTask()
+    assert.equal(sent[1].upload_account_id,'30')
+    assert.equal(sent[1].template_revision,'new')
+    assert.equal(s.taskDialogVisible.value,false)
+    h.unmount()
+  })
+  await test('a corrupt template never falls back silently, healthy and explicit defaults work',async()=>{
+    const h=harness({GetTgDownloadTemplates:async()=>({data:{invalid:[{id:'broken',name:'bad',reason:'bad config'}],list:[template('ok',{})]}})})
+    const s=h.state
+    await s.openTaskDialog('broken')
+    assert.equal(s.invalidTemplates.value.length,1)
+    assert.equal(s.canCreateTask.value,false)
+    s.applySelectedTemplate('ok')
+    assert.equal(s.canCreateTask.value,true)
+    s.applySelectedTemplate('')
+    assert.equal(s.canCreateTask.value,true)
     h.unmount()
   })
   await test('private-only Bot destinations cannot create a publication task', async () => {
@@ -836,10 +1145,71 @@ function harness(overrides = {}, query = {}) {
     assert.equal(h.messages.length, 0)
     assert.equal(h.state.creatingTask.value, false)
   })
+  await test('deletion confirmation pins the original task across reorder, double click and cancel',async()=>{
+    const confirm=deferred(),sent=[],prompts=[]
+    const h=harness({confirm:async(message)=>{prompts.push(message); if(prompts.length>1)throw 'cancel';return confirm.promise},
+      DeleteTgDownloadTask:async({task_id})=>{sent.push(task_id)}})
+    const s=h.state
+    const a=task('801'),b=task('802')
+    s.tasks.value=[a,b]
+    const pending=s.deleteTask(a)
+    s.tasks.value=[b,a]
+    await s.deleteTask(b)
+    assert.equal(prompts.length,1)
+    assert.match(prompts[0],/801.*回执/)
+    assert.deepEqual(sent,[])
+    confirm.resolve()
+    await pending
+    await s.deleteTask(b)
+    assert.equal(prompts.length,2)
+    assert.match(prompts[1],/802/)
+    assert.deepEqual(sent,['801'])
+    assert.equal(s.deletingTask.value,null)
+    h.unmount()
+  })
+  await test('two 500-chat lists load only the selected avatar, use bounded cache and release on close',async()=>{
+    const reads=[],late=deferred()
+    const h=harness({GetTgAccountList:async()=>list([{id:'A'},{id:'B'}]),
+      GetTgGroups:async()=>({data:Array.from({length:500},(_,i)=>({peer_id:String(i),chat_type:'channel',photo_id:i===2?null:'photo'}))}),
+      GetTgGroupAvatar:async({id,peer_id})=>{reads.push([id,peer_id]);if(id==='A'&&peer_id==='1')return late.promise; return {data:id+peer_id}}})
+    const s=h.state
+    await s.openTaskDialog()
+    await tick()
+    assert.deepEqual(reads,[['A','0']])
+    s.taskGroupKey.value='1:channel'
+    await tick()
+    await s.handleTaskAccountChange('B')
+    await tick()
+    late.resolve({data:'stale'})
+    await tick()
+    assert.equal(s.sourceAvatar.value,'B0')
+    s.taskGroupKey.value='2:channel'
+    await tick()
+    assert.equal(s.sourceAvatar.value,undefined)
+    s.taskGroupKey.value='0:channel'
+    await tick()
+    assert.equal(reads.length,3)
+    s.taskSelectedGroup.value.photo_id='new'
+    await tick()
+    assert.equal(reads.length,4)
+    for(let i=3;i<10;i++){s.taskGroupKey.value=i+':channel';await tick()}
+    s.taskGroupKey.value='0:channel'
+    await tick()
+    assert.equal(reads.length,12)
+    assert.ok(!s.taskGroups.value.some(row=>row.avatar_data_url))
+    s.taskDialogVisible.value=false
+    assert.equal(s.taskGroups.value.length+s.uploadGroups.value.length,0)
+    assert.equal(s.sourceAvatar.value,undefined)
+    await s.openTaskDialog()
+    await tick()
+    assert.equal(reads.length,13)
+    h.unmount()
+  })
   await test('deletion failure after unmount does not notify', async () => {
     const mutation = deferred()
     const h = harness({ DeleteTgDownloadTask: () => mutation.promise })
     const pending = h.state.deleteTask(task('delete'))
+    await tick()
     h.unmount()
     mutation.reject(new Error('late delete failure'))
     await pending
@@ -855,6 +1225,28 @@ function harness(overrides = {}, query = {}) {
     await pending
     assert.equal(h.messages.length, 0)
     assert.equal(h.state.taskActionId.value, null)
+  })
+  await test('monitoring cannot publish albums, covers or preview frames to the source', async () => {
+    for (const mode of ['none', 'individual', 'album', 'cover_reply']) {
+      const h = harness({
+        GetTgDownloadTemplates: async () => list([template('loop', {
+          download_mode: 'monitor', publish_mode: mode, upload_mode: 'account',
+          preview_enabled: mode === 'none', preview_target_chat_id: 'from'
+        })]),
+        GetTgGroups: async () => ({data: [{peer_id: 'from', chat_type: 'channel'}, {peer_id: 'dest', chat_type: 'supergroup'}]})
+      })
+      const s = h.state
+      await s.openTaskDialog('loop')
+      s.targetGroupKey.value = 'from:channel'
+      assert.equal(s.canCreateTask.value, false)
+      await s.createTask()
+      assert.ok(!h.calls.some(([key]) => key === 'create'))
+      if (mode !== 'none') {
+        s.targetGroupKey.value = 'dest:supergroup'
+        assert.equal(s.canCreateTask.value, true)
+      }
+      h.unmount()
+    }
   })
   await test('forward-only monitoring requires a chosen destination and sends no history limit or Bot', async () => {
     const h = harness({
@@ -881,15 +1273,13 @@ function harness(overrides = {}, query = {}) {
     assert.equal(s.isForwardMode.value, true)
     assert.equal(s.needsTarget.value, true)
     assert.equal(s.canCreateTask.value, false)
-    assert.equal(s.showHistoryCount.value, false)
     assert.match(s.taskModeDescription.value, /原样转发.*仅监听新消息/)
     assert.doesNotMatch(s.taskModeDescription.value, /下载|上传|历史/)
-    s.taskLimit.value = undefined
     s.targetGroupKey.value = 'dest:supergroup'
     assert.equal(s.canCreateTask.value, true)
     await s.createTask()
     const [, payload] = h.calls.find(([name]) => name === 'create')
-    assert.equal(payload.monitor, true)
+    assert.equal('monitor' in payload, false)
     assert.equal(payload.limit, undefined)
     assert.equal(payload.upload_account_id, 'account-current')
     assert.equal(payload.peer_id, 'from')
@@ -899,7 +1289,7 @@ function harness(overrides = {}, query = {}) {
     assert.deepEqual(h.messages, [['success', '转发任务已创建，已启用持续监听']])
     h.unmount()
   })
-  await test('history count only applies to templates using a quantity', async () => {
+  await test('creation uses the selected template for order, monitoring and history count', async () => {
     const h = harness({
       GetTgDownloadTemplates: async () =>
         list([
@@ -913,23 +1303,29 @@ function harness(overrides = {}, query = {}) {
         ])
     })
     const s = h.state
-    await s.openTaskDialog('recent')
-    s.taskLimit.value = 0
-    assert.equal(s.canCreateTask.value, false)
-    assert.equal(s.showHistoryCount.value, true)
-    s.applySelectedTemplate('all')
-    s.taskLimit.value = 0
-    assert.equal(s.canCreateTask.value, true)
-    assert.equal(s.showHistoryCount.value, false)
-    assert.match(s.taskModeDescription.value, /全部历史/)
-    s.applySelectedTemplate('date')
-    assert.equal(s.showHistoryCount.value, false)
-    assert.match(s.taskModeDescription.value, /2024-10-20/)
-    await s.createTask()
-    const [, payload] = h.calls.find(([name]) => name === 'create')
-    assert.equal(payload.limit, undefined)
-    assert.equal(payload.upload_account_id, undefined)
-    assert.equal(payload.target_chat_id, undefined)
+    assert.equal('taskLimit' in s, false)
+    assert.equal('taskOrder' in s, false)
+    for (const [id, range, monitor] of [
+      ['recent', /历史消息.*不监听新消息/, false],
+      ['all', /全部历史.*不监听新消息/, false],
+      ['date', /2024-10-20.*检查新消息/, true],
+      ['', /持续监听/, true]
+    ]) {
+      await s.openTaskDialog(id)
+      assert.equal(s.canCreateTask.value, true)
+      assert.match(s.taskModeDescription.value, range)
+      assert.doesNotMatch(s.taskModeDescription.value, /最近 \d+ 条/)
+      await s.createTask()
+      const [, payload] = h.calls.filter(([name]) => name === 'create').at(-1)
+      assert.equal('limit' in payload, false)
+      assert.equal(payload.template_id, id || undefined)
+      for (const key of ['order', 'reverse', 'upload_mode']) assert.equal(key in payload, false)
+      assert.equal('monitor' in payload, !id)
+      if (!id) assert.equal(payload.monitor, true)
+      assert.equal(s.taskMonitors.value, monitor)
+      assert.equal(payload.upload_account_id, undefined)
+      assert.equal(payload.target_chat_id, undefined)
+    }
     h.unmount()
   })
   await test('group totals never block details or leak between two dialogs', async () => {
@@ -1034,6 +1430,33 @@ function harness(overrides = {}, query = {}) {
     assert.equal(s.delivery.value.confirmed, 1)
     s.refreshTaskDetail([{ ...t, forwarded_count: 1 }])
     assert.equal(calls, 2)
+    h.unmount()
+  })
+  await test('a retry between polls can change receipts, preview frames and errors without changing the task summary', async () => {
+    const taskRow = {
+      ...task('same-error'), rules: { publish_mode: 'forward' },
+      status: 'error', error: 'request failed', target_count: 3, downloaded_count: 3
+    }
+    let version = '1'
+    let calls = 0
+    const h = harness({ GetTgDownloadTaskDetail: async () => {
+      calls++
+      return { data: { task: { ...taskRow, record_version: version }, records: [
+        { message_id: 1, published_message_ids: [101] },
+        { message_id: 2, published_message_ids: version === '1' ? [] : [102] },
+        { message_id: 3, published_message_ids: [], error: 'poll-' + version }
+      ] } }
+    } })
+    const s = h.state
+    await s.openTaskDetail(taskRow)
+    assert.equal(s.delivery.value.confirmed, 1)
+    for (version of ['2', '2', '3']) {
+      s.refreshTaskDetail([{ ...taskRow, record_version: version }])
+      await tick()
+      assert.equal(s.delivery.value.confirmed, 2)
+      assert.equal(s.detailRecords.value[2].error, 'poll-' + version)
+    }
+    assert.equal(calls, 3)
     h.unmount()
   })
   await test('the board counts whole records, independently of relation filters and previews', async () => {

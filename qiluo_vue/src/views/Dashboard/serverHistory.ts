@@ -87,18 +87,33 @@ export function createHistory() {
   }
 }
 
+// Archive buckets can start a few seconds off the clock minute or be split by a
+// restart. Their peaks cannot be apportioned across a partial playback window.
+function snapBoundary(buckets: Interval[], at: number, lower: number) {
+  const bucket = buckets.find(({ from, to }) => from < at && at < to)
+  if (!bucket) return at // keep gaps empty, including the end of a gap
+  return bucket.from >= lower && at - bucket.from < bucket.to - at ? bucket.from : bucket.to
+}
+
 export function trendWindow(history: TrendHistory, range: TimeRange, until?: number) {
   const { recent, minutes, now } = history
   const span = range * minute
   const earliest = Math.max(minutes[0]?.from ?? recent[0]?.from ?? now, now - 1440 * minute)
   const latest = Math.min(now, Math.max(recent.at(-1)?.to ?? 0, minutes.at(-1)?.to ?? 0) || now)
   const minEnd = Math.min(earliest + span, latest)
-  const end = Math.max(minEnd, Math.min(until ?? latest, latest))
-  const start = Math.max(earliest, end - span)
+  let end = Math.max(minEnd, Math.min(until ?? latest, latest))
+  let start = Math.max(earliest, end - span)
   // A newly started service may have only seconds of data, even on the 24h tab.
   const raw = recent.length > 0 && start >= recent[0].from - 2500
-  const data = (raw ? recent : minutes).filter((item) => item.to > start && item.to <= end)
+  if (!raw) {
+    end = snapBoundary(minutes, end, minEnd)
+    start = snapBoundary(minutes, Math.max(earliest, end - span), earliest)
+  }
+  const data = raw
+    ? recent.filter((item) => item.to > start && item.to <= end)
+    : minutes.filter((item) => item.from >= start && item.to <= end)
   const last = (raw ? recent : minutes).at(-1)
+  const tail = data.at(-1)
   return {
     data,
     start,
@@ -107,7 +122,13 @@ export function trendWindow(history: TrendHistory, range: TimeRange, until?: num
     latest,
     raw,
     current:
-      until == null ? (last && now - last.to <= 10000 ? recent.at(-1) : undefined) : data.at(-1)
+      until == null
+        ? last && now - last.to <= 10000
+          ? recent.at(-1)
+          : undefined
+        : tail && end - tail.to <= (raw ? 2500 : 0)
+          ? tail
+          : undefined
   }
 }
 

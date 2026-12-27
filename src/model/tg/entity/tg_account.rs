@@ -10,7 +10,7 @@ pub struct Model {
     pub id: i64,
     /// 账号类型：tg=个人账号 bot=机器人
     pub account_type: String,
-    /// 账号名称（备注名，便于区分）
+    /// 机器人名称或手动设置的本地别名。个人账号显示名来自 tg_account_profile。
     pub name: String,
     /// Telegram api_id（个人账号必填）
     pub api_id: i32,

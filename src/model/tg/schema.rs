@@ -2,6 +2,8 @@ use crate::common::error::Result;
 use crate::db::DB_WRITE;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 
+mod bot_chats;
+
 /// Create the core Telegram tables that are not part of the legacy system
 /// migration set. The statements are idempotent so older installs can be
 /// upgraded safely during startup.
@@ -69,6 +71,9 @@ pub(crate) async fn ensure_schema_on(db: &DatabaseConnection) -> Result<()> {
             is_admin VARCHAR(8) NOT NULL, \
             admin_rights TEXT NOT NULL, \
             member_count INTEGER NOT NULL, \
+            membership VARCHAR(16) NOT NULL DEFAULT 'unknown', \
+            permission_fresh INTEGER NOT NULL DEFAULT 0, \
+            member_count_state VARCHAR(16) NOT NULL DEFAULT 'unknown', \
             last_sync_at TIMESTAMP NULL, \
             created_at TIMESTAMP NULL, \
             updated_at TIMESTAMP NULL\
@@ -101,7 +106,8 @@ pub(crate) async fn ensure_schema_on(db: &DatabaseConnection) -> Result<()> {
     ] {
         ensure_mysql_datetime_columns(db, table).await?;
     }
-    Ok(())
+    bot_chats::upgrade(db).await?;
+    super::model::mtg_account::TgAccountModel::remove_legacy_names(db).await
 }
 
 pub(crate) fn datetime_schema_sql(backend: DbBackend, sql: &str) -> String {

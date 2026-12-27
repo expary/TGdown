@@ -25,6 +25,7 @@ pub struct LoginSession {
     pub session: Arc<SqliteSession>,
     pub session_path: String,
     pub phase: Phase,
+    pub(super) group_scan: Option<super::tg_groups::GroupScan>,
     /// Peers returned by the latest dialog listing. Keeping these objects preserves
     /// the channel access hash needed by avatar downloads.
     pub group_peers: HashMap<(i64, String), Peer>,
@@ -152,6 +153,7 @@ pub async fn get_or_create(
         session_path,
         phase: Phase::Idle,
         group_peers: HashMap::new(),
+        group_scan: None,
         avatar_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         updates: pool.updates,
         last_activity: Instant::now(),
@@ -242,6 +244,10 @@ mod proxy_tests {
 
 impl LoginSession {
     pub fn set_phase(&mut self, phase: Phase) {
+        if !matches!((&self.phase, &phase), (Phase::Authorized(a), Phase::Authorized(b)) if a.user_id == b.user_id)
+        {
+            self.group_scan = None;
+        }
         self.phase = phase;
         self.last_activity = Instant::now();
     }
