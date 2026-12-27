@@ -79,6 +79,11 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       }
     })
     await page.getByRole('button', { name: '编辑', exact: true }).click()
+    const scope = page.locator('#pane-scope')
+    await scope.getByText('下载顺序', { exact: true }).waitFor()
+    assert.equal(await scope.getByRole('radio', { name: '旧到新' }).isChecked(), true)
+    const backfill = scope.locator('.tg-template__field').filter({ hasText: '回溯媒体数量' })
+    assert.equal(await backfill.getByRole('spinbutton').inputValue(), '20')
     await page.getByRole('tab', { name: '发布设置' }).click()
     const field = (label) =>
       page
@@ -125,6 +130,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     page,
     open
   }) => {
+    await page.setViewportSize({ width: 1258, height: 960 })
     const payloads = []
     const bots = [
       { id: '7', name: '发布助手' },
@@ -187,21 +193,23 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     }
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     await dialog.waitFor()
-    assert.equal(await dialog.getByText('首次回溯数量').count(), 0)
+    assert.equal(await dialog.getByText(/首次回溯数量|下载顺序|转发顺序/).count(), 0)
     assert.equal(await dialog.getByRole('spinbutton').count(), 0)
     await choose('任务模板', '个人发送')
     assert.equal(await dialog.getByRole('spinbutton').count(), 0)
     await dialog.getByText(/不监听新消息/).waitFor()
+    assert.equal(await dialog.getByText(/下载顺序|转发顺序|正序|倒序/).count(), 0)
+    await choose('上传账号', '青山')
+    await field('发布目标').getByText('群组-22').waitFor()
+    assert.match(await field('来源账号').innerText(), /小林/)
     if (process.env.TG_QA_OUTPUT)
       await page.screenshot({
         animations: 'disabled',
         path: path.join(process.env.TG_QA_OUTPUT, 'task-create.png')
       })
-    await choose('上传账号', '青山')
-    await field('发布目标').getByText('群组-22').waitFor()
-    assert.match(await field('来源账号').innerText(), /小林/)
     await create()
-    assert.ok(!('limit' in payloads[0]))
+    for (const key of ['limit', 'order', 'reverse', 'monitor', 'upload_mode'])
+      assert.ok(!(key in payloads[0]), 'task must not override template ' + key)
     assert.equal(payloads[0].upload_account_id, 'B')
     assert.equal(payloads[0].account_id, 'A')
     assert.equal(payloads[0].target_chat_id, '-22')

@@ -67,7 +67,8 @@ function harness(overrides = {}, query = {}) {
     }),
     CreateTgDownloadTask: async (payload) => {
       calls.push(['create', payload])
-      return { data: task('created', payload.monitor) }
+      const selected = state.templates.value.find((t) => t.id === payload.template_id)
+      return { data: task('created', selected ? selected.rules.download_mode !== 'history' : payload.monitor) }
     },
     DeleteTgDownloadTask: async () => ({}),
     PauseTgDownloadTask: async () => ({}),
@@ -791,7 +792,7 @@ function harness(overrides = {}, query = {}) {
     const [, payload] = h.calls.find(([name]) => name === 'create')
     assert.equal(payload.bot_id, 'bot-current')
     assert.equal(payload.target_chat_id, undefined)
-    assert.equal(payload.monitor, false)
+    assert.equal('monitor' in payload, false)
     assert.ok(
       h.messages.some(([type, message]) => type === 'success' && message === '发布任务已创建')
     )
@@ -1277,7 +1278,7 @@ function harness(overrides = {}, query = {}) {
     assert.equal(s.canCreateTask.value, true)
     await s.createTask()
     const [, payload] = h.calls.find(([name]) => name === 'create')
-    assert.equal(payload.monitor, true)
+    assert.equal('monitor' in payload, false)
     assert.equal(payload.limit, undefined)
     assert.equal(payload.upload_account_id, 'account-current')
     assert.equal(payload.peer_id, 'from')
@@ -1287,7 +1288,7 @@ function harness(overrides = {}, query = {}) {
     assert.deepEqual(h.messages, [['success', '转发任务已创建，已启用持续监听']])
     h.unmount()
   })
-  await test('creation never overrides the template or default history count', async () => {
+  await test('creation uses the selected template for order, monitoring and history count', async () => {
     const h = harness({
       GetTgDownloadTemplates: async () =>
         list([
@@ -1302,6 +1303,7 @@ function harness(overrides = {}, query = {}) {
     })
     const s = h.state
     assert.equal('taskLimit' in s, false)
+    assert.equal('taskOrder' in s, false)
     for (const [id, range, monitor] of [
       ['recent', /历史消息.*不监听新消息/, false],
       ['all', /全部历史.*不监听新消息/, false],
@@ -1316,7 +1318,10 @@ function harness(overrides = {}, query = {}) {
       const [, payload] = h.calls.filter(([name]) => name === 'create').at(-1)
       assert.equal('limit' in payload, false)
       assert.equal(payload.template_id, id || undefined)
-      assert.equal(payload.monitor, monitor)
+      for (const key of ['order', 'reverse', 'upload_mode']) assert.equal(key in payload, false)
+      assert.equal('monitor' in payload, !id)
+      if (!id) assert.equal(payload.monitor, true)
+      assert.equal(s.taskMonitors.value, monitor)
       assert.equal(payload.upload_account_id, undefined)
       assert.equal(payload.target_chat_id, undefined)
     }

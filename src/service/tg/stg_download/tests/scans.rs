@@ -1,5 +1,5 @@
 use super::super::scanning::{
-    filter_task_group, normalized_order, scan_ascending, task_media_matches,
+    filter_task_group, normalized_order, scan_ascending, task_media_matches, task_order,
 };
 use super::super::source::ensure_message_peer;
 use super::super::{records, recovery, scanning, state};
@@ -33,6 +33,16 @@ fn smaller_incremental_batches_never_raise_the_previous_ceiling() {
     assert_eq!(scanning::monitor_batch_size(None), 200);
     assert_eq!(scanning::monitor_batch_size(NonZeroU16::new(20)), 20);
     assert_eq!(scanning::monitor_batch_size(NonZeroU16::new(5000)), 200);
+}
+
+#[test]
+fn task_order_uses_the_template_even_when_an_older_form_sent_its_own_order() {
+    assert_eq!(task_order(Some("desc"), None, Some("asc")).unwrap(), "asc");
+    assert_eq!(task_order(None, Some(true), Some("desc")).unwrap(), "desc");
+    assert!(task_order(Some("asc"), None, Some("bad")).is_err());
+    assert_eq!(task_order(None, None, None).unwrap(), "desc");
+    assert_eq!(task_order(None, Some(true), None).unwrap(), "asc");
+    assert_eq!(task_order(Some("asc"), None, None).unwrap(), "asc");
 }
 
 #[test]

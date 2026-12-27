@@ -136,14 +136,7 @@ pub(super) fn task_order(
     requested_reverse: Option<bool>,
     template_order: Option<&str>,
 ) -> Result<String> {
-    if requested_order.is_some() || requested_reverse.is_some() {
-        return normalized_order(requested_order, requested_reverse);
-    }
-    match template_order {
-        Some(value @ ("asc" | "desc")) => Ok(value.into()),
-        Some(_) => Err(Error::bad_request("下载顺序必须为 asc 或 desc")),
-        None => Ok("desc".into()),
-    }
+    normalized_order(template_order.or(requested_order), requested_reverse)
 }
 
 pub(super) async fn scan_impl(arg: TgMediaScan) -> Result<Vec<TgMediaItem>> {

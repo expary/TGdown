@@ -21,7 +21,6 @@ import {
   ElOption,
   ElPagination,
   ElSelect,
-  ElSegmented,
   ElTable,
   ElTableColumn,
   ElTag
@@ -81,7 +80,6 @@ const uploadGroups = ref<TgChatItem[]>([])
 const uploadGroupsLoading = ref(false)
 const templates = ref<TgDownloadTemplate[]>([])
 const selectedTemplateId = ref('')
-const taskOrder = ref<'asc' | 'desc'>('desc')
 const creatingTask = ref(false)
 const tasksLoading = ref(false)
 const tasks = shallowRef<TgDownloadTask[]>([])
@@ -588,7 +586,6 @@ const openTaskDialog = async (preferredTemplateId?: string, listsReady = false) 
   taskGroupKey.value = ''
   uploadGroups.value = []
   targetChats.value = []
-  taskOrder.value = 'desc'
   selectedBotId.value = ''
   uploadAccountId.value = ''
   selectedTargetChatId.value = ''
@@ -616,11 +613,9 @@ const openTaskDialog = async (preferredTemplateId?: string, listsReady = false) 
   }
 }
 const applySelectedTemplate = (templateId?: string) => {
-  const template = templates.value.find((item) => item.id === templateId)
   const wasForward = isForwardMode.value
   const wasBot = needsSender.value && !usesAccountSender.value
   selectedTemplateId.value = templateId || ''
-  taskOrder.value = template?.order ?? 'desc'
   // 原样转发需要明确选择目标，避免默认选中来源群组。
   const bot = needsSender.value && !usesAccountSender.value
   if (wasBot !== bot) resetBotTargets()
@@ -660,8 +655,8 @@ const createTask = async () => {
         needsSender.value && usesAccountSender.value ? effectiveAccountId.value : undefined,
       peer_id: taskSelectedGroup.value.peer_id,
       chat_type: taskSelectedGroup.value.chat_type,
-      order: taskOrder.value,
-      monitor: taskMonitors.value,
+      // Without a template the default download task also watches new messages.
+      ...(reviewed ? {} : { monitor: true }),
       template_id: reviewed?.id,
       template_revision: reviewed?.revision,
       bot_id: needsSender.value && !usesAccountSender.value ? selectedBotId.value : undefined,
@@ -1282,18 +1277,6 @@ onUnmounted(() => {
           ><ElAvatar :size="36" :src="sourceAvatar">{{ groupInitial(taskSelectedGroup) }}</ElAvatar
           ><strong>{{ taskSelectedGroup?.title || '未命名' }}</strong></div
         >
-        <div v-if="!templateMissing" class="tg-download__dialog-field tg-download__dialog-order"
-          ><span class="tg-download__dialog-label">{{
-            isForwardMode ? '转发顺序' : '下载顺序'
-          }}</span
-          ><ElSegmented
-            :disabled="taskDialogInitializing || creatingTask"
-            v-model="taskOrder"
-            :options="[
-              { label: '倒序（新 → 旧）', value: 'desc' },
-              { label: '正序（旧 → 新）', value: 'asc' }
-            ]"
-        /></div>
         <ElAlert
           v-if="isForwardMode && !forwardsToSource"
           type="info"
@@ -1701,9 +1684,6 @@ onUnmounted(() => {
   margin-bottom: 16px;
   background: var(--el-fill-color-light);
   border-radius: 4px;
-}
-.tg-download__dialog-order {
-  align-items: flex-start;
 }
 .tg-download__detail {
   font-family:
