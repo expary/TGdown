@@ -153,10 +153,20 @@ onBeforeUnmount(() => {
   ><div class="tg-template__field"
     ><span>预览文案</span
     ><ElSelect v-model="rules.preview_caption_mode"
-      ><ElOption label="使用发布文案" value="original" /><ElOption
-        label="不附带文案"
-        value="none" /></ElSelect></div
-  ><div class="tg-template__field"
+      ><ElOption label="使用发布文案" value="original" /><ElOption label="不附带文案" value="none"
+    /></ElSelect>
+    <span
+      v-if="
+        rules.preview_caption_mode === 'original' &&
+        rules.publish_mode === 'album' &&
+        rules.group_mode !== 'message' &&
+        rules.caption_mode === 'original'
+      "
+      class="tg-template__hint"
+      >同一来源相册只有一条有效文案时，没有原文的视频预览会沿用相册文案。</span
+    >
+  </div>
+  <div class="tg-template__field"
     ><span>预览发送间隔（秒）</span
     ><ElInputNumber
       v-model="rules.preview_send_interval_secs"

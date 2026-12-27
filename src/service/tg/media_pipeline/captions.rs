@@ -4,6 +4,8 @@ use super::{
     TgDownloadRecord, TgDownloadTask, TgTemplateRules,
 };
 
+use std::borrow::Cow;
+
 const MEDIA_LIMIT: usize = 1024;
 const TEXT_LIMIT: usize = 4096;
 
@@ -109,6 +111,45 @@ pub(super) fn process_hashtags(caption: &str, mode: &str) -> String {
         output.push_str(&caption[start..]);
     }
     output
+}
+
+// A Telegram album may have just one caption on any member. A preview is
+// sent as an independent video, so an otherwise blank member can reuse the
+// album's unambiguous caption. Use frozen sources for retry after cleanup.
+pub(super) fn preview_caption<'a>(
+    rules: &TgTemplateRules,
+    record: &TgDownloadRecord,
+    own: &'a str,
+    batch: &[TgDownloadRecord],
+) -> Cow<'a, str> {
+    if rules.preview_caption_mode != "original" {
+        return Cow::Borrowed("");
+    }
+    if rules.publish_mode != "album"
+        || rules.group_mode == "message"
+        || rules.caption_mode != "original"
+        || record.grouped_id.is_none()
+        || !record.caption.trim().is_empty()
+        || !own.trim().is_empty()
+    {
+        return Cow::Borrowed(own);
+    }
+    // Never reintroduce a caption removed by the template's filters or
+    // assign another video's description when the group has multiple titles.
+    let mut shared: Option<String> = None;
+    for source in batch.iter().filter(|source| {
+        source.grouped_id == record.grouped_id && !source.caption.trim().is_empty()
+    }) {
+        let text = render(rules, source, batch);
+        if text.trim().is_empty() {
+            continue;
+        }
+        if shared.as_ref().is_some_and(|title| title != &text) {
+            return Cow::Borrowed(own);
+        }
+        shared = Some(text);
+    }
+    shared.map(Cow::Owned).unwrap_or(Cow::Borrowed(own))
 }
 
 // On recovery the first attachment may already have been sent and cleaned.

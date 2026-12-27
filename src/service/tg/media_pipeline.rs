@@ -1999,11 +1999,7 @@ async fn publish_previews(
                 )
                 .await
                 .map_err(preparing)?;
-                let caption = if rules.preview_caption_mode == "original" {
-                    item.caption.as_str()
-                } else {
-                    ""
-                };
+                let caption = captions::preview_caption(rules, &batch[index], &item.caption, batch);
                 let mut preview = PreparedMedia {
                     processed_size: None,
                     processed_path: clip.clone(),
@@ -2020,7 +2016,7 @@ async fn publish_previews(
                     return Ok(false);
                 }
                 let root = target
-                    .send(&[preview], caption, None)
+                    .send(&[preview], &caption, None)
                     .await
                     .map_err(|e| e.for_sources("预览视频发送", &sources))?[0];
                 receipts::check_new(batch, &[root], true, scope)
@@ -2266,7 +2262,8 @@ async fn publish_prepared(
             .filter(|row| needs_preview(row, rules) && row.preview_root_message_id.is_none())
         {
             let item = prepared_for(media, record)?;
-            captions::check_length(item.message_id, &item.caption, false)?;
+            let caption = captions::preview_caption(rules, record, &item.caption, batch);
+            captions::check_length(item.message_id, &caption, false)?;
         }
     }
     let account = task.upload_account_id.unwrap_or(task.account_id);

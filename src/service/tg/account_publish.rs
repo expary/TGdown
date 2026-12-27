@@ -287,6 +287,16 @@ pub(super) async fn send_account_one(
     Ok(message.id())
 }
 
+// Re-uploaded forwards (None) retain each source caption. An explicit album
+// title belongs only on the first message, even if its source had no caption.
+fn album_caption<'a>(caption: Option<&'a str>, index: usize, source: &'a str) -> &'a str {
+    match caption {
+        Some(first) if index == 0 => first,
+        Some(_) => "",
+        None => source,
+    }
+}
+
 pub(super) async fn send_account_album(
     account_id: i64,
     chat_id: &str,
@@ -316,13 +326,6 @@ pub(super) async fn send_account_album(
     let mut medias = Vec::with_capacity(items.len());
     let mut scopes = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        // Re-uploaded forwards keep each original caption. Regular album
-        // templates provide a single explicit caption for the first item.
-        let item_caption = match caption {
-            Some(first) if index == 0 => first,
-            Some(_) => "",
-            None => &item.caption,
-        };
         // Resolve temporary parts before starting the next file. Only the
         // send_album call below can publish a message.
         let position = index + 1;
@@ -353,7 +356,7 @@ pub(super) async fn send_account_album(
         medias.push(
             InputMedia::new()
                 .media(media)
-                .caption(item_caption)
+                .caption(album_caption(caption, index, &item.caption))
                 .reply_to(reply_to),
         );
         scopes.push(scope);
@@ -461,6 +464,21 @@ pub(super) async fn forward_account_messages(
 #[cfg(test)]
 mod tests {
     use super::{album_class, compatible_album_ranges};
+
+    #[test]
+    fn account_album_places_the_shared_title_once_and_does_not_change_forwards() {
+        let sources = ["", "", "", "", "#旅行"];
+        let captions = |title| {
+            sources
+                .iter()
+                .enumerate()
+                .map(|(index, text)| super::album_caption(title, index, text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(captions(Some("#旅行")), ["#旅行", "", "", "", ""]);
+        assert_eq!(captions(None), sources);
+        assert_eq!(captions(Some("")), [""; 5]);
+    }
 
     #[test]
     fn albums_separate_documents_from_photos_and_videos_without_reordering() {

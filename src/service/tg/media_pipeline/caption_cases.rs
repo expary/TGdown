@@ -159,3 +159,128 @@ async fn too_long_after_substitution_or_replacement_never_sends_a_partial_title(
     }
     server.abort();
 }
+
+#[test]
+fn preview_shares_only_an_unambiguous_source_album_caption_and_honors_filters() {
+    let mut rules = filter_task().rules;
+    rules.publish_mode = "album".into();
+    rules.preview_enabled = true;
+    let mut batch = (1..=5)
+        .map(|id| download_record(id, Some(44), "video", vec![]))
+        .collect::<Vec<_>>();
+    let render = |rules: &TgTemplateRules, batch: &[TgDownloadRecord], own: &str| {
+        captions::preview_caption(rules, &batch[0], own, batch).into_owned()
+    };
+    assert_eq!(render(&rules, &batch, ""), "");
+    batch[4].caption = "#旅行".into();
+    batch[4].published_message_ids.push(500);
+    batch[4].local_path = None;
+    assert_eq!(render(&rules, &batch, ""), "#旅行");
+    assert_eq!(render(&rules, &batch, "自己的文案"), "自己的文案");
+    rules.hashtag_mode = "remove".into();
+    assert_eq!(render(&rules, &batch, ""), "");
+    rules.block_links = true;
+    batch[4].caption = "标题 https://example.org".into();
+    assert_eq!(render(&rules, &batch, ""), "标题 [链接已屏蔽]");
+    batch[0].caption = "#被移除的标签".into();
+    assert_eq!(render(&rules, &batch, ""), "");
+    batch[0].caption.clear();
+    batch[1].caption = "另一段说明".into();
+    assert_eq!(render(&rules, &batch, ""), "");
+    batch[1].grouped_id = Some(77);
+    assert_eq!(render(&rules, &batch, ""), "标题 [链接已屏蔽]");
+    batch[0].grouped_id = None;
+    assert_eq!(render(&rules, &batch, ""), "");
+    batch[0].grouped_id = Some(44);
+    rules.group_mode = "message".into();
+    assert_eq!(render(&rules, &batch, ""), "");
+    rules.group_mode = "album".into();
+    rules.publish_mode = "individual".into();
+    assert_eq!(render(&rules, &batch, ""), "");
+    rules.publish_mode = "album".into();
+    rules.caption_mode = "template".into();
+    assert_eq!(render(&rules, &batch, ""), "");
+    rules.caption_mode = "original".into();
+    rules.preview_caption_mode = "none".into();
+    assert_eq!(render(&rules, &batch, "自己的文案"), "");
+    assert_eq!(render(&rules, &batch, ""), "");
+}
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn five_videos_with_only_the_last_caption_publish_one_album_title_and_five_named_previews() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "album".into();
+    task.rules.group_mode = "album".into();
+    task.rules.preview_enabled = true;
+    task.rules.preview_frame_count = 0;
+    task.rules.preview_duration_secs = 1;
+    task.rules.preview_target_chat_id = Some("-12345".into());
+    task.rules.preview_target_chat_type = Some("group".into());
+    let source = fixture_video(&dir, "clip.mp4", "color=blue:s=128x96:r=10:d=2", &[]).await;
+    let mut batch = (1..=5)
+        .map(|id| {
+            let mut record = download_record(id, Some(44), "video", vec![]);
+            let path = dir.0.join(format!("source-{id}.mp4"));
+            std::fs::copy(&source, &path).unwrap();
+            record.local_path = Some(path.to_string_lossy().into_owned());
+            record.original_file_name = format!("sample-{id}.mp4");
+            record
+        })
+        .collect::<Vec<_>>();
+    batch[4].caption = "#旅行".into();
+    let media = prepare_media(&task, &batch).await.unwrap();
+    let replies = std::iter::once(album(501..506))
+        .chain((601..606).map(|id| reply(id).replace("-123", "-12345")))
+        .collect();
+    let (publisher, requests, server) = mock_publisher(replies).await;
+    let paused = Checkpoints {
+        pause_after: Some(3),
+        ..Default::default()
+    };
+    assert!(
+        !publish_prepared(&task, &publisher, &mut batch, &media, &paused)
+            .await
+            .unwrap()
+    );
+    let mut restored = paused.saved.lock().unwrap().last().unwrap().clone();
+    let remaining = prepare_media(&task, &restored).await.unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(publish_prepared(
+        &task,
+        &publisher,
+        &mut restored,
+        &remaining,
+        &Checkpoints::default()
+    )
+    .await
+    .unwrap());
+    for (i, record) in restored.iter().enumerate() {
+        assert_eq!(record.message_id, i as i32 + 1);
+        assert_eq!(record.caption, if i == 4 { "#旅行" } else { "" });
+        assert_eq!(record.published_message_ids, [501 + i as i32]);
+        assert_eq!(record.preview_root_message_id, Some(601 + i as i32));
+        assert!(record.preview_published);
+    }
+    let log = requests.lock().unwrap();
+    assert_eq!(log.len(), 6);
+    assert_eq!(log[0].0, "sendMediaGroup");
+    let media_json = log[0]
+        .1
+        .lines()
+        .find(|line| line.starts_with("[{") && line.contains("attach://file0"))
+        .unwrap();
+    let album: Vec<Value> = serde_json::from_str(media_json).unwrap();
+    assert_eq!(album.len(), 5);
+    assert_eq!(album[0]["caption"], "#旅行");
+    assert!(album
+        .iter()
+        .skip(1)
+        .all(|item| item.get("caption").is_none()));
+    for (method, body) in &log[1..] {
+        assert_eq!(method, "sendVideo");
+        assert_eq!(body.matches("#旅行").count(), 1);
+    }
+    server.abort();
+}
