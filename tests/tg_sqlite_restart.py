@@ -166,7 +166,7 @@ def check_copy_recovery(binary, work, db, conn):
             conn.executemany('INSERT OR REPLACE INTO tg_download_task_state(task_id,snapshot_json) VALUES (?,?)',
                              [(key, json.dumps(snapshot)) for key, snapshot in seeds.items()])
         with server(binary, work, db):
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 90
             while True:
                 rows = snapshots(conn)
                 if all(rows[key]['task']['status'] in ('completed', 'error') for key in seeds):
@@ -230,6 +230,68 @@ def check_copy_recovery(binary, work, db, conn):
     with server(binary, work, db):
         assert snapshots(conn) == finished and not outputs[12].exists()
     print('PASS  Template outputs validated, failed rebuild retried, completed history left alone')
+
+    check_transformed_outputs(work, cycle)
+
+
+def check_transformed_outputs(work, cycle):
+    fixtures = {}
+    for kind, ext, codec in [('image', 'jpg', 'mjpeg'), ('video', 'mp4', 'libx264')]:
+        fixture = work / f'fixture.{ext}'
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
+                        'color=blue:s=96x64:r=6:d=1', '-c:v', codec, '-threads', '1',
+                        *(['-frames:v', '1'] if kind == 'image' else []), fixture], check=True)
+        fixtures[kind] = fixture.read_bytes()
+    seeds, control = {}, {}
+    cases = ['intact', 'empty', 'short', 'digest', 'legacy', 'blocked']
+    for kind in fixtures:
+        for case in cases:
+            key = 101 + len(seeds)
+            snap = seeds[key] = frozen_task(key)
+            rule = snap['task']['rules']
+            rule.update(filename_mode='template', filename_template='out-{index}',
+                        checksum_mode='sha256' if case == 'digest' else 'none')
+            rule.update({'image_format': 'png'} if kind == 'image' else {'video_mode': 'transcode'})
+            row = snap['records'][0]
+            row.update(media_type=kind, size=len(fixtures[kind]))
+            path = work / row['local_path']
+            path.parent.mkdir(parents=True)
+            path.write_bytes(fixtures[kind])
+            control[key] = (case, kind, path)
+    initial = cycle(seeds)
+    outputs = {}
+    for key, seed in seeds.items():
+        case, kind, source = control[key]
+        assert initial[key]['task']['status'] == 'completed', initial[key]['task'].get('error')
+        seed['records'] = initial[key]['records']
+        record = seed['records'][0]
+        output = work / record['processed_path']
+        assert record['processed_size'] == output.stat().st_size > 1
+        outputs[key] = (output, output.stat().st_mtime_ns)
+        if case == 'legacy':
+            record.pop('processed_size')
+        if case == 'blocked':
+            output.unlink()
+            output.mkdir()
+        elif case != 'intact':
+            output.write_bytes(b'' if case == 'empty' else b'x')
+    result = cycle(seeds)
+    for key, (case, kind, source) in control.items():
+        output, modified = outputs[key]
+        row = result[key]
+        assert source.read_bytes() == fixtures[kind]
+        if case == 'blocked':
+            assert row['task']['status'] == 'error' and output.is_dir()
+            assert row['last_scanned_message_id'] == 15 and row['pending_scan_through'] == 25
+            continue
+        assert row['task']['status'] == 'completed', row['task'].get('error')
+        assert row['last_scanned_message_id'] == 25 and row.get('pending_scan_through') is None
+        assert output.stat().st_size == row['records'][0]['processed_size'] > 1
+        if case == 'intact':
+            assert output.stat().st_mtime_ns == modified
+        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-threads', '1', '-i', output,
+                        '-frames:v', '1', '-f', 'null', '-'], check=True)
+    print('PASS  PNG and H.264 sizes survive restart, truncated outputs rebuilt, blocked cursors retained')
 
 
 def pending_long_name(work):

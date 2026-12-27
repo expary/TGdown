@@ -16,6 +16,7 @@ pub(super) fn download_record(
         original_file_name: format!("{message_id}.bin"),
         local_path: Some(format!("/tmp/{message_id}.bin")),
         processed_path: None,
+        processed_size: None,
         checksum: None,
         checksum_algorithm: None,
         published_message_ids,

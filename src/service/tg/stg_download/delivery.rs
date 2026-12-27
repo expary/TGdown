@@ -143,6 +143,9 @@ pub(super) async fn cleanup_batch(
                     *field = None;
                 }
             }
+            if record.processed_path.is_none() {
+                record.processed_size = None;
+            }
             removed = true;
         }
     }
@@ -213,6 +216,7 @@ fn validate_pending_copies(
         {
             let record = &mut batch[index];
             record.processed_path = None;
+            record.processed_size = None;
             record.checksum = None;
             record.checksum_algorithm = None;
         }

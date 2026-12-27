@@ -247,6 +247,7 @@ pub(super) fn stage_page_at(
                 original_file_name: item.file_name,
                 local_path: None,
                 processed_path: None,
+                processed_size: None,
                 checksum: None,
                 checksum_algorithm: None,
                 published_message_ids: Vec::new(),

@@ -86,6 +86,7 @@ pub(super) fn requires_local_copy(record: &TgDownloadRecord, rules: &TgTemplateR
 struct PreparedMedia {
     message_id: i32,
     processed_path: PathBuf,
+    processed_size: Option<u64>,
     source_cover: Option<PathBuf>,
     video: Option<Video>,
     file_name: String,
@@ -131,6 +132,28 @@ fn output_name(name: String, extension: Option<&str>) -> String {
     }
 }
 
+// Treat episode numbers, dates and dotted titles as part of the base name.
+// Recognize explicit video containers even if the input uses a different one.
+fn needs_remux_suffix(name: &str) -> bool {
+    let suffix = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    ![
+        "mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "avi", "ts", "m2ts", "mts", "mpg",
+        "mpeg", "vob", "flv", "wmv", "asf", "ogv", "ogg", "mxf", "nut", "f4v",
+    ]
+    .iter()
+    .any(|valid| suffix.eq_ignore_ascii_case(valid))
+}
+
+fn media_output_name(name: String, extension: Option<&str>, remux: bool) -> String {
+    if let Some(ext) = extension.filter(|_| remux) {
+        return bounded_file_name(format!("{name}.{ext}"));
+    }
+    output_name(name, extension)
+}
+
 fn processed_file_path(task_id: i64, record: &TgDownloadRecord, file_name: &str) -> PathBuf {
     let source = PathBuf::from(record.local_path.as_deref().unwrap_or_default());
     source
@@ -163,7 +186,7 @@ pub(super) fn valid_local_copy(
     let mut converts_image = false;
     let extension = match record.media_type.as_str() {
         "video" if task.rules.video_mode == "transcode" => Some("mp4"),
-        "video" if task.rules.video_mode == "remux" && Path::new(&name).extension().is_none() => {
+        "video" if task.rules.video_mode == "remux" && needs_remux_suffix(&name) => {
             // Retain a probed container suffix on restart without re-running ffprobe.
             // Do not use any directory or base name from the persisted path.
             let extension = record
@@ -186,7 +209,11 @@ pub(super) fn valid_local_copy(
         }
         _ => None,
     };
-    let name = output_name(name, extension);
+    let name = media_output_name(
+        name,
+        extension,
+        record.media_type == "video" && task.rules.video_mode == "remux",
+    );
     let expected = processed_file_path(task.task_id, record, &name);
     if record.processed_path.as_deref().map(Path::new) != Some(&expected) {
         return Ok(false);
@@ -196,7 +223,12 @@ pub(super) fn valid_local_copy(
     let transformed =
         (record.media_type == "video" && rules.video_mode != "original") || converts_image;
     let size = if transformed {
-        None
+        // Pre-size snapshots cannot establish that a nonempty transform is
+        // complete. Only uncommitted outputs reach this recovery path.
+        let Some(size) = record.processed_size else {
+            return Ok(false);
+        };
+        Some(size)
     } else {
         let extra = if rules.checksum_rewrite && algorithm != "none" {
             checksum_marker(record.message_id).len() as u64
@@ -685,13 +717,17 @@ async fn prepare_item(
         Some("mp4")
     } else if record.media_type == "video"
         && rules.video_mode == "remux"
-        && Path::new(&name).extension().is_none()
+        && needs_remux_suffix(&name)
     {
         Some(Video::probe(&source).await?.extension)
     } else {
         None
     };
-    let file_name = output_name(name, extension);
+    let file_name = media_output_name(
+        name,
+        extension,
+        record.media_type == "video" && rules.video_mode == "remux",
+    );
     let destination = processed_file_path(task.task_id, record, &file_name);
     let checksum_algorithm = checksum_algorithm(rules);
     let rewrite_checksum = rules.checksum_rewrite && checksum_algorithm != "none";
@@ -705,7 +741,7 @@ async fn prepare_item(
     });
     let algorithm = checksum_algorithm.to_owned();
     let message_id = record.message_id;
-    let (destination, checksum) = async {
+    let (destination, checksum, processed_size) = async {
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -733,8 +769,9 @@ async fn prepare_item(
                 rewrite_checksum_marker(path, message_id)?;
             }
             let checksum = calculate_checksum(path, &algorithm)?;
+            let processed_size = std::fs::metadata(path)?.len();
             std::fs::rename(path, &destination)?;
-            Ok((destination, checksum))
+            Ok((destination, checksum, processed_size))
         })
         .await
     }
@@ -747,6 +784,7 @@ async fn prepare_item(
     Ok(PreparedMedia {
         message_id: record.message_id,
         processed_path: destination,
+        processed_size: Some(processed_size),
         source_cover: source_cover(task.task_id, record),
         video: None,
         file_name,
@@ -1634,6 +1672,7 @@ async fn prepare_covers(
             // The original video owns its frames; only image sources get photo receipts.
             message_id,
             file_name: file_stem_or_default(&path).to_owned(),
+            processed_size: None,
             processed_path: path,
             source_cover: None,
             video: None,
@@ -1910,6 +1949,7 @@ async fn publish_previews(
                     ""
                 };
                 let mut preview = PreparedMedia {
+                    processed_size: None,
                     processed_path: clip.clone(),
                     source_cover: None,
                     video: None,
@@ -1960,6 +2000,7 @@ async fn publish_previews(
             .enumerate()
             .map(|(i, path)| PreparedMedia {
                 message_id: item.message_id,
+                processed_size: None,
                 processed_path: path,
                 source_cover: None,
                 video: None,
@@ -2029,6 +2070,7 @@ fn forward_media(
             }
             Ok(PreparedMedia {
                 message_id: record.message_id,
+                processed_size: None,
                 processed_path: media_files::verified_source(task, record)
                     .map_err(|e| DeliveryFailure::preparing(record.message_id, e))?,
                 source_cover: source_cover(task.task_id, record),
@@ -2145,6 +2187,7 @@ fn record_prepared(
         }
         let item = prepared_for(media, record)?;
         record.processed_path = Some(item.processed_path.to_string_lossy().into_owned());
+        record.processed_size = item.processed_size;
         record.checksum.clone_from(&item.checksum);
         record
             .checksum_algorithm

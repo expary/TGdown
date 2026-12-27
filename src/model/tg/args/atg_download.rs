@@ -176,6 +176,9 @@ pub struct TgDownloadRecord {
     pub original_file_name: String,
     pub local_path: Option<String>,
     pub processed_path: Option<String>,
+    /// Bytes of the final output, including any checksum marker. Source size is independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processed_size: Option<u64>,
     pub checksum: Option<String>,
     pub checksum_algorithm: Option<String>,
     pub published_message_ids: Vec<i32>,

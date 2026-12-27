@@ -113,6 +113,7 @@ async fn photo_classifier_keeps_wide_images_as_documents() {
         .unwrap();
     let mut item = PreparedMedia {
         message_id: 77,
+        processed_size: None,
         processed_path: path,
         source_cover: None,
         video: None,
@@ -923,4 +924,58 @@ async fn bot_checks_destination_on_text_and_every_album_member() {
         .await
         .is_err());
     handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn real_remux_keeps_episode_numbers_and_explicit_containers_on_restart() {
+    let dir = TempDir::new();
+    let source = fixture_video(&dir, "clip.mp4", "color=c=blue:s=96x64:r=6:d=1", &[]).await;
+    let mut task = filter_task();
+    task.rules.video_mode = "remux".into();
+    task.rules.filename_mode = "template".into();
+    let packet_hashes = |path: &Path| {
+        let result = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_packets",
+                "-show_entries",
+                "packet=data_hash",
+                "-show_data_hash",
+                "sha256",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(result.status.success() && !result.stdout.is_empty());
+        result.stdout
+    };
+    let original = packet_hashes(&source);
+    for (template, expected) in [
+        ("clip-{index}", "clip-1.mp4"),
+        ("clip.{index}", "clip.1.mp4"),
+        ("clip.2026.12", "clip.2026.12.mp4"),
+        ("clip.{index}.mp4", "clip.1.mp4"),
+        ("clip.mkv", "clip.mkv"),
+        ("电影.第一季.12", "电影.第一季.12.mp4"),
+    ] {
+        task.rules.filename_template = template.into();
+        task.rules.validate_rules().unwrap();
+        let mut rows = [file_record(&dir, 16, "video")];
+        rows[0].local_path = Some(source.display().to_string());
+        let media = prepare_media(&task, &rows).await.unwrap();
+        record_prepared(&mut rows, &media, &task.rules).unwrap();
+        assert_eq!(media[0].file_name, expected);
+        assert_eq!(packet_hashes(&media[0].processed_path), original);
+        assert!(valid_local_copy(&task, &rows[0], &rows, &source, true).unwrap());
+        std::fs::write(&media[0].processed_path, b"x").unwrap();
+        assert!(!valid_local_copy(&task, &rows[0], &rows, &source, false).unwrap());
+    }
+    let long = media_output_name(format!("{}.12", "电影".repeat(60)), Some("mp4"), true);
+    assert!(long.len() <= 255 && long.ends_with(".mp4"));
 }
