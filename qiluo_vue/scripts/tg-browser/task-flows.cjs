@@ -400,6 +400,37 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     assert.deepEqual(await values(), ['100', '100', null, null, null])
     assert.equal(await rings.locator('.is-spinning').count(), 0)
   })
+  await test('daily queue reports reservations separately from receipts on tasks and detail', async ({ page, open }) => {
+    await page.setViewportSize({ width: 1258, height: 960 })
+    const task = {
+      task_id: '390', account_id: 'A', peer_id: '-123', target_chat_id: '-456',
+      status: 'monitoring', monitor: true, order: 'asc', template_name: '每日转发',
+      forwarded_count: 2, target_count: 5, record_version: 'queued',
+      rules: { publish_mode: 'forward', daily_forward_limit: 2, download_mode: 'both' },
+      daily: { day: '2026-12-27', used: 2, queued: 3, next_group: 1, admitted: 0 }
+    }
+    const records = Array.from({ length: 5 }, (_, i) => ({
+      message_id: i + 1, status: i < 2 ? 'downloaded' : 'queued', file_name: 'media-' + (i + 1) + '.mp4',
+      media_type: 'video', size: 2000000, published_message_ids: i < 2 ? [100 + i] : []
+    }))
+    await open('download', async (url) => {
+      if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+      if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records } }
+    })
+    const summary = '今日已安排 2 / 2 条 · 排队 3 条 · 明日续发'
+    await page.locator('.tg-download__task').getByText(summary, {exact: true}).waitFor()
+    await page.getByRole('button', { name: '转发记录', exact: true }).click()
+    const detail = page.locator('.tg-download__detail')
+    await detail.getByText(summary, {exact: true}).waitFor()
+    const cells = detail.locator('.tg-download__records tbody tr td:nth-child(2)')
+    await cells.nth(4).getByRole('progressbar', { name: '已排队' }).waitFor()
+    assert.equal(await detail.getByText(/未确认转发/).count(), 0)
+    assert.equal(await cells.locator('[role=progressbar][aria-valuenow="100"]').count(), 2)
+    assert.equal(await cells.getByRole('progressbar', { name: '已排队' }).count(), 3)
+    if (process.env.TG_QA_OUTPUT) {
+      await page.screenshot({ animations: 'disabled', path: path.join(process.env.TG_QA_OUTPUT, 'daily-queue.png') })
+    }
+  })
   await test('monitoring shows per-row rings and FFmpeg results only for confirmed previews', async ({
     page,
     open

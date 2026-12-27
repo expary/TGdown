@@ -335,6 +335,7 @@ export function useTaskDetail() {
   }
 
   const publishReceiptLabel = (row: Partial<TgDownloadRecord>) => {
+    if (row.status === 'queued') return '—'
     if (detailIsForward.value) return row.published_message_ids?.join('、') || '—'
     if (
       detailTask.value?.rules?.publish_mode === 'cover_reply' &&

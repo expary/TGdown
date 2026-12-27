@@ -129,7 +129,8 @@ const inventories = computed(() => {
 })
 const remaining = computed(() => {
   const done = forward.value ? confirmed.value : downloaded.value + reused.value
-  return total.value == null || done == null ? undefined : Math.max(0, total.value - done)
+  const queued = forward.value ? (props.task.daily?.queued ?? 0) : 0
+  return total.value == null || done == null ? undefined : Math.max(0, total.value - done - queued)
 })
 </script>
 
@@ -270,7 +271,7 @@ const remaining = computed(() => {
           <span v-if="delivery.upload.total"
             >含重新上传 {{ number(delivery.upload.confirmed) }} 条</span
           >
-          <span
+          <span v-if="!task.daily?.queued || remaining"
             >未确认转发 <b>{{ number(remaining) }}</b></span
           >
           <span v-if="delivery.uncertain || delivery.failed" class="warning"

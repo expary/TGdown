@@ -515,12 +515,12 @@ onMounted(() => {
               <span>条 / 任务</span>
             </div>
             <div class="tg-template__hint">
-              按来源消息计数，服务器每天 00:00 重置。{{
+              按来源消息计数，服务器 00:00 重置。{{
                 rules.download_mode === 'history'
                   ? '未发完的消息次日续发。'
-                  : '达上限后，新消息仍会入库排队。'
+                  : '超额后新消息仍入库排队。'
               }}
-              <template v-if="groupAlbums">相册优先整组发送，超过单日上限才拆分。</template>
+              <template v-if="groupAlbums">相册超出单日上限才拆分。</template>
             </div>
           </div>
           <div class="tg-template__field">

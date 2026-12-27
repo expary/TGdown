@@ -1609,7 +1609,7 @@ onUnmounted(() => {
           min-width="190"
           show-overflow-tooltip
           ><template #default="{ row }">
-            <span v-if="row.media_type !== 'video'">—</span>
+            <span v-if="row.media_type !== 'video' || row.status === 'queued'">—</span>
             <span v-else-if="row.preview_root_message_id">
               {{ row.preview_published ? '完成' : '未完成' }} · 消息
               {{ row.preview_root_message_id }} · 已发 {{ row.preview_frames_sent ?? 0 }} 帧

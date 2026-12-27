@@ -44,7 +44,10 @@ export function dailySummary(task: TgDownloadTask) {
   const count = '今日已安排 ' + used + ' / ' + limit + ' 条'
   if (!queued) return count
   const line = count + ' · 排队 ' + queued + ' 条'
-  if (['pending', 'monitoring'].includes(task.status) && Math.min(next_group, limit) > limit - used) {
+  if (
+    ['pending', 'monitoring'].includes(task.status) &&
+    Math.min(next_group, limit) > limit - used
+  ) {
     return line + ' · 明日续发'
   }
   return line
