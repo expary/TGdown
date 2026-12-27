@@ -32,6 +32,10 @@ pub(crate) struct Video {
     pub mime: &'static str,
     pub extension: &'static str,
     pub streaming: bool,
+    pub(super) compatible: bool,
+    pub(super) preserve_as_file: bool,
+    audio_tracks: usize,
+    subtitles: usize,
     pub codec: Option<&'static str>,
     stream: u32,
     artwork: Option<Artwork>,
@@ -223,6 +227,25 @@ impl Video {
             .filter(|s| s["codec_type"] == "audio")
             .peekable();
         let silent = audio.peek().is_none();
+        let audio_tracks = audio.clone().count();
+        let subtitles = streams
+            .iter()
+            .filter(|s| s["codec_type"] == "subtitle")
+            .count();
+        // An automatic conversion must not discard another playable track,
+        // embedded fonts or bitmap subtitles that MP4 cannot represent.
+        let preserve_as_file = streams.iter().any(|s| match s["codec_type"].as_str() {
+            Some("attachment") => true,
+            Some("subtitle") => !matches!(
+                s["codec_name"].as_str(),
+                Some("subrip" | "mov_text" | "webvtt" | "text")
+            ),
+            Some("video") => {
+                s["index"] != main["index"]
+                    && !artwork.as_ref().is_some_and(|a| s["index"] == a.index)
+            }
+            _ => false,
+        });
         let streaming = mime == "video/mp4"
             && codec == Some("h264")
             && matches!(main["pix_fmt"].as_str(), Some("yuv420p" | "yuvj420p"))
@@ -235,6 +258,11 @@ impl Video {
             mime,
             extension,
             streaming,
+            compatible: streaming
+                && ratio(&main["sample_aspect_ratio"]).is_none_or(|v| (v - 1.0).abs() < 0.0001),
+            preserve_as_file,
+            audio_tracks,
+            subtitles,
             codec,
             stream,
             artwork,
@@ -292,6 +320,27 @@ impl Video {
             }
         }
         Ok(info)
+    }
+
+    pub(super) fn check_output(&self, output: &Self, transcode: bool) -> Result<()> {
+        if self.audio_tracks != output.audio_tracks
+            || self.subtitles != output.subtitles
+            || (self.artwork.is_some() && output.artwork.is_none())
+        {
+            return Err(pipeline_error(
+                "处理后视频缺少音轨、字幕或内嵌封面，已保留原件",
+            ));
+        }
+        // Allow for container timebase rounding and audio encoder padding.
+        if output.duration + Duration::from_millis(250) < self.duration {
+            return Err(pipeline_error(
+                "视频处理后时长明显缩短，已停止发送并保留原件",
+            ));
+        }
+        if transcode && (!output.compatible || !output.streaming) {
+            return Err(pipeline_error("转码结果不符合 MP4 播放要求，已保留原件"));
+        }
+        Ok(())
     }
 
     pub(super) fn mapping(&self) -> String {

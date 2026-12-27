@@ -63,8 +63,8 @@ pub struct TgTemplateRules {
     pub backfill_mode: String,
     pub backfill_date: Option<String>,
     pub checksum_mode: String,
-    /// Append a harmless marker to the processed copy so its content hash changes.
-    /// The original downloaded file is never modified.
+    /// Read legacy templates without ever appending bytes to the attachment.
+    #[serde(skip_serializing)]
     pub checksum_rewrite: bool,
     pub cleanup_local_files: bool,
     #[serde(default, with = "option_string_or_i64")]
@@ -149,7 +149,7 @@ impl TgTemplateRules {
             (
                 "video_mode",
                 &self.video_mode,
-                &["original", "remux", "transcode"],
+                &["original", "compatible", "remux", "transcode"],
             ),
             (
                 "image_format",

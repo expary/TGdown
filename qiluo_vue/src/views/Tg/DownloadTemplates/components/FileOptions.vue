@@ -23,7 +23,10 @@ const rules = defineModel<TgTemplateRules>({ required: true })
   </div>
   <div v-if="rules.filename_mode === 'template'" class="tg-template__field">
     <span>文件名模板</span>
-    <ElInput v-model="rules.filename_template" placeholder="{date}_{index}_{original_filename}" />
+    <div>
+      <ElInput v-model="rules.filename_template" placeholder="{date}_{index}_{original_filename}" />
+      <span class="tg-template__hint">自动保留或补全文件扩展名</span>
+    </div>
   </div>
   <div class="tg-template__field">
     <span>视频处理</span>
@@ -91,18 +94,11 @@ const rules = defineModel<TgTemplateRules>({ required: true })
   </div>
   <div class="tg-template__field">
     <span>校验和</span>
-    <ElSelect v-model="rules.checksum_mode">
+    <ElSelect v-model="rules.checksum_mode" aria-label="校验和">
       <ElOption label="不计算校验和" value="none" />
       <ElOption label="计算 MD5" value="md5" />
       <ElOption label="计算 SHA-256" value="sha256" />
     </ElSelect>
-  </div>
-  <div class="tg-template__field">
-    <span>修改文件哈希</span>
-    <div class="tg-template__inline-fields">
-      <ElSwitch v-model="rules.checksum_rewrite" />
-      <span class="tg-template__hint">生成处理副本，原文件保持不变</span>
-    </div>
   </div>
   <div class="tg-template__field">
     <span>下载失败重试次数</span>

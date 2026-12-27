@@ -106,9 +106,9 @@ pub(super) async fn encode(
     .await
 }
 
-async fn until_paused(
-    run: impl Future<Output = std::io::Result<Output>>,
-) -> std::io::Result<Output> {
+pub(super) async fn until_paused<T, E: From<std::io::Error>>(
+    run: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
     // Spawn inside the polled future. A previously committed pause wins even
     // if both futures are immediately ready. Dropping output kills the child.
     let Some(pause) = token() else {
@@ -116,7 +116,7 @@ async fn until_paused(
     };
     tokio::select! {
         biased;
-        _ = pause.cancelled() => Err(paused()),
+        _ = pause.cancelled() => Err(paused().into()),
         result = run => result,
     }
 }

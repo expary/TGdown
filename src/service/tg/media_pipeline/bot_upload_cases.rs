@@ -208,47 +208,93 @@ async fn bot_upload_waits_for_single_and_album_receipts_then_releases_every_scop
 
 #[tokio::test]
 async fn sticker_upload_preserves_bytes_and_repairs_legacy_webp_names() {
+    use std::io::{Cursor, Write};
+    let mut webp = Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(24, 24, image::Rgb([7u8, 115, 165]))
+        .write_to(&mut webp, ImageFormat::WebP)
+        .unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(br#"{"v":"5.5.2","w":512,"h":512,"fr":30,"ip":0,"op":30,"layers":[]}"#)
+        .unwrap();
+    let tgs = gzip.finish().unwrap();
+    for (ext, mime, bytes) in [
+        ("webp", "image/webp", &webp.get_ref()[..]),
+        ("tgs", "application/x-tgsticker", &tgs[..]),
+        ("bin", "application/octet-stream", &b"unknown"[..]),
+    ] {
+        check_sticker_upload(ext, mime, bytes).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg; no Telegram account needed"]
+async fn real_webm_sticker_keeps_its_document_type_and_repairs_old_names() {
+    let dir = TempDir::new();
+    let video = fixture_video(
+        &dir,
+        "sticker.webm",
+        "color=c=blue:s=64x64:r=6:d=1",
+        &["-c:v", "libvpx"],
+    )
+    .await;
+    check_sticker_upload("webm", "video/webm", &std::fs::read(video).unwrap()).await;
+}
+
+#[tokio::test]
+async fn incomplete_stickers_never_reach_the_send_journal() {
     let dir = TempDir::new();
     let mut task = filter_task();
     task.rules.publish_mode = "individual".into();
-    for (ext, mime, bytes) in [
-        ("webp", "image/webp", &b"RIFF0000WEBPsample"[..]),
-        ("webm", "video/webm", &b"\x1a\x45\xdf\xa3webm-data"[..]),
-        (
-            "tgs",
-            "application/x-tgsticker",
-            &b"\x1f\x8b\x08sticker"[..],
-        ),
-        ("bin", "application/octet-stream", &b"unknown"[..]),
-    ] {
-        for legacy in [false, true] {
-            let mut record = file_record(&dir, 41, "sticker");
-            record.original_file_name = if legacy {
-                "sticker.webp".into()
-            } else {
-                format!("example.{ext}")
-            };
-            std::fs::write(record.local_path.as_ref().unwrap(), bytes).unwrap();
-            let mut batch = vec![record];
-            let prepared = prepare_media(&task, &batch).await.unwrap();
-            let expected = format!("{}.{ext}", if legacy { "sticker" } else { "example" });
-            assert_eq!(prepared[0].file_name, expected);
-            assert_eq!(std::fs::read(&prepared[0].processed_path).unwrap(), bytes);
-            let (publisher, requests, server) = mock_publisher(vec![reply(72)]).await;
-            publish_prepared(
-                &task,
-                &publisher,
-                &mut batch,
-                &prepared,
-                &Checkpoints::default(),
-            )
-            .await
-            .unwrap();
-            let log = requests.lock().unwrap();
-            assert_eq!(log[0].0, "sendDocument");
-            assert!(log[0].1.contains(&format!("filename=\"{expected}\"")));
-            assert!(log[0].1.contains(&format!("Content-Type: {mime}")));
-            server.abort();
-        }
+    for bytes in [&b"RIFF0000WEBPsample"[..], &b"\x1f\x8b\x08sticker"[..]] {
+        let mut record = file_record(&dir, 41, "sticker");
+        record.original_file_name = "sticker.webp".into();
+        std::fs::write(record.local_path.as_ref().unwrap(), bytes).unwrap();
+        let mut batch = vec![record];
+        let prepared = prepare_media(&task, &batch).await.unwrap();
+        let (publisher, requests, server) = mock_publisher(vec![reply(72)]).await;
+        let journal = Checkpoints::default();
+        assert!(
+            publish_prepared(&task, &publisher, &mut batch, &prepared, &journal)
+                .await
+                .is_err()
+        );
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(journal.saved.lock().unwrap().is_empty());
+        server.abort();
+    }
+}
+
+async fn check_sticker_upload(ext: &str, mime: &str, bytes: &[u8]) {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "individual".into();
+    for legacy in [false, true] {
+        let mut record = file_record(&dir, 41, "sticker");
+        record.original_file_name = if legacy {
+            "sticker.webp".into()
+        } else {
+            format!("example.{ext}")
+        };
+        std::fs::write(record.local_path.as_ref().unwrap(), bytes).unwrap();
+        let mut batch = vec![record];
+        let prepared = prepare_media(&task, &batch).await.unwrap();
+        let expected = format!("{}.{ext}", if legacy { "sticker" } else { "example" });
+        assert_eq!(prepared[0].file_name, expected);
+        assert_eq!(std::fs::read(&prepared[0].processed_path).unwrap(), bytes);
+        let (publisher, requests, server) = mock_publisher(vec![reply(72)]).await;
+        publish_prepared(
+            &task,
+            &publisher,
+            &mut batch,
+            &prepared,
+            &Checkpoints::default(),
+        )
+        .await
+        .unwrap();
+        let log = requests.lock().unwrap();
+        assert_eq!(log[0].0, "sendDocument");
+        assert!(log[0].1.contains(&format!("filename=\"{expected}\"")));
+        assert!(log[0].1.contains(&format!("Content-Type: {mime}")));
+        server.abort();
     }
 }

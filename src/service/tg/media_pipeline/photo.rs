@@ -2,7 +2,10 @@
 //! a panorama just to fit the photo endpoint: keep its bytes as a document.
 use super::{bounded_file_name, image_budget, media_io, pipeline_error, PreparedMedia};
 use crate::common::error::Result;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
+use image::{
+    AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader,
+    RgbImage,
+};
 use std::{fs::File, io::BufReader, path::Path};
 
 const MAX_PHOTO_SIZE: u64 = 10 * 1024 * 1024;
@@ -61,38 +64,126 @@ pub(super) fn fits(w: u32, h: u32, bytes: u64) -> bool {
         && (1..=MAX_PHOTO_SIZE).contains(&bytes)
 }
 
-fn inspect(path: &Path) -> Result<(Option<&'static str>, bool)> {
+// Insist on a complete raster before either converting it or sending the
+// original. Reading metadata alone admits truncated files with a valid header.
+#[derive(Default)]
+pub(super) struct Inspection {
+    pub extension: Option<&'static str>,
+    pub animated: bool,
+    pub transparent: bool,
+    pub fits: bool,
+}
+
+fn verify_frames(frames: image::Frames<'_>) -> Result<()> {
+    let mut any = false;
+    for frame in frames {
+        frame.map_err(|_| pipeline_error("图片动画帧解码失败，请检查文件完整性"))?;
+        any = true;
+    }
+    if !any {
+        return Err(pipeline_error("动图中没有可解码的帧"));
+    }
+    Ok(())
+}
+
+fn inspect(path: &Path) -> Result<Inspection> {
     let size = path.metadata()?.len();
     if size == 0 {
         return Err(pipeline_error("待发送的图片为空"));
     }
-    let file = File::open(path)?;
-    let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
-    let format = reader.format();
+    let reader = || File::open(path).map(BufReader::new);
+    let mut input = ImageReader::new(reader()?).with_guessed_format()?;
+    let format = input.format();
     let extension = match format {
         Some(ImageFormat::Jpeg) => "jpg",
         Some(ImageFormat::Png) => "png",
         Some(ImageFormat::WebP) => "webp",
         Some(ImageFormat::Gif) => "gif",
-        _ => return Ok((None, false)),
+        _ => return Ok(Inspection::default()),
     };
-    if size > MAX_PHOTO_SIZE || format == Some(ImageFormat::Gif) {
-        return Ok((Some(extension), false));
-    }
     let mut limits = image::Limits::default();
     if let Some(max) = image_budget() {
         limits.max_alloc = Some(max);
     }
-    reader.limits(limits);
-    let decoder = reader
-        .into_decoder()
-        .map_err(|_| pipeline_error("读取图片尺寸失败，请检查图片是否完整"))?;
-    let (w, h) = decoder.dimensions();
-    if !fits(w, h, size) {
-        return Ok((Some(extension), false));
+    input.limits(limits.clone());
+    let invalid = || pipeline_error(format!("{extension} 图片解码失败，请检查文件完整性"));
+    match format {
+        Some(ImageFormat::WebP) => super::integrity::check_webp(path)?,
+        Some(ImageFormat::Jpeg) if !super::integrity::has_trailer(path, b"\xff\xd9")? => {
+            return Err(invalid())
+        }
+        _ => (),
     }
+    let decoder = input.into_decoder().map_err(|_| invalid())?;
+    let (w, h) = decoder.dimensions();
     let animated = animated_type(path, format)?.is_some();
-    Ok((Some(extension), !animated))
+    let bytes = decoder
+        .total_bytes()
+        .max((u64::from(w) * u64::from(h)).saturating_mul(4));
+    if limits
+        .max_alloc
+        .is_some_and(|max| bytes.saturating_mul(if animated { 3 } else { 1 }) > max)
+    {
+        return Err(pipeline_error("图片解码超过内存预算，已保留原件"));
+    }
+    drop(decoder);
+    let mut info = Inspection {
+        extension: Some(extension),
+        animated,
+        transparent: false,
+        fits: fits(w, h, size),
+    };
+    if animated {
+        match format {
+            Some(ImageFormat::Gif) => {
+                let mut decoder =
+                    image::codecs::gif::GifDecoder::new(reader()?).map_err(|_| invalid())?;
+                decoder.set_limits(limits).map_err(|_| invalid())?;
+                verify_frames(decoder.into_frames())?;
+            }
+            Some(ImageFormat::Png) => {
+                let decoder = image::codecs::png::PngDecoder::with_limits(reader()?, limits)
+                    .map_err(|_| invalid())?;
+                verify_frames(decoder.apng().map_err(|_| invalid())?.into_frames())?;
+            }
+            Some(ImageFormat::WebP) => {
+                let decoder =
+                    image::codecs::webp::WebPDecoder::new(reader()?).map_err(|_| invalid())?;
+                verify_frames(decoder.into_frames())?;
+            }
+            _ => unreachable!(),
+        }
+    } else if format != Some(ImageFormat::Jpeg) {
+        let mut input = ImageReader::new(reader()?).with_guessed_format()?;
+        input.limits(limits);
+        let pixels = input.decode().map_err(|_| invalid())?;
+        info.transparent =
+            pixels.color().has_alpha() && pixels.pixels().any(|(_, _, p)| p[3] != 255);
+    }
+    Ok(info)
+}
+
+pub(super) async fn inspect_image(path: &Path) -> Result<Inspection> {
+    let input = path.to_owned();
+    let info = media_io(move || inspect(&input)).await?;
+    if info.extension == Some("jpg") {
+        // JPEG decoders may conceal entropy errors even in strict mode.
+        let mut cmd = super::ffmpeg(path);
+        cmd.args([
+            "-xerror",
+            "-abort_on",
+            "empty_output_stream",
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ]);
+        super::integrity::checked_ffmpeg(&mut cmd, "JPEG 解码校验").await?;
+    }
+    Ok(info)
 }
 
 // Detect animation before an optional static-image conversion or cover
@@ -121,18 +212,17 @@ pub(super) fn animation_type(path: &Path) -> Result<Option<&'static str>> {
     animated_type(path, format)
 }
 
-pub(super) async fn animation(path: &Path) -> Result<Option<&'static str>> {
-    let path = path.to_path_buf();
-    media_io(move || animation_type(&path)).await
-}
-
 pub(super) async fn classify(item: &mut PreparedMedia) -> Result<()> {
-    let path = item.processed_path.clone();
-    let (ext, photo) = media_io(move || inspect(&path)).await?;
-    if let Some(ext) = ext {
+    let info = inspect_image(&item.processed_path).await?;
+    if let Some(ext) = info.extension {
         item.file_name = with_extension(&item.file_name, ext);
+    } else if matches!(
+        super::attachment_mime(&item.file_name),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return Err(pipeline_error("图片头与文件格式不符，请检查文件完整性"));
     }
-    if !photo {
+    if !info.fits || info.animated || info.transparent || info.extension == Some("webp") {
         // Set this on the send copy only, before computing album boundaries.
         // The persisted attachment and its original file type stay intact.
         item.media_type = "file".to_string();

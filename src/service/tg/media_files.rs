@@ -154,9 +154,22 @@ pub(super) fn document_mime(name: &str) -> &'static str {
             return mime;
         }
     }
-    mime_guess::from_path(name)
-        .first_raw()
-        .unwrap_or("application/octet-stream")
+    match Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "heic" => "image/heic",
+        "avif" => "image/avif",
+        "opus" => "audio/opus",
+        "m4a" => "audio/mp4",
+        "ts" => "video/mp2t",
+        _ => mime_guess::from_path(name)
+            .first_raw()
+            .unwrap_or("application/octet-stream"),
+    }
 }
 
 pub(super) fn source_directory(account_id: i64, peer_id: i64, owner: Option<i64>) -> PathBuf {

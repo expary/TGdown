@@ -64,7 +64,7 @@ export const normalizeRules = (value?: TgTemplateRules | null): TgTemplateRules 
   group_mode: value?.group_mode || 'auto',
   exclude_keywords: [...(value?.exclude_keywords || [])],
   checksum_mode: checksumMode(value),
-  checksum_rewrite: value?.checksum_rewrite || false,
+  checksum_rewrite: false,
   cleanup_local_files:
     Boolean(value?.publish_mode && !['none', 'forward'].includes(value.publish_mode)) &&
     Boolean(value?.cleanup_local_files),
@@ -117,7 +117,7 @@ export function rulesForSave(draft: TgTemplateRules): TgTemplateRules {
       ...common,
       filename_mode: draft.filename_mode,
       filename_template: draft.filename_template,
-      video_mode: draft.video_mode,
+      video_mode: draft.video_mode === 'compatible' ? 'original' : draft.video_mode,
       video_width: draft.video_width,
       video_crf: draft.video_crf,
       image_format: draft.image_format,
@@ -125,7 +125,7 @@ export function rulesForSave(draft: TgTemplateRules): TgTemplateRules {
       image_max_width: draft.image_max_width,
       checksum: checksumMode(draft),
       checksum_mode: checksumMode(draft),
-      checksum_rewrite: draft.checksum_rewrite,
+      checksum_rewrite: false,
       retry_limit: draft.retry_limit
     }
   }
