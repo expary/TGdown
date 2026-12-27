@@ -137,6 +137,9 @@ pub enum TgFilePhase {
 pub struct TgFileProgress {
     pub message_id: i32,
     pub phase: TgFilePhase,
+    /// Covers, preview clips and screenshots do not advance the main upload.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_upload: bool,
     /// Only available when the active operation has a known denominator.
     pub percent: Option<u8>,
 }

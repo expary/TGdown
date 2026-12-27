@@ -139,6 +139,13 @@ pub async fn acquire(account_id: i64) -> Result<TransferPermit> {
 }
 
 tokio::task_local! { static TASK_ID: i64; }
+tokio::task_local! { static PRIMARY_UPLOAD: (); }
+
+// Record the purpose when the meter is created. An HTTP body reader may run
+// outside this task, and an album retains its scopes until the final receipt.
+pub(super) async fn primary_upload<F: Future>(future: F) -> F::Output {
+    PRIMARY_UPLOAD.scope((), future).await
+}
 
 pub async fn in_task<F: Future>(task_id: i64, future: F) -> F::Output {
     TASK_ID.scope(task_id, future).await
@@ -148,6 +155,7 @@ struct Operation {
     task_id: i64,
     message_id: i32,
     phase: Phase,
+    primary_upload: bool,
     total: Option<u64>,
     meter: Mutex<ByteMeter>,
 }
@@ -222,6 +230,7 @@ impl TransferScope {
             task_id,
             message_id,
             phase,
+            primary_upload: phase == Phase::Uploading && PRIMARY_UPLOAD.try_with(|_| ()).is_ok(),
             total,
             meter: Mutex::default(),
         });
@@ -338,6 +347,7 @@ fn progress_at(task_id: i64, now: Instant) -> Option<TgTransferProgress> {
         };
         files.push(TgFileProgress {
             message_id: operation.message_id,
+            primary_upload: operation.primary_upload,
             phase,
             percent,
         });
@@ -935,6 +945,39 @@ mod tests {
         })
         .await;
         assert!(progress(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn primary_album_exposes_each_uploaded_fraction_before_any_receipt() {
+        let task_id = -16989;
+        in_task(task_id, async {
+            let scopes = primary_upload(async {
+                let mut scopes = Vec::new();
+                for (id, uploaded) in [(1, 100), (2, 100), (3, 25)] {
+                    let scope = current_scope(id, Phase::Uploading, Some(100)).unwrap();
+                    scope.start();
+                    scope.handle().add(uploaded);
+                    scopes.push(scope);
+                }
+                scopes
+            })
+            .await;
+            let files = progress(task_id).unwrap().files;
+            assert_eq!(
+                files.iter().map(|f| f.percent).collect::<Vec<_>>(),
+                [Some(100), Some(100), Some(25)]
+            );
+            assert!(files.iter().all(|f| f.primary_upload));
+            drop(scopes);
+            let preview = current_scope(1, Phase::Uploading, Some(32)).unwrap();
+            preview.start();
+            preview.handle().add(16);
+            let files = progress(task_id).unwrap().files;
+            assert_eq!(files[0].percent, Some(50));
+            assert!(!files[0].primary_upload);
+        })
+        .await;
+        assert!(progress(task_id).is_none());
     }
 
     #[tokio::test]

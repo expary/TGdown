@@ -318,4 +318,91 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     assert.deepEqual(await values(), ['100', '100', null, null, null])
     assert.equal(await rings.locator('.is-spinning').count(), 0)
   })
+  await test('primary uploads move before album confirmation, with preview traffic and stale polls excluded', async ({
+    page,
+    open
+  }) => {
+    let step = 0
+    const task = () => ({
+      task_id: '63',
+      account_id: 'A',
+      peer_id: '-100',
+      target_chat_id: '-200',
+      status: step === 3 ? 'completed' : 'running',
+      downloaded_count: 5,
+      target_count: 5,
+      order: 'asc',
+      template_name: '相册发布',
+      record_version: step < 2 ? 'active' : 'published',
+      rules: { publish_mode: 'album', preview_enabled: true },
+      transfer_progress:
+        step === 3
+          ? null
+          : {
+              phase: 'uploading',
+              active_files: step === 0 ? 3 : 5,
+              transferred_bytes: step === 0 ? 225 : 500,
+              total_bytes: step === 0 ? 300 : 500,
+              bytes_per_second: 100,
+              files: (step === 0
+                ? [100, 100, 25]
+                : step === 1
+                  ? [100, 100, 100, 100, 100]
+                  : [44]
+              ).map((percent, i) => ({
+                message_id: i + 1,
+                phase: 'uploading',
+                percent,
+                primary_upload: step < 2
+              }))
+            }
+    })
+    const records = () =>
+      Array.from({ length: 5 }, (_, i) => ({
+        message_id: i + 1,
+        status: 'downloaded',
+        media_type: 'video',
+        file_name: 'sample-' + (i + 1) + '.mp4',
+        size: 100,
+        published_message_ids: step < 2 ? [] : [100 + i],
+        grouped_id: '22'
+      }))
+    await page.setViewportSize({ width: 1258, height: 960 })
+    await open('download', async (url) => {
+      if (url.pathname.endsWith('/tasks')) return { data: { list: [task()] } }
+      if (url.pathname.endsWith('/tasks/detail'))
+        return { data: { task: task(), records: records() } }
+    })
+    await page.getByRole('button', { name: '下载记录', exact: true }).click()
+    const detail = page.locator('.tg-download__detail')
+    const meter = detail
+      .locator('.meter')
+      .filter({ has: page.getByText('上传进度', { exact: true }) })
+    const bar = meter.getByRole('progressbar')
+    await meter.getByText('45%', { exact: true }).waitFor()
+    assert.match(await meter.innerText(), /已确认 0 \/ 5/)
+    assert.match(await meter.innerText(), /2 个待确认/)
+    assert.equal(await bar.getAttribute('aria-valuenow'), '45')
+    assert.equal(await detail.locator('.tg-file-progress').filter({ hasText: '待确认' }).count(), 2)
+    if (process.env.TG_QA_OUTPUT) {
+      await page.evaluate(() => document.documentElement.classList.add('dark'))
+      await detail.locator('.el-loading-mask').first().waitFor({ state: 'hidden' })
+      await page.screenshot({
+        animations: 'disabled',
+        path: path.join(process.env.TG_QA_OUTPUT, 'upload.png')
+      })
+    }
+    step = 1
+    await meter.getByText('等待确认', { exact: true }).waitFor()
+    assert.doesNotMatch(await meter.innerText(), /100%/)
+    assert.match(await meter.innerText(), /已确认 0 \/ 5/)
+    step = 2
+    await meter.getByText('100%', { exact: true }).waitFor()
+    assert.match(await meter.innerText(), /5 \/ 5/)
+    assert.doesNotMatch(await meter.innerText(), /上传中|待确认/)
+    await detail.locator('.tg-file-progress').first().getByText('44%').waitFor()
+    step = 3
+    await detail.locator('.tg-file-progress').first().getByText('100%').waitFor()
+    assert.equal(await bar.getAttribute('aria-valuenow'), '100')
+  })
 }

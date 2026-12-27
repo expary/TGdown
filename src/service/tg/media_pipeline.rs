@@ -1939,8 +1939,7 @@ async fn publish_primary(
                 .map(|i| i.caption.as_str())
                 .find(|caption| !caption.trim().is_empty())
                 .unwrap_or_default();
-            let ids = target
-                .send(&items, caption, root)
+            let ids = transfer::primary_upload(target.send(&items, caption, root))
                 .await
                 .map_err(|e| e.for_sources("媒体发布", &sources))?;
             receipts::check_new(batch, &ids, false, scope)

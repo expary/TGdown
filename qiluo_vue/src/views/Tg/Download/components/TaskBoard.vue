@@ -279,6 +279,7 @@ const cards = computed(() => {
           <ProgressMeter
             :task-status="task.status"
             label="重新上传"
+            :transfer="task.transfer_progress"
             :done="delivery.upload.confirmed"
             :total="delivery.upload.total"
             upload
@@ -296,6 +297,7 @@ const cards = computed(() => {
           :task-status="task.status"
           v-if="primary"
           label="上传进度"
+          :transfer="task.transfer_progress"
           :done="confirmed"
           :total="ready && total != null ? Math.max(0, total - delivery.excluded) : undefined"
           upload

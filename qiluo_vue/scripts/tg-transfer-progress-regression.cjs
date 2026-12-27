@@ -8,32 +8,35 @@ const vue = appRequire('vue')
 const compiler = appRequire('vue/compiler-sfc')
 const ts = appRequire('typescript')
 
-const file = path.resolve(__dirname, '../src/views/Tg/Download/components/TransferProgress.vue')
-const source = fs.readFileSync(file, 'utf8')
-const parsed = compiler.parse(source, { filename: file })
-assert.deepEqual(parsed.errors, [])
-const script = compiler.compileScript(parsed.descriptor, { id: 'transfer-progress-regression' })
-const compiled = ts.transpileModule(script.content, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
-}).outputText
-const moduleState = { exports: {} }
-vm.runInNewContext(
-  compiled,
-  {
-    require(id) {
-      if (id === 'vue') return vue
-      if (id === 'element-plus') return {}
-      throw new Error('Unexpected import ' + id)
+function setup(component, props) {
+  const file = path.resolve(__dirname, '../src/views/Tg/Download/components/', component + '.vue')
+  const source = fs.readFileSync(file, 'utf8')
+  const parsed = compiler.parse(source, { filename: file })
+  assert.deepEqual(parsed.errors, [])
+  const script = compiler.compileScript(parsed.descriptor, { id: 'transfer-progress-regression' })
+  const compiled = ts.transpileModule(script.content, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+  }).outputText
+  const moduleState = { exports: {} }
+  vm.runInNewContext(
+    compiled,
+    {
+      require(id) {
+        if (id === 'vue') return vue
+        if (id === 'element-plus') return {}
+        throw new Error('Unexpected import ' + id)
+      },
+      exports: moduleState.exports,
+      module: moduleState
     },
-    exports: moduleState.exports,
-    module: moduleState
-  },
-  { filename: file }
-)
+    { filename: file }
+  )
+  return moduleState.exports.default.setup(props, { expose() {} })
+}
 
 const props = vue.reactive({ progress: undefined, taskStatus: 'running' })
 const scope = vue.effectScope()
-const state = scope.run(() => moduleState.exports.default.setup(props, { expose() {} }))
+const state = scope.run(() => setup('TransferProgress', props))
 const transfer = () => state.transfer.value
 const progress = (overrides = {}) => ({
   phase: 'downloading',
@@ -92,6 +95,41 @@ for (const taskStatus of ['paused', 'monitoring', 'completed', 'error']) {
   props.taskStatus = taskStatus
   assert.equal(transfer(), null, 'finished/inactive tasks do not show stale transfer activity')
 }
+
+const meterProps = vue.reactive({ done: 2, total: 5, taskStatus: 'running', transfer: null })
+const meter = scope.run(() => setup('ProgressMeter', meterProps))
+const primary = (percent, i) => ({
+  message_id: i + 3,
+  phase: 'uploading',
+  percent,
+  primary_upload: true
+})
+const label = () => meter.progressText.value
+assert.equal(label(), '40%')
+meterProps.transfer = progress({ phase: 'uploading' })
+assert.equal(label(), '40%', 'old servers report confirmed items only')
+meterProps.transfer.files = [primary(100, 0), primary(25, 1)]
+assert.equal(label(), '65%')
+assert.equal(meter.confirmedPercent.value, 40)
+assert.equal(meter.live.value.pending, 1)
+assert.equal(meter.live.value.sending, 1)
+for (const status of ['paused', 'pausing', 'completed', 'monitoring', 'error']) {
+  meterProps.taskStatus = status
+  assert.equal(label(), '40%', 'stale polls cannot inflate inactive progress')
+}
+meterProps.taskStatus = 'running'
+meterProps.transfer.files = [primary(100, 0), primary(null, 1), primary(101, 2)]
+assert.equal(label(), '60%', 'unknown or malformed sizes do not advance progress')
+meterProps.transfer.files = [100, 100, 100].map(primary)
+assert.equal(label(), '等待确认')
+assert.equal(meter.confirmedPercent.value, 40)
+meterProps.done = 3
+assert.equal(label(), '60%', 'a late album snapshot cannot count a confirmed file twice')
+meterProps.transfer.files = [{ ...primary(78, 0), primary_upload: false }]
+assert.equal(label(), '60%', 'previews, covers and frames do not count as primary media')
+meterProps.done = 5
+assert.equal(label(), '100%')
+assert.equal(meter.live.value, null)
 scope.stop()
 console.log(
   'Transfer progress regression passed for legacy, queued, active, unknown and confirmed states.'

@@ -43,6 +43,7 @@ export interface TgMediaQuery {
 
 export interface TgFileProgress {
   message_id: number
+  primary_upload?: boolean
   phase:
     | 'queued'
     | 'downloading'
