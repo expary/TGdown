@@ -119,6 +119,106 @@ async function run(origin) {
     }
   }
   try {
+    await test('task and relationship windows stay bounded during search and polling', async ({ page, open }) => {
+      await page.setViewportSize({ width: 1258, height: 960 })
+      const client = await page.context().newCDPSession(page)
+      const groups = Array.from({ length: 1000 }, (_, i) => String(9223372036854700000n + BigInt(i)))
+      const task = (n) => ({
+        task_id: String(n), account_id:'A', peer_id: '-100'+n, chat_type:'channel', monitor:false,
+        status:'completed', template_name:'模板-'+n, order:'asc', target_count:5000,
+        forwarded_count:5000, record_version:'r1', rules:{ publish_mode:'forward',preview_enabled:false }
+      })
+      let total = 20
+      const details = []
+      const samples = []
+      const lists = []
+      await open('download', async (url) => {
+        const params = Object.fromEntries(url.searchParams)
+        if (url.pathname.endsWith('/tasks')) {
+          const count = params.keyword ? 1 : total
+          const offset = (Number(params.page) - 1) * 20
+          const data = {total:count, page:Number(params.page), list:Array.from({ length:Math.min(20,count-offset) }, (_,i) => task(params.keyword ? 499 : offset+i+1))}
+          lists.push({params,bytes:Buffer.byteLength(JSON.stringify(ok(data)))})
+          return {data}
+        }
+        if (url.pathname.endsWith('/tasks/detail')) {
+          details.push(params)
+          const offset = (Number(params.page) - 1) * 10
+          const selected = params.grouped_id ? groups.indexOf(params.grouped_id) * 5 : 0
+          const matched = params.grouped_id ? 5 : params.reply_to_message_id ? 2 : 5000
+          const records = Array.from({length:Math.min(10,matched)},(_,i) => {
+            const id = Number(params.reply_to_message_id || selected + offset + 1)+i
+            return {message_id:id,record_id:id,media_type:'video',file_name:'clip.mp4',status:'downloaded',grouped_id:groups[Math.floor((id-1)/5)],reply_to_message_id:id>1?id-1:null,published_message_ids:[20000+id]}
+          })
+          const album_page=Number(params.album_page), reply_page=Number(params.reply_page)
+          return {data:{task:task(1),total:5000,matched,records,page:Number(params.page),
+            delivery:{confirmed:5000,excluded:0,videos:5000,previews:0,failed:0,uncertain:0,upload:{total:0,downloaded:0,confirmed:0}},
+            albums:groups.slice((album_page-1)*10,album_page*10).map((group_id)=>({group_id,count:5,total_size:5})),
+            album_page,album_total:1000,album_items:5000,album_sizes:Object.fromEntries(records.map((r)=>[r.grouped_id,5])),
+            replies:Array.from({length:10},(_,i)=>({message_id:2+i+(reply_page-1)*10,reply_to_message_id:1+i+(reply_page-1)*10,target_exists:true})),
+            reply_page,reply_total:4999,reply_targets:records.map((r)=>r.reply_to_message_id).filter(Boolean)}}
+        }
+      })
+      const cards = page.locator('.tg-download__task')
+      await cards.nth(19).waitFor()
+      const refresh = page.getByRole('button',{name:'刷新任务'})
+      const capture = async () => {
+        await page.waitForTimeout(250)
+        await client.send('HeapProfiler.collectGarbage')
+        await client.send('HeapProfiler.collectGarbage')
+        const heap = await client.send('Runtime.getHeapUsage')
+        samples.push({total,bytes:lists.at(-1).bytes,nodes:await page.locator('*').count(),heapMiB: +(heap.usedSize/1048576).toFixed(2)})
+        assert.equal(await cards.count(),20)
+      }
+      await capture()
+      for(total of [100,500]) {
+        await refresh.click()
+        await page.locator('.tg-download__task-pages .el-pagination__total').filter({hasText:String(total)}).waitFor()
+        await capture()
+      }
+      console.log('Task windows', JSON.stringify(samples))
+      assert.equal(lists[0].params.view,'download')
+      await page.locator('.tg-download__task-pages .btn-next').click()
+      await cards.first().getByText('模板：模板-21',{exact:true}).waitFor()
+      const search = page.getByPlaceholder('搜索任务 ID、账号、群组或状态')
+      await search.fill('模板-499')
+      await cards.first().getByText('模板：模板-499',{exact:true}).waitFor()
+      assert.equal(await cards.count(),1)
+      assert.equal(lists.at(-1).params.page,'1')
+      await search.fill('')
+      await cards.nth(19).waitFor()
+      await cards.first().getByRole('button',{name:'转发记录'}).click()
+      const detail = page.locator('.tg-download__detail')
+      const rows = detail.locator('.el-table__body-wrapper .el-table__row')
+      const chips = detail.locator('.tg-download__album-chip')
+      const replies = detail.locator('.tg-download__reply-item')
+      await rows.nth(9).waitFor()
+      assert.equal(await rows.count(),10)
+      assert.equal(await chips.count(),10)
+      assert.equal(await replies.count(),0)
+      console.log('Task detail nodes',await detail.locator('*').count())
+      await detail.locator('.el-pagination').last().locator('.btn-next').click()
+      await rows.first().filter({hasText:'11'}).waitFor()
+      assert.equal(details.at(-1).page,'2')
+      await detail.locator('.tg-download__album-panel .btn-next').click()
+      await detail.getByTitle('相册组 '+groups[10]+'，5 项',{exact:true}).waitFor()
+      await chips.first().click()
+      await detail.getByText('共 5 条',{exact:true}).waitFor()
+      assert.equal(details.at(-1).grouped_id,groups[10])
+      await detail.locator('summary').click()
+      await replies.nth(9).waitFor()
+      assert.equal(await replies.count(),10)
+      await replies.first().getByRole('button').click()
+      await detail.getByText('共 2 条',{exact:true}).waitFor()
+      await detail.getByRole('button',{name:'显示全部记录'}).click()
+      await rows.nth(9).waitFor()
+      const before=details.length
+      const poll = page.waitForRequest((r)=>new URL(r.url()).pathname.endsWith('/tasks'))
+      await poll
+      await page.waitForTimeout(300)
+      assert.equal(details.length,before)
+      assert.equal(lists.at(-1).params.selected_task_id,'1')
+    })
     await test('proxy preserves draft on success and failure and preserves saved remark', async ({
       page,
       open

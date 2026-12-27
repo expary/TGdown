@@ -138,7 +138,33 @@ export interface TgGroupResources {
   checked_at?: number
 }
 
-export interface TgDownloadTaskDetail {
+export interface TaskDelivery {
+  confirmed: number
+  excluded: number
+  videos: number
+  previews: number
+  failed: number
+  uncertain: number
+  upload: { total: number; downloaded: number; confirmed: number }
+}
+
+export interface TaskRecordPage {
+  page: number
+  total: number
+  matched: number
+  delivery: TaskDelivery
+  albums: { group_id: string; count: number; total_size: number }[]
+  album_page: number
+  album_total: number
+  album_items: number
+  album_sizes: Record<string, number>
+  replies: { message_id: number; reply_to_message_id: number; target_exists: boolean }[]
+  reply_page: number
+  reply_total: number
+  reply_targets: number[]
+}
+
+export interface TgDownloadTaskDetail extends Partial<TaskRecordPage> {
   task: TgDownloadTask
   records: TgDownloadRecord[]
 }
@@ -295,8 +321,16 @@ export const GetTgTaskSummary = (params: { view: DashboardView; page: number }) 
     timeout: 15000
   })
 
-export const GetTgDownloadTasks = () =>
-  request.get<IResponse<{ list: TgDownloadTask[] }>>({ url: TgDownloadApi.Tasks, timeout: 15000 })
+export const GetTgDownloadTasks = (params?: {
+  view: 'download'
+  page: number
+  keyword?: string
+  account_ids?: string
+  selected_task_id?: string
+}) =>
+  request.get<
+    IResponse<{ list: TgDownloadTask[]; page?: number; total?: number; selected?: TgDownloadTask }>
+  >({ url: TgDownloadApi.Tasks, params, timeout: 15000 })
 
 export const CreateTgDownloadTask = (data: TgDownloadTaskPayload) =>
   request.post<IResponse<TgDownloadTask>>({ url: TgDownloadApi.CreateTask, data, timeout: 30000 })
@@ -317,7 +351,14 @@ export const GetTgTaskResources = (params: { task_id: string; refresh?: boolean 
     timeout: 12000
   })
 
-export const GetTgDownloadTaskDetail = (params: { task_id: string }) =>
+export const GetTgDownloadTaskDetail = (params: {
+  task_id: string
+  page?: number
+  album_page?: number
+  reply_page?: number
+  grouped_id?: string
+  reply_to_message_id?: number
+}) =>
   request.get<IResponse<TgDownloadTaskDetail>>({
     url: TgDownloadApi.TaskDetail,
     params,

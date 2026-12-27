@@ -135,7 +135,7 @@ function harness(overrides = {}, query = {}) {
   )
   const state = scope.run(() => module.exports.default.setup({}, { expose() {} }))
   return {
-    state,
+    state: Object.assign(state, state.taskDetail),
     messages,
     calls,
     mounted,
@@ -334,11 +334,152 @@ function harness(overrides = {}, query = {}) {
     await s.loadTasks()
     fail = true
     await s.loadTasks()
-    assert.equal(s.tasksError.value, '任务读取失败')
+    assert.equal(s.tasksError.value, '任务状态未刷新，任务读取失败')
     assert.equal(s.tasks.value[0].task_id, 'saved')
     fail = false
     await s.loadTasks()
     assert.equal(s.tasksError.value, '')
+    h.unmount()
+  })
+  await test('paged list keeps the selected task off page and clamps an emptied last page', async () => {
+    const calls = []
+    const chosen = {...task('777'), status: 'running', record_version: 'v1'}
+    let count = 41
+    const h = harness({
+      GetTgDownloadTasks: async (params) => {
+        calls.push(params)
+        const page = Math.min(Math.ceil(count / 20), params.page)
+        return {data: {total: count, page, list: [task(String(20 * page))], selected: chosen}}
+      },
+      GetTgDownloadTaskDetail: async () => ({data: {task: chosen, records: []}})
+    })
+    const s = h.state
+    await s.loadTasks()
+    await s.openTaskDetail(chosen)
+    await s.changeTaskPage(3)
+    assert.equal(s.taskPage.value, 3)
+    assert.equal(calls.at(-1).selected_task_id, '777')
+    assert.equal(s.detailTask.value.task_id, '777')
+    assert.equal(s.pageTasks.value[0].task_id, '60')
+    count = 40
+    await s.loadTasks()
+    assert.equal(s.taskPage.value, 2)
+    s.accounts.value = [{id:'4001',name:'资料账号'}]
+    s.taskSearch.value = '资料'
+    await vue.nextTick()
+    await s.loadTasks()
+    assert.equal(calls.at(-1).view, 'download')
+    assert.equal(calls.at(-1).account_ids, '4001')
+    assert.equal(calls.at(-1).page, 1)
+    assert.equal(s.detailDialogVisible.value, true)
+    h.unmount()
+  })
+  await test('a failing list hides stale speeds and a newer completed header survives detail failure', async () => {
+    const active = { ...task('601'), status:'running', record_version:'v1', downloaded_count: 8,
+      transfer_progress:{phase:'downloading',bytes_per_second:1048576,eta_seconds:75,active_files:1} }
+    const finished = {...active, transfer_progress:undefined, status:'completed',record_version:'v2'}
+    let round = 1
+    let reads = 0
+    const h = harness({
+      GetTgDownloadTasks: async () => {
+        if (round === 2) throw new Error('列表 503')
+        return list([round < 3 ? active : finished])
+      },
+      GetTgDownloadTaskDetail: async () => {
+        reads++
+        if (round === 3) throw new Error('明细 503')
+        return { data: {task: round < 3 ? active : finished, records:[{message_id:round}]} }
+      }
+    })
+    const s = h.state
+    await s.loadTasks()
+    await s.openTaskDetail(active)
+    assert.equal(s.detailTask.value.transfer_progress.eta_seconds,75)
+    round = 2
+    await s.loadTasks()
+    assert.equal(s.tasks.value[0].transfer_progress,null)
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    assert.equal(s.detailTask.value.downloaded_count,8)
+    round = 3
+    await s.loadTasks()
+    await tick()
+    assert.equal(s.detailTask.value.status,'completed')
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    assert.match(s.detailError.value,/明细未刷新.*503/)
+    assert.equal(s.detailRecords.value[0].message_id,1)
+    round = 4
+    await s.loadTasks()
+    await tick()
+    assert.equal(s.detailRecords.value[0].message_id,4)
+    assert.equal(s.detailError.value,'')
+    await s.loadTasks()
+    assert.equal(reads,3)
+    h.unmount()
+  })
+  await test('late detail cannot revert a terminal status or re-enable live speed', async () => {
+    const old = deferred(), latest = deferred()
+    const active = { ...task('99'), status:'running', record_version:'1',transfer_progress:{eta_seconds:60} }
+    const terminal = {...active,status:'error',error:'failed',record_version:'2'}
+    let reads = 0
+    const h = harness({GetTgDownloadTaskDetail: () => (++reads === 1 ? old : latest).promise})
+    const s = h.state
+    const opening = s.openTaskDetail(active)
+    s.refreshTaskDetail([terminal])
+    assert.equal(s.detailTask.value.status,'error')
+    old.resolve({data: {task: active, records:[{message_id:1}]}})
+    await opening
+    assert.equal(s.detailTask.value.status,'error')
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    assert.equal(reads,2)
+    latest.resolve({data: {task:terminal,records:[{message_id:2}]}})
+    await tick()
+    assert.equal(s.detailRecords.value[0].message_id,2)
+    assert.equal(s.detailTask.value.transfer_progress,null)
+    h.unmount()
+  })
+  await test('server windows and relationship searches preserve global delivery and exact IDs', async () => {
+    const calls = []
+    const t = {...task('603'),status:'running',record_version:'1',rules:{publish_mode:'forward'}}
+    const group = '9223372036854775806'
+    const h = harness({GetTgDownloadTaskDetail: async (params) => {
+      calls.push(params)
+      return {data: {task:t, page:params.page,total:5000,matched:params.grouped_id?5:params.reply_to_message_id?2:5000,
+        album_sizes:{[group]:5},reply_targets:[9],album_page:params.album_page,album_total:1000,album_items:5000,
+        reply_page:params.reply_page,reply_total:4999,delivery:{confirmed:4990,failed:10},
+        albums:[{group_id:group,count:5,total_size:800}],replies:[{message_id:11,reply_to_message_id:9,target_exists:true}],
+        records:[{message_id:params.page*10+1,grouped_id:group,reply_to_message_id:9}]}}
+    }})
+    const s = h.state
+    await s.openTaskDetail(t)
+    s.refreshTaskDetail([t])
+    assert.equal(calls.length,1)
+    await s.changeDetailPage('record',2)
+    assert.equal(s.pageRecords.value[0].message_id,21)
+    assert.equal(s.recordTotal.value,5000)
+    assert.equal(s.albumGroupSize(group),5)
+    assert.equal(s.replyTargetExists(9),true)
+    await s.changeDetailPage('album',4)
+    await s.changeDetailPage('reply',3)
+    s.filterByAlbum(group)
+    await tick()
+    assert.equal(calls.at(-1).grouped_id,group)
+    assert.equal(calls.at(-1).page,1)
+    assert.equal(calls.at(-1).album_page,4)
+    assert.equal(calls.at(-1).reply_page,3)
+    assert.equal(s.matchedTotal.value,5)
+    s.filterByReply(9)
+    await tick()
+    assert.equal(calls.at(-1).reply_to_message_id,9)
+    assert.equal(calls.at(-1).grouped_id,undefined)
+    assert.equal(s.matchedTotal.value,2)
+    s.detailRelationFilter.value=null
+    await tick()
+    assert.equal(s.matchedTotal.value,5000)
+    assert.equal(s.delivery.value.confirmed,4990)
+    s.detailDialogVisible.value=false
+    assert.equal(s.recordTotal.value,0)
+    assert.equal(s.albumTotal.value,0)
+    assert.equal(s.replyTotal.value,0)
     h.unmount()
   })
   await test('account and template load failures remain independent and recover separately', async () => {

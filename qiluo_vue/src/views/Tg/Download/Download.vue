@@ -1,5 +1,14 @@
 <script setup lang="tsx">
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  computed,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onUnmounted,
+  ref,
+  shallowRef,
+  watch
+} from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ElAlert,
@@ -81,49 +90,51 @@ const taskLimit = ref(50)
 const taskOrder = ref<'asc' | 'desc'>('desc')
 const creatingTask = ref(false)
 const tasksLoading = ref(false)
-const tasks = ref<TgDownloadTask[]>([])
+const tasks = shallowRef<TgDownloadTask[]>([])
+const taskPage = ref(1)
+const taskPageSize = 20
+const serverTotal = ref<number>()
+let searchTimer: ReturnType<typeof setTimeout> | undefined
 const deletingTask = ref<string | null>(null)
 const taskActionId = ref<string | null>(null)
+const taskDetail = useTaskDetail()
 const {
   detailDialogVisible,
   detailLoading,
   detailError,
   detailTask,
-  detailRecords,
+  recordTotal,
+  matchedTotal,
+  albumTotal,
+  albumItems,
+  replyTotal,
+  pageSize,
+  recordPage,
+  albumPage,
+  replyPage,
+  repliesOpen,
+  pageRecords,
+  pageAlbums,
+  pageReplies,
+  changeDetailPage,
+  retryDetail,
+  staleTaskSummary,
   detailRelationFilter,
   detailIsForward,
   delivery,
   resources,
   resourcesLoading,
   refreshResources,
-  albumGroups,
-  replyRelations,
-  visibleDetailRecords,
   filterByAlbum,
   filterByReply,
   replyTargetExists,
   albumGroupSize,
   openTaskDetail,
   refreshTaskDetail,
+  detailRevision,
   publishReceiptLabel,
   recordStatus
-} = useTaskDetail()
-const recordPage = ref(1)
-const pageSize = 10
-const pageRecords = computed(() => {
-  const from = (recordPage.value - 1) * pageSize
-  return visibleDetailRecords.value.slice(from, from + pageSize)
-})
-watch([detailRelationFilter, detailDialogVisible], () => {
-  recordPage.value = 1
-})
-watch(
-  () => visibleDetailRecords.value.length,
-  (total) => {
-    const lastPage = Math.max(1, Math.ceil(total / pageSize))
-    if (recordPage.value > lastPage) recordPage.value = lastPage
-  }
-)
+} = taskDetail
 const pendingGroups = new Map<string, ReturnType<typeof GetTgGroups>>()
 let componentActive = true
 let accountsGeneration = 0
@@ -247,6 +258,7 @@ const canCreateTask = computed(
         : !targetChatsLoading.value && Boolean(selectedTargetChat.value)))
 )
 const filteredTasks = computed(() => {
+  if (serverTotal.value != null) return tasks.value
   const query = taskSearch.value.trim().toLowerCase()
   if (!query) return tasks.value
   return tasks.value.filter((task) => {
@@ -267,6 +279,12 @@ const filteredTasks = computed(() => {
       .toLowerCase()
       .includes(query)
   })
+})
+const taskTotal = computed(() => serverTotal.value ?? filteredTasks.value.length)
+const pageTasks = computed(() => {
+  if (serverTotal.value != null) return tasks.value
+  const offset = (taskPage.value - 1) * taskPageSize
+  return filteredTasks.value.slice(offset, offset + taskPageSize)
 })
 const taskStatusLabels: Record<string, string> = {
   pending: '等待中',
@@ -355,18 +373,57 @@ const loadAccounts = async () => {
     if (componentActive && generation === accountsGeneration) loading.value = false
   }
 }
+const changeTaskPage = (page: number) => {
+  if (taskPage.value === page) return
+  taskPage.value = page
+  if (serverTotal.value != null) return loadTasks()
+}
+watch(taskSearch, () => {
+  taskPage.value = 1
+  tasksGeneration++
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    if (componentActive) void loadTasks()
+  }, 220)
+})
 const loadTasks = async () => {
   const generation = ++tasksGeneration
   tasksLoading.value = true
   try {
-    const res = await GetTgDownloadTasks()
+    clearTimeout(searchTimer)
+    const selected = detailTask.value?.task_id
+    const since = detailRevision()
+    const keyword = taskSearch.value.trim().toLowerCase()
+    const accountIds = keyword
+      ? accounts.value
+          .filter((a) => a.name?.toLowerCase().includes(keyword))
+          .map((a) => a.id)
+          .join(',')
+      : ''
+    const { data } = await GetTgDownloadTasks({
+      view: 'download',
+      page: taskPage.value,
+      keyword: keyword || undefined,
+      account_ids: accountIds || undefined,
+      selected_task_id: selected
+    })
     if (!componentActive || generation !== tasksGeneration) return
-    tasks.value = res.data?.list || []
-    refreshTaskDetail(tasks.value)
+    tasks.value = data?.list || []
+    serverTotal.value = data?.page == null ? undefined : data.total
+    taskPage.value =
+      data?.page ?? Math.min(taskPage.value, Math.max(1, Math.ceil(taskTotal.value / taskPageSize)))
+    refreshTaskDetail(
+      data?.selected ? [...tasks.value, data.selected] : tasks.value,
+      data?.page == null ? undefined : (selected ?? ''),
+      since
+    )
     tasksError.value = ''
   } catch (e: any) {
     if (componentActive && generation === tasksGeneration) {
-      tasksError.value = e?.response?.data?.message || e?.message || '加载任务失败'
+      tasks.value = tasks.value.map((task) => ({ ...task, transfer_progress: null }))
+      staleTaskSummary()
+      tasksError.value =
+        '任务状态未刷新，' + (e?.response?.data?.message || e?.message || '加载任务失败')
     }
   } finally {
     if (componentActive && generation === tasksGeneration) tasksLoading.value = false
@@ -618,6 +675,7 @@ const createTask = async () => {
     const taskName = { download: '下载任务', publish: '发布任务', forward: '转发任务' }[
       response.data.rules ? taskMode(response.data.rules) : mode
     ]
+    taskPage.value = 1
     ElMessage.success(taskName + '已创建' + (response.data.monitor ? '，已启用持续监听' : ''))
     await loadTasks()
   } catch (e: any) {
@@ -853,6 +911,7 @@ onActivated(() => {
 onDeactivated(unwatchTaskVisibility)
 onUnmounted(() => {
   componentActive = false
+  clearTimeout(searchTimer)
   taskDialogGeneration += 1
   taskGroupsGeneration += 1
   uploadGroupsGeneration += 1
@@ -884,6 +943,7 @@ onUnmounted(() => {
     <div class="tg-download__toolbar">
       <ElInput
         v-model="taskSearch"
+        :maxlength="256"
         clearable
         placeholder="搜索任务 ID、账号、群组或状态"
         class="tg-download__search"
@@ -896,7 +956,7 @@ onUnmounted(() => {
       :description="taskSearch ? '没有匹配的任务' : '暂无任务'"
     />
     <div v-else class="tg-download__task-list">
-      <div v-for="task in filteredTasks" :key="task.task_id" class="tg-download__task">
+      <div v-for="task in pageTasks" :key="task.task_id" class="tg-download__task">
         <div class="tg-download__task-main">
           <strong>{{ accountName(task.account_id) }} · {{ task.peer_id }}</strong>
           <span>{{ modeLabel(task.rules) }}</span>
@@ -974,6 +1034,17 @@ onUnmounted(() => {
         >
       </div>
     </div>
+    <ElPagination
+      v-if="taskTotal > taskPageSize"
+      class="tg-download__task-pages"
+      :current-page="taskPage"
+      :page-size="taskPageSize"
+      :total="taskTotal"
+      :pager-count="5"
+      layout="total, prev, pager, next"
+      size="small"
+      @update:current-page="changeTaskPage"
+    />
     <ElDialog
       v-model="taskDialogVisible"
       :title="isForwardMode ? '创建转发任务' : '创建任务'"
@@ -1327,6 +1398,9 @@ onUnmounted(() => {
         :closable="false"
         :title="detailError || tasksError || detailTask?.error || ''"
       />
+      <BaseButton v-if="detailError" size="small" :loading="detailLoading" @click="retryDetail"
+        >重新加载明细</BaseButton
+      >
       <TaskBoard
         v-if="detailTask"
         :task="detailTask"
@@ -1334,28 +1408,23 @@ onUnmounted(() => {
         :resources-loading="resourcesLoading"
         @refresh-resources="refreshResources"
         :delivery="delivery"
-        :records="detailRecords.length"
+        :records="recordTotal"
         :ready="!detailLoading && !detailError"
       />
       <div class="tg-download__records-heading">
         <strong>消息明细</strong>
         <span v-if="!detailLoading && !detailError">
-          共 {{ visibleDetailRecords.length }} 条<template
-            v-if="visibleDetailRecords.length > pageSize"
-          >
+          共 {{ matchedTotal }} 条<template v-if="matchedTotal > pageSize">
             · 每页 {{ pageSize }} 条</template
           >
         </span>
-        <span v-if="albumGroups.length"
-          >相册 {{ albumGroups.length }} 组 ·
-          {{ albumGroups.reduce((sum, group) => sum + group.records.length, 0) }} 项</span
-        >
+        <span v-if="albumTotal">相册 {{ albumTotal }} 组 · {{ albumItems }} 项</span>
       </div>
-      <div v-if="albumGroups.length" class="tg-download__album-panel">
+      <div v-if="albumTotal" class="tg-download__album-panel">
         <div class="tg-download__relation-heading">相册分组</div>
         <div class="tg-download__album-groups">
           <button
-            v-for="group in albumGroups"
+            v-for="group in pageAlbums"
             :key="group.groupId"
             type="button"
             class="tg-download__album-chip"
@@ -1364,19 +1433,34 @@ onUnmounted(() => {
                 ? 'is-active'
                 : ''
             "
-            :title="`相册组 ${group.groupId}，${group.records.length} 项`"
+            :title="`相册组 ${group.groupId}，${group.count} 项`"
             @click="filterByAlbum(group.groupId)"
           >
-            <span>相册 · {{ group.records.length }} 项</span>
+            <span>相册 · {{ group.count }} 项</span>
             <small v-if="!detailIsForward">{{ formatFileSize(group.totalSize) }}</small>
           </button>
         </div>
+        <ElPagination
+          v-if="albumTotal > pageSize"
+          :current-page="albumPage"
+          :page-size="pageSize"
+          :total="albumTotal"
+          :pager-count="5"
+          layout="prev, pager, next"
+          size="small"
+          @update:current-page="changeDetailPage('album', $event)"
+        />
       </div>
-      <details v-if="replyRelations.length" class="tg-download__reply-panel">
-        <summary>回复关联 · {{ replyRelations.length }} 条</summary>
-        <div class="tg-download__reply-list">
+      <details
+        v-if="replyTotal"
+        :open="repliesOpen"
+        @toggle="repliesOpen = ($event.target as HTMLDetailsElement).open"
+        class="tg-download__reply-panel"
+      >
+        <summary>回复关联 · {{ replyTotal }} 条</summary>
+        <div v-if="repliesOpen" class="tg-download__reply-list">
           <div
-            v-for="relation in replyRelations"
+            v-for="relation in pageReplies"
             :key="`${relation.record.message_id}-${relation.record.reply_to_message_id}`"
             class="tg-download__reply-item"
           >
@@ -1390,6 +1474,16 @@ onUnmounted(() => {
             <span>{{ relation.target ? '目标在本任务记录中' : '目标不在本任务记录中' }}</span>
           </div>
         </div>
+        <ElPagination
+          v-if="repliesOpen && replyTotal > pageSize"
+          :current-page="replyPage"
+          :page-size="pageSize"
+          :total="replyTotal"
+          :pager-count="5"
+          layout="prev, pager, next"
+          size="small"
+          @update:current-page="changeDetailPage('reply', $event)"
+        />
       </details>
       <div v-if="detailRelationFilter" class="tg-download__active-filter">
         <span
@@ -1502,9 +1596,10 @@ onUnmounted(() => {
           show-overflow-tooltip
       /></ElTable>
       <ElPagination
-        v-if="visibleDetailRecords.length > pageSize"
-        v-model:current-page="recordPage"
-        :total="visibleDetailRecords.length"
+        v-if="matchedTotal > pageSize"
+        :current-page="recordPage"
+        @update:current-page="changeDetailPage('record', $event)"
+        :total="matchedTotal"
         :page-size="pageSize"
         :pager-count="5"
         layout="prev, pager, next"
@@ -1520,6 +1615,12 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   margin-bottom: 14px;
+}
+.tg-download__task-pages {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin-top: 16px;
 }
 .tg-download__search {
   flex: 1;
