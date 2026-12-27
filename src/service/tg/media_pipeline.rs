@@ -37,7 +37,6 @@ use video::Video;
 const CLOUD_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const LOCAL_UPLOAD_LIMIT: u64 = 2_000 * 1024 * 1024;
 const ALBUM_ITEM_LIMIT: usize = 10;
-const TELEGRAM_CAPTION_LIMIT: usize = 1024;
 static PROCESSED_COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A send must be admitted durably after its rate-limit delay. After each
@@ -1720,11 +1719,27 @@ async fn publish_primary(
         .filter(|(_, record)| needs_primary(record, rules))
         .map(|(index, record)| prepared_for(media, record).map(|item| (index, item.clone())))
         .collect::<Result<Vec<_>>>()?;
+    let reply = matches!(mode, "cover_reply" | "text_reply");
+    let title_item = if reply {
+        captions::reply_title(batch, media, rules)
+    } else {
+        None
+    };
+    let title = title_item
+        .as_ref()
+        .map(|(_, text)| text.as_str())
+        .unwrap_or_default();
     for (index, item) in &mut pending {
         // Cover mode only replies with videos. Selected (possibly normalized)
         // cover images are checked below; unused originals are never uploaded.
         if mode == "cover_reply" && batch[*index].media_type != "video" {
             continue;
+        }
+        if reply && item.caption == title {
+            item.caption.clear();
+        }
+        if mode != "album" {
+            captions::check_length(item.message_id, &item.caption, false)?;
         }
         target
             .preflight(item)
@@ -1743,13 +1758,16 @@ async fn publish_primary(
         let sent = batch.iter().map(|r| r.cover_frames_sent).max().unwrap_or(0);
         if !cover_sent && (root.is_none() || sent > 0) {
             let mut covers = prepare_covers(media, rules, &mut generated).await?;
-            let title_item = media.iter().find(|m| !m.caption.trim().is_empty());
-            let title = title_item.map(|m| m.caption.as_str()).unwrap_or_default();
+            if let Some((id, _)) = &title_item {
+                if sent == 0 {
+                    captions::check_length(*id, title, covers.is_empty())?;
+                }
+            }
             if sent > covers.len() || (sent > 0 && root.is_none()) {
                 return Err(pipeline_error("封面进度与当前文件不符，请核对发布记录").into());
             }
-            if let Some(title_source) = title_item.filter(|_| covers.is_empty()) {
-                let sources = [title_source.message_id];
+            if let Some((title_source, _)) = title_item.as_ref().filter(|_| covers.is_empty()) {
+                let sources = [*title_source];
                 if !journal
                     .begin(batch, &sources, rules.send_interval_secs)
                     .await?
@@ -1837,6 +1855,16 @@ async fn publish_primary(
     let groups = account_publish::compatible_album_ranges(&pending, |(_, item)| {
         account_publish::album_class(&item.media_type, media_send_mode(item, rules))
     });
+    if mode == "album" {
+        // Check actual captions of all outgoing chunks before the first send.
+        for range in &groups {
+            for chunk in pending[range.clone()].chunks(limit) {
+                if let Some((_, item)) = chunk.iter().find(|(_, m)| !m.caption.trim().is_empty()) {
+                    captions::check_length(item.message_id, &item.caption, false)?;
+                }
+            }
+        }
+    }
     for range in groups {
         for chunk in pending[range].chunks(limit) {
             let items = chunk
@@ -2169,6 +2197,15 @@ async fn publish_prepared(
     let rules = &task.rules;
     receipts::validate(task, batch)?;
     record_prepared(batch, media, rules)?;
+    if rules.preview_enabled && rules.preview_caption_mode == "original" {
+        for record in batch
+            .iter()
+            .filter(|row| needs_preview(row, rules) && row.preview_root_message_id.is_none())
+        {
+            let item = prepared_for(media, record)?;
+            captions::check_length(item.message_id, &item.caption, false)?;
+        }
+    }
     let account = task.upload_account_id.unwrap_or(task.account_id);
     if batch.iter().any(|r| needs_primary(r, rules)) {
         let target = Destination {
@@ -2279,7 +2316,7 @@ mod tests {
 
     #[test]
     fn hashtags_can_be_removed_or_selected() {
-        assert_eq!(process_hashtags("标题 #xxx #1ddd", "remove"), "标题");
+        assert_eq!(process_hashtags("标题 #xxx #1ddd", "remove"), "标题  ");
         assert_eq!(process_hashtags("标题 #xxx #1ddd", "only"), "#xxx #1ddd");
     }
 
@@ -2312,6 +2349,7 @@ mod delivery_tests {
 
     include!("media_pipeline/delivery_cases.rs");
     include!("media_pipeline/bot_upload_cases.rs");
+    include!("media_pipeline/caption_cases.rs");
 
     #[derive(Default)]
     struct Checkpoints {

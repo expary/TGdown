@@ -1,5 +1,24 @@
 //! Render only the template once and keep the source text between links intact.
-use super::{sanitized_name, TgDownloadRecord, TgDownloadTask, TELEGRAM_CAPTION_LIMIT};
+use super::{
+    pipeline_error, sanitized_name, DeliveryFailure, DeliveryResult, PreparedMedia,
+    TgDownloadRecord, TgDownloadTask, TgTemplateRules,
+};
+
+const MEDIA_LIMIT: usize = 1024;
+const TEXT_LIMIT: usize = 4096;
+
+pub(super) fn check_length(id: i32, caption: &str, standalone: bool) -> DeliveryResult<()> {
+    let (kind, limit) = if standalone {
+        ("独立文字", TEXT_LIMIT)
+    } else {
+        ("媒体说明", MEDIA_LIMIT)
+    };
+    let n = caption.chars().count();
+    if n > limit {
+        return Err(DeliveryFailure::preparing(id,pipeline_error(format!("来源消息 {id} 的{kind}展开后为 {n} 字，超过 {limit} 字上限。请缩短文案或替换内容后再发送"))));
+    }
+    Ok(())
+}
 
 fn render_template(
     template: &str,
@@ -50,39 +69,65 @@ fn render_template(
     output
 }
 
-fn is_hashtag_token(token: &str) -> bool {
-    let mut chars = token.chars();
-    if chars.next() != Some('#') {
-        return false;
-    }
-    chars.any(|character| character.is_alphanumeric() || character == '_')
+fn tag_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
+// Transform only tag spans. Separators (including CJK punctuation, newlines
+// and repeated spaces) belong to the original text, not to the tag.
 pub(super) fn process_hashtags(caption: &str, mode: &str) -> String {
-    match mode {
-        "remove" => caption
-            .split_whitespace()
-            .filter(|token| !is_hashtag_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "only" => caption
-            .split_whitespace()
-            .filter(|token| is_hashtag_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-        "normalize" => caption
-            .split_whitespace()
-            .map(|token| {
-                if is_hashtag_token(token) {
-                    format!("#{}", token.trim_start_matches('#'))
-                } else {
-                    token.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => caption.to_string(),
+    if !matches!(mode, "remove" | "only" | "normalize") {
+        return caption.to_owned();
     }
+    let mut output = String::with_capacity(caption.len());
+    let mut start = 0;
+    for (offset, _) in caption.match_indices('#') {
+        if offset < start || caption[..offset].ends_with(|ch| tag_char(ch) || ch == '#') {
+            continue;
+        }
+        let tail = caption[offset..].trim_start_matches('#');
+        let len = tail.find(|ch| !tag_char(ch)).unwrap_or(tail.len());
+        if len == 0 {
+            continue;
+        }
+        let end = caption.len() - tail.len() + len;
+        if mode == "only" {
+            if !output.is_empty() {
+                output.push(' ');
+            }
+            output.push_str(&caption[offset..end]);
+        } else {
+            output.push_str(&caption[start..offset]);
+            if mode == "normalize" {
+                output.push('#');
+                output.push_str(&tail[..len]);
+            }
+        }
+        start = end;
+    }
+    if mode != "only" {
+        output.push_str(&caption[start..]);
+    }
+    output
+}
+
+// On recovery the first attachment may already have been sent and cleaned.
+// Reconstruct its title from the frozen album, never from just the pending tail.
+pub(super) fn reply_title(
+    batch: &[TgDownloadRecord],
+    media: &[PreparedMedia],
+    rules: &TgTemplateRules,
+) -> Option<(i32, String)> {
+    batch.iter().find_map(|record| {
+        let caption = if let Some(item) = media.iter().find(|m| m.message_id == record.message_id) {
+            item.caption.clone()
+        } else if record.cover_published || !record.published_message_ids.is_empty() {
+            render(rules, record, batch)
+        } else {
+            return None;
+        };
+        (!caption.trim().is_empty()).then_some((record.message_id, caption))
+    })
 }
 
 pub(super) fn render_caption(
@@ -90,7 +135,14 @@ pub(super) fn render_caption(
     record: &TgDownloadRecord,
     batch: &[TgDownloadRecord],
 ) -> String {
-    let rules = &task.rules;
+    render(&task.rules, record, batch)
+}
+
+fn render(
+    rules: &TgTemplateRules,
+    record: &TgDownloadRecord,
+    batch: &[TgDownloadRecord],
+) -> String {
     let mut caption = if rules.caption_mode == "template" {
         render_template(&rules.caption_template, record, batch)
     } else {
@@ -104,8 +156,11 @@ pub(super) fn render_caption(
     if rules.block_links {
         caption = block_links(&caption);
     }
-    caption = process_hashtags(&caption, &rules.hashtag_mode);
-    caption.chars().take(TELEGRAM_CAPTION_LIMIT).collect()
+    if rules.hashtag_mode == "preserve" {
+        caption
+    } else {
+        process_hashtags(&caption, &rules.hashtag_mode)
+    }
 }
 
 pub(super) fn rendered_file_name(
