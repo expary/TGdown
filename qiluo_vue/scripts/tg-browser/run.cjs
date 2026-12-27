@@ -119,6 +119,34 @@ async function run(origin) {
     }
   }
   try {
+    await test('publishing template saves compatibility settings without modifying hashes', async ({
+      page,
+      open
+    }) => {
+      let saved
+      await open('templates', async (url, request) => {
+        if (url.pathname.endsWith('/templates/save')) {
+          saved = request.postDataJSON()
+          return { data: 'saved' }
+        }
+      })
+      const text = (name) => page.getByText(name, { exact: true })
+      await text('新建模板').click()
+      await page.getByPlaceholder('模板名称').fill('兼容性验证')
+      await text('下载后发布').click()
+      await page.getByRole('tab', { name: '发布设置' }).click()
+      await text('兼容播放（推荐）').first().waitFor()
+      await page.getByText('静态 WebP 可转为 JPEG').waitFor()
+      await page.getByRole('tab', { name: '文件处理' }).click()
+      await text('计算 SHA-256').first().waitFor()
+      assert.equal(await text('修改文件哈希').count(), 0)
+      await text('保存模板').click()
+      await page.getByText('模板已保存').first().waitFor()
+      assert.equal(saved.rules.video_mode, 'compatible')
+      assert.equal(saved.rules.checksum_mode, 'sha256')
+      assert.equal(saved.rules.checksum_rewrite, false)
+      assert.equal(saved.rules.cleanup_local_files, false)
+    })
     await test('proxy preserves draft on success and failure and preserves saved remark', async ({
       page,
       open

@@ -20,6 +20,7 @@ const modules = {
   login: () => import('@/views/Tg/TgUser/components/LoginDialog.vue'),
   groups: () => import('@/views/Tg/TgUser/components/GroupsDialog.vue'),
   download: () => import('@/views/Tg/Download/Download.vue'),
+  templates: () => import('@/views/Tg/DownloadTemplates/DownloadTemplates.vue'),
   bots: () => import('@/views/Tg/TgBot/components/BotChats.vue'),
   botAccounts: () => import('@/views/Tg/TgBot/TgBot.vue'),
   accounts: () => import('@/views/Tg/TgUser/TgUser.vue')

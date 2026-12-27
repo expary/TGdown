@@ -33,10 +33,19 @@ const BIG_FILE_SIZE: usize = 10 * 1024 * 1024;
 pub(super) enum AlbumClass {
     Visual,
     Document,
+    Standalone,
 }
 
-pub(super) fn album_class(media_type: &str, send_mode: &str) -> AlbumClass {
-    if matches!(
+pub(super) fn album_class(media_type: &str, send_mode: &str, file_name: &str) -> AlbumClass {
+    // Telegram can treat a WebP document as a sticker and reject the whole
+    // album (MEDIA_EMPTY), even with force_file. Two such files must split too.
+    if media_type == "sticker"
+        || Path::new(file_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("webp") || ext.eq_ignore_ascii_case("tgs"))
+    {
+        AlbumClass::Standalone
+    } else if matches!(
         (media_type, send_mode),
         ("image", "photo") | ("video", "video")
     ) {
@@ -56,7 +65,10 @@ pub(super) fn compatible_album_ranges<T>(
     while start < items.len() {
         let current_class = class(&items[start]);
         let mut end = start + 1;
-        while end < items.len() && end - start < ALBUM_LIMIT && class(&items[end]) == current_class
+        while current_class != AlbumClass::Standalone
+            && end < items.len()
+            && end - start < ALBUM_LIMIT
+            && class(&items[end]) == current_class
         {
             end += 1;
         }
@@ -300,7 +312,11 @@ pub(super) async fn send_account_album(
         return Err(Error::bad_request("单次 Telegram 相册最多发送 10 个媒体"));
     }
     if compatible_album_ranges(items, |item| {
-        album_class(&item.media_type, effective_send_mode(item, send_mode))
+        album_class(
+            &item.media_type,
+            effective_send_mode(item, send_mode),
+            &item.file_name,
+        )
     })
     .len()
         != 1
@@ -461,7 +477,7 @@ mod tests {
             ("file", "document"),
             ("image", "photo"),
         ];
-        let ranges = compatible_album_ranges(&items, |(kind, mode)| album_class(kind, mode));
+        let ranges = compatible_album_ranges(&items, |(kind, mode)| album_class(kind, mode, ""));
         assert_eq!(ranges, vec![0..2, 2..4, 4..5]);
     }
 
@@ -469,12 +485,14 @@ mod tests {
     fn albums_limit_ten_members_and_allow_empty_input() {
         let items = vec![("image", "photo"); 21];
         assert_eq!(
-            compatible_album_ranges(&items, |(kind, mode)| album_class(kind, mode)),
+            compatible_album_ranges(&items, |(kind, mode)| album_class(kind, mode, "")),
             vec![0..10, 10..20, 20..21]
         );
         assert!(
-            compatible_album_ranges::<(&str, &str)>(&[], |(kind, mode)| album_class(kind, mode))
-                .is_empty()
+            compatible_album_ranges::<(&str, &str)>(&[], |(kind, mode)| album_class(
+                kind, mode, ""
+            ))
+            .is_empty()
         );
     }
 

@@ -109,6 +109,10 @@ const applyPreset = (next: TaskMode) => {
     publishDraft = { publish_mode, upload_mode, preview_enabled, cleanup_local_files }
   }
   if (next === 'publish') {
+    if (!publishDraft && form.id == null) {
+      if (current.video_mode === 'original') current.video_mode = 'compatible'
+      if (current.checksum_mode === 'none') current.checksum_mode = 'sha256'
+    }
     Object.assign(current, publishDraft ?? { publish_mode: 'album' })
   } else {
     current.publish_mode = next === 'forward' ? 'forward' : 'none'

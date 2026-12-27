@@ -144,7 +144,9 @@ async fn real_video_display_rotation_survives_preview_transcode_and_bot_album() 
     task.rules.video_width = 180;
     let output = dir.0.join("transcode.mp4");
     let preview = dir.0.join("preview.mp4");
-    process_video(&rotated, &output, &task).await.unwrap();
+    process_video(&rotated, &output, &task, "transcode")
+        .await
+        .unwrap();
     create_preview_video(&rotated, &preview, 1).await.unwrap();
     for (file, dims) in [(&output, (180, 240)), (&preview, (300, 400))] {
         let video = Video::probe(file).await.unwrap();
@@ -582,7 +584,9 @@ async fn real_embedded_artwork_never_becomes_a_video_track_and_survives_transcod
     task.rules.video_mode = "transcode".into();
     task.rules.video_width = 160;
     let target = dir.0.join("transcoded.mp4");
-    process_video(&muxed, &target, &task).await.unwrap();
+    process_video(&muxed, &target, &task, "transcode")
+        .await
+        .unwrap();
     for (file, w, h) in [(&muxed, 320, 240), (&target, 160, 120)] {
         let info = Video::probe(file).await.unwrap();
         assert!(info.streaming && !info.silent);
@@ -659,4 +663,221 @@ fn extension_correction_preserves_template_episode_numbers_and_filename_bounds()
     assert_eq!(photo::with_extension("movie.m4v", "mp4"), "movie.mp4");
     let corrected = photo::with_extension(&"第十集".repeat(90), "mp4");
     assert!(corrected.ends_with(".mp4") && corrected.len() <= 255);
+}
+
+#[tokio::test]
+async fn transparent_webp_splits_even_between_two_documents_and_resumes_in_order() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "album".into();
+    task.rules.filename_mode = "template".into();
+    task.rules.filename_template = "第{index}集.txt".into();
+    task.rules.checksum_mode = "sha256".into();
+    let mut batch = (1..=4)
+        .map(|i| file_record(&dir, i, if i == 1 || i == 4 { "file" } else { "image" }))
+        .collect::<Vec<_>>();
+    for r in &batch[1..3] {
+        let path = r.local_path.as_ref().unwrap();
+        image::RgbaImage::from_pixel(48, 32, image::Rgba([225, 0, 255, 90]))
+            .save_with_format(path, ImageFormat::WebP)
+            .unwrap();
+    }
+    let prepared = prepare_media(&task, &batch).await.unwrap();
+    for i in 1..=2 {
+        assert_eq!(prepared[i].file_name, format!("第{}集.webp", i + 1));
+        assert_eq!(
+            std::fs::read(&prepared[i].processed_path).unwrap(),
+            std::fs::read(batch[i].local_path.as_ref().unwrap()).unwrap()
+        );
+    }
+    let (publisher, requests, handle) =
+        mock_publisher(vec![reply(31), reply(32), reply(33), reply(34)]).await;
+    let pause = Checkpoints {
+        pause_after: Some(2),
+        ..Default::default()
+    };
+    assert!(
+        !publish_prepared(&task, &publisher, &mut batch, &prepared, &pause)
+            .await
+            .unwrap()
+    );
+    let mut restored = pause.saved.lock().unwrap().last().unwrap().clone();
+    let remaining = prepare_media(&task, &restored).await.unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(publish_prepared(
+        &task,
+        &publisher,
+        &mut restored,
+        &remaining,
+        &Checkpoints::default()
+    )
+    .await
+    .unwrap());
+    let ids = restored
+        .iter()
+        .flat_map(|r| r.published_message_ids.iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec![31, 32, 33, 34]);
+    let log = requests.lock().unwrap();
+    assert_eq!(log.len(), 4);
+    assert!(log.iter().all(|(method, _)| method == "sendDocument"));
+    assert!(log[1].1.contains("image/webp") && log[2].1.contains("第3集.webp"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn static_webp_photo_converts_but_document_and_transparent_cover_keep_originals() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "individual".into();
+    let record = file_record(&dir, 1, "image");
+    let src = record.local_path.as_ref().unwrap();
+    image::RgbImage::from_pixel(48, 32, image::Rgb([50, 180, 220]))
+        .save_with_format(src, ImageFormat::WebP)
+        .unwrap();
+    let original = std::fs::read(src).unwrap();
+    let mut media = prepare_media(&task, std::slice::from_ref(&record))
+        .await
+        .unwrap();
+    assert_eq!(media[0].file_name, "1.jpg");
+    assert_eq!(
+        image::guess_format(&std::fs::read(&media[0].processed_path).unwrap()).unwrap(),
+        ImageFormat::Jpeg
+    );
+    preflight(&mut media[0], &task.rules, false).await.unwrap();
+    assert_eq!(media[0].media_type, "image");
+    task.rules.image_send_mode = "document".into();
+    let doc = prepare_media(&task, std::slice::from_ref(&record))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&doc[0].processed_path).unwrap(), original);
+    assert_eq!(std::fs::read(src).unwrap(), original);
+    image::RgbaImage::from_pixel(40, 30, image::Rgba([100, 0, 200, 127]))
+        .save_with_format(src, ImageFormat::Png)
+        .unwrap();
+    let mut generated = vec![];
+    assert_eq!(
+        layout_cover(PathBuf::from(src), "landscape", 1, &mut generated)
+            .await
+            .unwrap(),
+        PathBuf::from(src)
+    );
+    assert!(generated.is_empty());
+}
+
+#[tokio::test]
+async fn damaged_pixels_and_post_prepare_tampering_block_the_entire_batch_before_journal() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "text_reply".into();
+    task.rules.checksum_mode = "sha256".into();
+    let mut batch = vec![file_record(&dir, 1, "file"), file_record(&dir, 2, "image")];
+    batch[0].caption = "标题".into();
+    let (publisher, requests, handle) = mock_publisher(vec![reply(10)]).await;
+    let journal = Checkpoints::default();
+    let source = batch[1].local_path.clone().unwrap();
+    let original = std::fs::read(&source).unwrap();
+    for fault in ["jpeg", "png", "sha256"] {
+        if fault == "jpeg" {
+            std::fs::write(&source, &original[..original.len() - 2]).unwrap();
+        }
+        if fault == "png" {
+            image::RgbImage::from_pixel(128, 80, image::Rgb([1, 2, 3]))
+                .save_with_format(&source, ImageFormat::Png)
+                .unwrap();
+            let mut bytes = std::fs::read(&source).unwrap();
+            let idat = bytes.windows(4).position(|s| s == b"IDAT").unwrap();
+            bytes[idat + 4] ^= 0xff;
+            std::fs::write(&source, bytes).unwrap();
+        }
+        if fault == "sha256" {
+            std::fs::write(&source, &original).unwrap();
+        }
+        batch[1].size = Some(std::fs::metadata(&source).unwrap().len());
+        let media = prepare_media(&task, &batch).await.unwrap();
+        if fault == "sha256" {
+            std::fs::write(&media[0].processed_path, b"changed").unwrap();
+        }
+        let err = publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+            .await
+            .unwrap_err();
+        if fault == "sha256" {
+            assert!(err.to_string().contains("校验和"));
+        }
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(journal.saved.lock().unwrap().is_empty());
+        assert!(batch.iter().all(|r| r.published_message_ids.is_empty()
+            && Path::new(r.local_path.as_ref().unwrap()).is_file()));
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn template_suffix_and_digest_survive_restart_with_a_misnamed_document() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.filename_mode = "template".into();
+    task.rules.filename_template = "资料.{index}".into();
+    task.rules.checksum_mode = "sha256".into();
+    let mut batch = [file_record(&dir, 7, "file")];
+    let path = PathBuf::from(batch[0].local_path.as_ref().unwrap());
+    std::fs::write(&path, b"%PDF-1.4\n%%EOF\n").unwrap();
+    batch[0].original_file_name = "document.bin".into();
+    let prepared = prepare_media(&task, &batch).await.unwrap();
+    assert_eq!(prepared[0].file_name, "资料.1.pdf");
+    record_prepared(&mut batch, &prepared, &task.rules).unwrap();
+    assert!(valid_local_copy(&task, &batch[0], &batch, &path, true).unwrap());
+    assert_eq!(attachment_mime(&prepared[0].file_name), "application/pdf");
+    assert_eq!(attachment_mime("配乐.M4A"), "audio/mp4");
+    assert_eq!(attachment_mime("动画.tgs"), "application/x-tgsticker");
+}
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn real_compatibility_keeps_fast_mp4_and_rejects_a_truncated_stream_with_a_valid_header() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "album".into();
+    task.rules.video_mode = "compatible".into();
+    task.rules.checksum_mode = "sha256".into();
+    let video = fixture_video(
+        &dir,
+        "good.mp4",
+        "testsrc2=s=192x108:r=12:d=2",
+        &["-movflags", "+faststart"],
+    )
+    .await;
+    let mut r = file_record(&dir, 25, "video");
+    r.local_path = Some(video.to_string_lossy().into_owned());
+    let original = std::fs::read(&video).unwrap();
+    let batch = std::slice::from_ref(&r);
+    let prepared = prepare_media(&task, batch).await.unwrap();
+    assert_eq!(
+        std::fs::read(&prepared[0].processed_path).unwrap(),
+        original
+    );
+    let cut = &original[..original.len() * 2 / 3];
+    std::fs::write(&video, cut).unwrap();
+    r.size = Some(cut.len() as u64);
+    assert!(Video::probe(&video).await.is_ok());
+    for mode in ["original", "transcode", "remux", "compatible"] {
+        task.rules.video_mode = mode.into();
+        let mut records = vec![r.clone()];
+        let result = prepare_media(&task, &records).await;
+        if let Ok(media) = result {
+            let (publisher, requests, handle) = mock_publisher(vec![reply(17)]).await;
+            assert!(publish_prepared(
+                &task,
+                &publisher,
+                &mut records,
+                &media,
+                &Checkpoints::default()
+            )
+            .await
+            .is_err());
+            assert!(requests.lock().unwrap().is_empty());
+            handle.abort();
+        }
+        assert_eq!(std::fs::read(&video).unwrap(), cut);
+    }
 }

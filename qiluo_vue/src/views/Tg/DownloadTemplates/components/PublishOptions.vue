@@ -52,11 +52,37 @@ const selectPublishMode = (mode: TgTemplateRules['publish_mode']) => {
       </ElRadioGroup>
     </div>
     <div class="tg-template__field">
+      <span>视频处理</span>
+      <div>
+        <ElSelect v-model="rules.video_mode" aria-label="视频处理">
+          <ElOption label="兼容播放（推荐）" value="compatible" />
+          <ElOption label="保留原格式" value="original" />
+          <ElOption label="仅重新封装" value="remux" />
+          <ElOption label="全部转为 MP4" value="transcode" />
+        </ElSelect>
+        <div v-if="rules.video_mode === 'compatible'" class="tg-template__hint">
+          {{
+            rules.video_send_mode === 'document'
+              ? '作为文件发送时保留原件'
+              : '仅在需要时转为 H.264 / AAC 的 MP4。兼容视频保留原画质，必要时将索引移到文件开头。'
+          }}
+        </div>
+        <div v-else-if="rules.video_mode === 'original'" class="tg-template__hint">
+          WebM 按文件发送，以免相册被拒收
+        </div>
+      </div>
+    </div>
+    <div class="tg-template__field">
       <span>图片发送方式</span>
-      <ElRadioGroup v-model="rules.image_send_mode">
-        <ElRadio value="photo">照片</ElRadio>
-        <ElRadio value="document">文件</ElRadio>
-      </ElRadioGroup>
+      <div>
+        <ElRadioGroup v-model="rules.image_send_mode">
+          <ElRadio value="photo">照片</ElRadio>
+          <ElRadio value="document">文件</ElRadio>
+        </ElRadioGroup>
+        <div v-if="rules.image_send_mode === 'photo'" class="tg-template__hint">
+          静态 WebP 可转为 JPEG，透明图片和动图保留原件。不兼容的相册会按顺序拆分。
+        </div>
+      </div>
     </div>
     <div class="tg-template__field">
       <span>发送间隔（秒）</span>

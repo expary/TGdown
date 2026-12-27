@@ -195,7 +195,7 @@ export interface TgTemplateRules {
   max_size_mb: number
   filename_mode: 'original' | 'template'
   filename_template: string
-  video_mode: 'original' | 'remux' | 'transcode'
+  video_mode: 'original' | 'compatible' | 'remux' | 'transcode'
   video_width: number
   video_crf: number
   image_format: 'original' | 'jpg' | 'png' | 'webp'

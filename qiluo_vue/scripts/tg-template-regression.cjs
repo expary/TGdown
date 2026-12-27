@@ -296,6 +296,16 @@ const passed = []
   s.form.name = 'Local'
   s.applyPreset('publish')
   assert.equal(s.rules.value.publish_mode, 'album')
+  assert.equal(s.rules.value.video_mode, 'compatible')
+  assert.equal(s.rules.value.checksum_mode, 'sha256')
+  const oldUpload = { ...s.rules.value, video_mode: 'original', checksum_rewrite: true }
+  assert.equal(rules.normalizeRules(oldUpload).video_mode, 'original')
+  for (const publish_mode of ['album', 'none', 'forward']) {
+    const saved = rules.rulesForSave({ ...oldUpload, publish_mode })
+    assert.equal(saved.checksum_rewrite, false)
+  }
+  assert.equal(rules.rulesForSave(s.rules.value).checksum, 'sha256')
+  passed.push('new uploads use compatible MP4 and SHA-256, old settings cannot append hash markers')
   const publish = setup('components/PublishOptions.vue', { modelValue: s.rules.value })
   publish.selectPublishMode('none')
   assert.equal(s.mode.value, 'publish')

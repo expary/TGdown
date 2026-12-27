@@ -29,7 +29,7 @@ RUN ls -lh target/x86_64-unknown-linux-musl/release/qiluo
 FROM docker.1ms.run/alpine:latest
 
 # 在单层中完成所有设置
-RUN apk add --no-cache ca-certificates sqlite-libs libgcc && \
+RUN apk add --no-cache ca-certificates sqlite-libs libgcc ffmpeg && \
     addgroup -S qiluo && adduser -S qiluo -G qiluo && \
     mkdir -p /app/data && \
     chown -R qiluo:qiluo /app

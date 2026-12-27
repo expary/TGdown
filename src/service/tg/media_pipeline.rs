@@ -15,14 +15,15 @@ use image::{imageops::FilterType, ImageDecoder, ImageFormat, ImageReader};
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
 use sha2::{Digest as ShaDigest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
+mod integrity;
 mod photo;
+pub(super) use integrity::attachment_mime;
 pub(super) mod video;
 use video::Video;
 
@@ -73,7 +74,8 @@ pub(super) fn requires_local_copy(record: &TgDownloadRecord, rules: &TgTemplateR
         && (rules.filename_mode == "template"
             || rules.checksum_mode != "none"
             || (record.media_type == "image" && rules.image_format != "original")
-            || (record.media_type == "video" && rules.video_mode != "original"))
+            || (record.media_type == "video"
+                && matches!(rules.video_mode.as_str(), "remux" | "transcode")))
 }
 
 #[derive(Debug, Clone)]
@@ -298,7 +300,7 @@ pub(super) fn valid_local_copy(
     let mut converts_image = false;
     let extension = match record.media_type.as_str() {
         "video" if task.rules.video_mode == "transcode" => Some("mp4"),
-        "video" if task.rules.video_mode == "remux" && Path::new(&name).extension().is_none() => {
+        "video" if task.rules.video_mode == "remux" => {
             // Retain a probed container suffix on restart without re-running ffprobe.
             // Do not use any directory or base name from the persisted path.
             let extension = record
@@ -319,7 +321,7 @@ pub(super) fn valid_local_copy(
             converts_image = animation.is_none();
             Some(animation.unwrap_or(&task.rules.image_format))
         }
-        _ => None,
+        _ => integrity::original_extension(source, &record.original_file_name, &record.media_type)?,
     };
     let name = output_name(name, extension);
     let expected = processed_file_path(task.task_id, record, &name);
@@ -328,17 +330,13 @@ pub(super) fn valid_local_copy(
     }
     let rules = &task.rules;
     let algorithm = checksum_algorithm(rules);
-    let transformed =
-        (record.media_type == "video" && rules.video_mode != "original") || converts_image;
+    let transformed = (record.media_type == "video"
+        && matches!(rules.video_mode.as_str(), "remux" | "transcode"))
+        || converts_image;
     let size = if transformed {
         None
     } else {
-        let extra = if rules.checksum_rewrite && algorithm != "none" {
-            checksum_marker(record.message_id).len() as u64
-        } else {
-            0
-        };
-        Some(std::fs::metadata(source)?.len() + extra)
+        Some(std::fs::metadata(source)?.len())
     };
     if !super::stg_download::file_complete(&expected, size) {
         return Ok(false);
@@ -636,8 +634,12 @@ fn ffmpeg_seek(source: &Path, seek: f64) -> Command {
     ffmpeg_input(source, seek, workers.tg_ffmpeg_threads, nice)
 }
 
-async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask) -> Result<()> {
-    let mode = task.rules.video_mode.as_str();
+async fn process_video(
+    source: &Path,
+    destination: &Path,
+    task: &TgDownloadTask,
+    mode: &str,
+) -> Result<()> {
     if mode == "original" {
         tokio::fs::copy(source, destination).await?;
         return Ok(());
@@ -645,16 +647,33 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
     if !matches!(mode, "remux" | "transcode") {
         return Err(pipeline_error("视频处理方式不受支持"));
     }
+    let info = Video::probe(source).await?;
     let mut command = ffmpeg(source);
+    command.args(["-xerror", "-abort_on", "empty_output_stream"]);
     if mode == "remux" {
+        // A packet copy does not decode frames, so check the input separately.
+        integrity::decode_streams(source, true).await?;
         command.args(["-map", "0", "-c", "copy"]);
+        if destination
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mpg"))
+        {
+            // The MPEG-PS muxer reports non-fatal buffer size diagnostics at
+            // error level. Check the decoded input and the actual remux instead.
+            command.args(["-loglevel", "fatal"]);
+        }
     } else {
-        let info = Video::probe(source).await?;
         command.args([
             "-map",
             &info.mapping(),
             "-map",
             "0:a?",
+            "-map",
+            "0:s?",
+            "-c:s",
+            "mov_text",
+            "-fps_mode:v:0",
+            "passthrough",
             "-c:v:0",
             "libx264",
             "-preset:v:0",
@@ -687,23 +706,14 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
     {
         command.args(["-movflags", "+faststart"]);
     }
-    let output = command
-        .arg(destination)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| pipeline_error(format!("无法启动 ffmpeg，视频原件已保留: {error}")))?;
-    if !output.status.success() {
-        let _ = std::fs::remove_file(destination);
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(pipeline_error(format!(
-            "ffmpeg 视频处理失败，视频原件已保留: {}",
-            if detail.is_empty() {
-                "请查看处理日志"
-            } else {
-                detail.as_str()
-            }
-        )));
+    integrity::checked_ffmpeg(command.arg(destination), "ffmpeg 视频处理").await?;
+    info.check_output(&Video::probe(destination).await?, mode == "transcode")?;
+    if mode == "remux"
+        && destination
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mpg"))
+    {
+        integrity::decode_streams(destination, true).await?;
     }
     Ok(())
 }
@@ -743,25 +753,6 @@ fn calculate_checksum(path: &Path, algorithm: &str) -> Result<Option<String>> {
     }
 }
 
-fn checksum_marker(message_id: i32) -> String {
-    format!("\nTGdown-checksum-rewrite:{message_id}\n")
-}
-
-/// Change the hash of a processed copy while leaving the original downloaded
-/// file untouched. Most Telegram media formats tolerate trailing bytes, and a
-/// fixed marker keeps this operation local and deterministic for retries.
-fn rewrite_checksum_marker(path: &Path, message_id: i32) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|error| pipeline_error(format!("打开校验和修改副本失败: {error}")))?;
-    file.write_all(checksum_marker(message_id).as_bytes())
-        .map_err(|error| pipeline_error(format!("写入校验和修改标记失败: {error}")))?;
-    file.flush()
-        .map_err(|error| pipeline_error(format!("刷新校验和修改副本失败: {error}")))?;
-    Ok(())
-}
-
 fn source_cover(task_id: i64, record: &TgDownloadRecord) -> Option<PathBuf> {
     let path = Path::new(record.local_path.as_deref()?);
     (record.media_type == "video" && record.source_media.is_some())
@@ -793,37 +784,71 @@ async fn prepare_media(
         }
         let source = super::stg_download::verified_source(task, record)?;
         let name = rendered_file_name(task, record, records);
-        let mut convert = record.media_type == "image" && rules.image_format != "original";
-        let extension = if convert {
-            if let Some(ext) = photo::animation(&source).await? {
-                convert = false;
-                tracing::info!("检测到动图，跳过静态转换以保留所有帧");
-                Some(ext)
-            } else {
-                Some(rules.image_format.as_str())
+        let original = record.original_file_name.clone();
+        let kind = record.media_type.clone();
+        let input = source.clone();
+        let original_ext = media_io(move || {
+            Ok(integrity::original_extension(&input, &original, &kind)?.map(str::to_owned))
+        })
+        .await?;
+        let mut extension = original_ext.as_deref();
+        let mut image = None;
+        let mut video_mode = "original";
+        let publishing = !matches!(rules.publish_mode.as_str(), "none" | "forward");
+        if record.media_type == "image" {
+            let as_photo = publishing && rules.image_send_mode == "photo";
+            if rules.image_format != "original" || (as_photo && extension == Some("webp")) {
+                let info = photo::inspect_image(&source).await?;
+                let target = if publishing && matches!(extension, Some("heic" | "heif" | "avif")) {
+                    tracing::info!(extension, "该图片容器不支持可靠的静态转换，按原文件发送");
+                    "original"
+                } else if info.animated || (publishing && info.transparent) {
+                    "original"
+                } else if as_photo
+                    && info.fits
+                    && info.extension == Some("webp")
+                    && rules.image_format == "original"
+                {
+                    "jpg"
+                } else {
+                    rules.image_format.as_str()
+                };
+                if target != "original" {
+                    extension = Some(target);
+                    image = Some((
+                        rules.image_max_width,
+                        target.to_owned(),
+                        rules.image_quality,
+                    ));
+                }
             }
-        } else if record.media_type == "video" && rules.video_mode == "transcode" {
-            Some("mp4")
-        } else if record.media_type == "video"
-            && rules.video_mode == "remux"
-            && Path::new(&name).extension().is_none()
-        {
-            Some(Video::probe(&source).await?.extension)
-        } else {
-            None
-        };
+        } else if record.media_type == "video" {
+            video_mode = match rules.video_mode.as_str() {
+                "compatible" if publishing && rules.video_send_mode == "video" => {
+                    let info = Video::probe(&source).await?;
+                    if info.preserve_as_file {
+                        "original"
+                    } else if !info.compatible {
+                        "transcode"
+                    } else if !info.streaming {
+                        "remux"
+                    } else {
+                        "original"
+                    }
+                }
+                "compatible" => "original",
+                mode => mode,
+            };
+            if video_mode == "transcode" {
+                extension = Some("mp4");
+            } else if video_mode == "remux" {
+                extension = Some(Video::probe(&source).await?.extension);
+            }
+        }
+        let video = video_mode != "original";
         let file_name = output_name(name, extension);
         let destination = processed_file_path(task.task_id, record, &file_name);
         let checksum_algorithm = checksum_algorithm(rules);
-        let rewrite_checksum = rules.checksum_rewrite && checksum_algorithm != "none";
-        let video = record.media_type == "video" && rules.video_mode != "original";
-        let image = convert.then(|| {
-            (
-                rules.image_max_width,
-                rules.image_format.clone(),
-                rules.image_quality,
-            )
-        });
         let algorithm = checksum_algorithm.to_owned();
         let message_id = record.message_id;
         let (destination, checksum) = async {
@@ -832,10 +857,11 @@ async fn prepare_media(
             }
             let temporary = PendingCopy::new(&destination, video)?;
             if video {
-                process_video(&source, &temporary.0, task).await?;
+                process_video(&source, &temporary.0, task, video_mode).await?;
             }
             media_io(move || {
                 let path = &temporary.0;
+                let copied = image.is_none() && !video;
                 if let Some((width, format, quality)) = image {
                     convert_image(&source, path, width, &format, quality)?;
                 } else if !video {
@@ -844,10 +870,13 @@ async fn prepare_media(
                 if !super::stg_download::file_complete(path, None) {
                     return Err(pipeline_error("处理副本为空"));
                 }
-                if rewrite_checksum {
-                    rewrite_checksum_marker(path, message_id)?;
-                }
                 let checksum = calculate_checksum(path, &algorithm)?;
+                if copied
+                    && checksum.is_some()
+                    && calculate_checksum(&source, &algorithm)? != checksum
+                {
+                    return Err(pipeline_error("原件与处理副本的校验和不符"));
+                }
                 std::fs::rename(path, &destination)?;
                 Ok((destination, checksum))
             })
@@ -946,8 +975,7 @@ async fn file_part(item: &PreparedMedia) -> Result<Part> {
         .video
         .as_ref()
         .map(|info| info.mime)
-        .or_else(|| mime_guess::from_path(name).first_raw())
-        .unwrap_or("application/octet-stream");
+        .unwrap_or_else(|| attachment_mime(name));
     let file = tokio::fs::File::open(path).await?;
     let file_length = file.metadata().await?.len();
     let file = transfer::ProgressReader::tracked(file, Some(file_length));
@@ -1065,19 +1093,38 @@ async fn send_text(
 // Both account and bot paths must agree on the final group type. Classify
 // before journal.begin and before splitting visual albums from documents.
 async fn preflight(item: &mut PreparedMedia, rules: &TgTemplateRules, bot: bool) -> Result<()> {
-    match (item.media_type.as_str(), media_send_mode(item, rules)) {
-        ("image", "photo") => photo::classify(item).await?,
-        ("video", "video") => {
-            let info = Video::probe(&item.processed_path).await?;
-            item.file_name = photo::with_extension(&item.file_name, info.extension);
-            if bot && info.mime != "video/mp4" {
-                tracing::info!("Bot 视频不是 MP4 容器，按原格式作为文件发送");
-                item.media_type = "file".into();
-            } else {
-                item.video = Some(info);
-            }
+    if rules.publish_mode == "forward" {
+        let ext =
+            integrity::original_extension(&item.processed_path, &item.file_name, &item.media_type)?;
+        item.file_name = output_name(item.file_name.clone(), ext);
+    }
+    integrity::before_send(item).await?;
+    let mime = attachment_mime(&item.file_name);
+    if item.media_type == "image"
+        || matches!(
+            mime,
+            "image/webp" | "image/png" | "image/gif" | "image/jpeg"
+        )
+    {
+        photo::classify(item).await?;
+    } else if item.media_type == "video" && rules.video_send_mode == "video" {
+        let info = Video::probe(&item.processed_path).await?;
+        integrity::decode_streams(&item.processed_path, true).await?;
+        item.file_name = photo::with_extension(&item.file_name, info.extension);
+        if info.mime == "video/webm"
+            || (bot && info.mime != "video/mp4")
+            || (rules.video_mode == "compatible" && info.preserve_as_file)
+        {
+            tracing::info!(
+                mime = info.mime,
+                "视频容器不适合直接发布，保留原件并按文件发送"
+            );
+            item.media_type = "file".into();
+        } else {
+            item.video = Some(info);
         }
-        _ => (),
+    } else if mime.starts_with("video/") {
+        integrity::decode_streams(&item.processed_path, true).await?;
     }
     Ok(())
 }
@@ -1463,7 +1510,16 @@ async fn layout_cover(
     number: usize,
     generated: &mut Vec<PathBuf>,
 ) -> Result<PathBuf> {
-    if layout == "original" || photo::animation(&source).await?.is_some() {
+    if layout == "original"
+        || matches!(
+            attachment_mime(&source.to_string_lossy()),
+            "image/avif" | "image/heic" | "image/heif"
+        )
+    {
+        return Ok(source);
+    }
+    let info = photo::inspect_image(&source).await?;
+    if info.animated || info.transparent {
         return Ok(source);
     }
     // Generated files live under the task/message-specific processing directory.
@@ -1555,8 +1611,12 @@ async fn create_preview_video(source: &Path, destination: &Path, duration_secs: 
     // the output of this successful invocation, in the per-message directory.
     let temporary = destination.with_extension("part.mp4");
     let info = Video::probe(source).await?;
-    let output = ffmpeg(source)
+    let mut command = ffmpeg(source);
+    command
         .args([
+            "-xerror",
+            "-abort_on",
+            "empty_output_stream",
             "-t",
             &duration_secs.to_string(),
             "-map",
@@ -1576,22 +1636,10 @@ async fn create_preview_video(source: &Path, destination: &Path, duration_secs: 
             "-movflags",
             "+faststart",
         ])
-        .arg(&temporary)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| pipeline_error(format!("无法启动 ffmpeg 生成预览视频: {error}")))?;
-    if !output.status.success() {
+        .arg(&temporary);
+    if let Err(error) = integrity::checked_ffmpeg(&mut command, "生成预览视频").await {
         let _ = tokio::fs::remove_file(&temporary).await;
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(pipeline_error(format!(
-            "生成预览视频失败: {}",
-            if detail.is_empty() {
-                "ffmpeg 返回失败"
-            } else {
-                detail.as_str()
-            }
-        )));
+        return Err(error);
     }
     finish_generated_file(&temporary, destination).await
 }
@@ -1858,7 +1906,7 @@ async fn publish_primary(
             }
             let remaining = &covers[sent..];
             let groups = account_publish::compatible_album_ranges(remaining, |m| {
-                account_publish::album_class(&m.media_type, media_send_mode(m, rules))
+                account_publish::album_class(&m.media_type, media_send_mode(m, rules), &m.file_name)
             });
             for range in groups {
                 let chunk = &remaining[range];
@@ -1892,7 +1940,11 @@ async fn publish_primary(
         1
     };
     let groups = account_publish::compatible_album_ranges(&pending, |(_, item)| {
-        account_publish::album_class(&item.media_type, media_send_mode(item, rules))
+        account_publish::album_class(
+            &item.media_type,
+            media_send_mode(item, rules),
+            &item.file_name,
+        )
     });
     for range in groups {
         for chunk in pending[range].chunks(limit) {
@@ -1961,6 +2013,8 @@ async fn publish_previews(
                     source_cover: None,
                     video: None,
                     file_name: format!("preview-{}.mp4", item.message_id),
+                    checksum: None,
+                    checksum_algorithm: None,
                     ..item.clone()
                 };
                 preflight(
@@ -2019,7 +2073,7 @@ async fn publish_previews(
             .await?;
         }
         let groups = account_publish::compatible_album_ranges(&remaining, |m| {
-            account_publish::album_class(&m.media_type, media_send_mode(m, rules))
+            account_publish::album_class(&m.media_type, media_send_mode(m, rules), &m.file_name)
         });
         for range in groups {
             let chunk = &remaining[range];
@@ -2670,7 +2724,7 @@ mod delivery_tests {
     }
 
     #[tokio::test]
-    async fn checksum_rewrite_rebuilds_from_source_on_every_attempt() {
+    async fn legacy_rewrite_never_modifies_attachments_even_on_retry() {
         let dir = TempDir::new();
         let mut task = filter_task();
         task.rules.checksum_mode = "sha256".into();
@@ -2689,13 +2743,10 @@ mod delivery_tests {
         let second = std::fs::read(destination).unwrap();
         assert_eq!(std::fs::read(source).unwrap(), b"fixture");
         assert_eq!(first, second);
-        let marker = b"TGdown-checksum-rewrite:42";
+        assert_eq!(second, b"fixture");
         assert_eq!(
-            second
-                .windows(marker.len())
-                .filter(|window| *window == marker)
-                .count(),
-            1
+            batch[0].checksum,
+            Some(hex::encode(Sha256::digest(b"fixture")))
         );
     }
 

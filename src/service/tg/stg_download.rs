@@ -899,7 +899,12 @@ fn media_info(media: &Media) -> Option<(String, String, Option<u64>, TgMediaIden
             ))
         }
         Media::Sticker(sticker) if sticker.document.raw.document.is_some() => Some((
-            "sticker.webp".into(),
+            match sticker.document.mime_type() {
+                Some("video/webm") => "sticker.webm",
+                Some("application/x-tgsticker") => "sticker.tgs",
+                _ => "sticker.webp",
+            }
+            .into(),
             "sticker".into(),
             sticker.document.size().map(|v| v as u64),
             TgMediaIdentity::Document(sticker.document.id()),
