@@ -109,9 +109,29 @@ type RetiredHistory = (
     std::result::Result<receipts::Index, String>,
 );
 
+// Only needed if a failed control write cannot be read back either. Keep
+// the candidate separate from live progress and out of serialized snapshots.
+#[derive(Clone)]
+pub(super) enum PendingControl {
+    Create,
+    Change(Arc<DownloadSnapshot>),
+    Delete,
+}
+
+impl PendingControl {
+    pub(super) fn message(&self) -> &'static str {
+        match self {
+            Self::Create => "创建结果待核对，已停止调度，请勿重复创建",
+            Self::Change(_) => "暂停或继续结果待核对，已停止调度",
+            Self::Delete => "删除结果待核对，已停止调度",
+        }
+    }
+}
+
 pub(super) struct DownloadTaskState {
     // A durable terminal or idle stopped task has no writable records until reloaded.
     pub(super) archived: Option<super::archive::Summary>,
+    pub(super) pending_control: Option<PendingControl>,
     pub(super) pending_template: Option<Arc<TgDownloadTemplate>>,
     pub(super) template_error: Option<String>,
     pub(super) record_version: RecordVersion,
@@ -176,6 +196,7 @@ impl DownloadTaskState {
         }
         Self {
             archived: None,
+            pending_control: None,
             legacy_batch,
             pending_template: None,
             template_error: None,
@@ -228,8 +249,27 @@ impl DownloadTaskState {
         })
     }
 
+    pub(super) fn visible_status(&self) -> &str {
+        if self.pending_control.is_some() {
+            "error"
+        } else {
+            &self.task.status
+        }
+    }
+
+    pub(super) fn visible_error(&self) -> Option<String> {
+        self.pending_control
+            .as_ref()
+            .map(|p| p.message().to_owned())
+            .or_else(|| self.task.error.clone())
+    }
+
+    pub(super) fn accepting_work(&self) -> bool {
+        self.running && !self.pause_requested && self.pending_control.is_none()
+    }
+
     pub(super) fn summary_status(&self) -> &str {
-        if self.template_error.is_some() {
+        if self.template_error.is_some() || self.pending_control.is_some() {
             "error"
         } else {
             &self.task.status
@@ -242,6 +282,8 @@ impl DownloadTaskState {
 
     pub(super) fn task_view(&self) -> TgDownloadTask {
         TgDownloadTask {
+            status: self.visible_status().to_owned(),
+            error: self.visible_error(),
             template_update: self.template_update(),
             record_version: Some(self.record_version.token.to_string()),
             ..self.task.clone()
@@ -275,6 +317,9 @@ impl DownloadTaskState {
     }
 
     pub(super) fn writable_snapshot(&self) -> Result<DownloadSnapshot> {
+        if let Some(pending) = &self.pending_control {
+            return Err(Error::conflict(pending.message()));
+        }
         if self.archived.is_some() {
             return Err(Error::Message("任务仅保留摘要，不能覆盖历史记录".into()));
         }
@@ -347,7 +392,7 @@ pub(super) async fn task_snapshot(id: i64) -> Result<DownloadSnapshot> {
 }
 
 pub(super) async fn is_running(id: i64) -> bool {
-    read(id, |s| s.running && !s.pause_requested)
+    read(id, DownloadTaskState::accepting_work)
         .await
         .unwrap_or(false)
 }

@@ -53,6 +53,7 @@ pub(super) async fn ready_ids() -> Vec<i64> {
 }
 
 pub(super) async fn schedule_ready() {
+    CHECKPOINTS.reconcile_pending().await;
     super::template_sync::refresh_ready().await;
     for id in ready_ids().await {
         schedule_task(id);

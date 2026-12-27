@@ -43,6 +43,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config ffmpeg
       - run: python3 tests/check_tg_download_architecture.py
+      - run: python3 -B tests/test_tg_download_architecture.py
       - run: cargo test --locked
       - name: Verify frozen task recovery and read-only resources in isolated processes
         env:
@@ -56,13 +57,21 @@ jobs:
             sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten \
             sqlite_idle_monitor_details_and_resume_use_the_same_durable_version \
             sqlite_template_sync_and_live_account_names_survive_restart \
+            sqlite_album_repair_errors_survive_two_restarts \
+            sqlite_lost_control_replies_preserve_admission_and_deletion \
             overview_uses_the_correct_account_and_keeps_task_state; do
             cargo test --locked --lib "$scenario" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/$scenario.log"
             grep -F '1 passed; 0 failed' "$RUNNER_TEMP/$scenario.log"
           done
       - name: Verify local media handling with FFmpeg
         run: |
-          cargo test --locked --lib media_pipeline:: -- --ignored --test-threads=1
+          set -o pipefail
+          cargo test --locked --lib media_pipeline:: -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/media.log"
+          for scenario in real_webm_is_a_document_while_mkv_and_mp4_share_a_video_album \
+            real_legacy_hash_rewrite_preserves_audio_text_and_compressed_attachments \
+            real_same_length_video_damage_stops_the_whole_group_before_titles_and_covers; do
+            grep -F "::$scenario ... ok" "$RUNNER_TEMP/media.log"
+          done
       - run: cargo build --locked --bin qiluo
       - name: Verify SQLite recovery on loopback
         run: |

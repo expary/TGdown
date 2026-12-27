@@ -309,6 +309,16 @@ fn album_caption<'a>(caption: Option<&'a str>, index: usize, source: &'a str) ->
     }
 }
 
+fn preparation_failure(index: usize, count: usize, error: Error) -> SendFailure {
+    let position = index + 1;
+    SendFailure::preparing(
+        index,
+        Error::Message(format!(
+            "相册第 {position}/{count} 个文件准备失败，本组尚未发送。{error}"
+        )),
+    )
+}
+
 pub(super) async fn send_account_album(
     account_id: i64,
     chat_id: &str,
@@ -355,13 +365,7 @@ pub(super) async fn send_account_album(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "Telegram 相册文件准备失败，未提交本组"
                 );
-                SendFailure::preparing(
-                    index,
-                    Error::Message(format!(
-                        "相册第 {position}/{} 个文件准备失败，本组尚未发送。{error}",
-                        items.len()
-                    )),
-                )
+                preparation_failure(index, items.len(), error)
             })?;
         tracing::info!(
             position,

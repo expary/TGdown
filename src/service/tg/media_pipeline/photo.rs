@@ -10,25 +10,43 @@ use std::{fs::File, io::BufReader, path::Path};
 
 const MAX_PHOTO_SIZE: u64 = 10 * 1024 * 1024;
 
-pub(super) fn with_extension(name: &str, extension: &str) -> String {
+pub(super) fn with_extension(name: &str, extension: &str, template: bool) -> String {
     let path = Path::new(name);
-    if path.extension().is_some_and(|ext| {
-        ext.eq_ignore_ascii_case(extension)
-            || (extension == "jpg" && ext.eq_ignore_ascii_case("jpeg"))
-    }) {
-        return bounded_file_name(name.into());
-    }
-    // Templates may end in a date or episode number rather than a suffix.
-    if path.extension().is_some_and(|ext| {
-        !ext.eq_ignore_ascii_case("bin") && mime_guess::from_path(path).first().is_none()
-    }) {
-        return bounded_file_name(format!("{name}.{extension}"));
-    }
-    bounded_file_name(
+    let matches = |name: &str| {
+        Path::new(name).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case(extension)
+                || (extension == "jpg" && ext.eq_ignore_ascii_case("jpeg"))
+        })
+    };
+    // A numeric suffix can be an episode number even if mime_guess knows it.
+    let mut corrected = if matches(name) {
+        name.to_owned()
+    } else if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.bytes().all(|b| b.is_ascii_digit())
+                || (!ext.eq_ignore_ascii_case("bin")
+                    && mime_guess::from_path(path).first().is_none())
+        })
+    {
+        format!("{name}.{extension}")
+    } else {
         path.with_extension(extension)
             .to_string_lossy()
-            .into_owned(),
-    )
+            .into_owned()
+    };
+    // A literal suffix after {original_filename} may duplicate the source
+    // suffix, including after correction of a conflicting template suffix.
+    if template {
+        while let Some((base, _)) = corrected.rsplit_once('.') {
+            if !matches(base) {
+                break;
+            }
+            corrected.truncate(base.len());
+        }
+    }
+    bounded_file_name(corrected)
 }
 
 // Converting RGBA straight to RGB exposes invisible pixels. Composite onto
@@ -215,7 +233,7 @@ pub(super) fn animation_type(path: &Path) -> Result<Option<&'static str>> {
 pub(super) async fn classify(item: &mut PreparedMedia) -> Result<()> {
     let info = inspect_image(&item.processed_path).await?;
     if let Some(ext) = info.extension {
-        item.file_name = with_extension(&item.file_name, ext);
+        item.file_name = with_extension(&item.file_name, ext, false);
     } else if matches!(
         super::attachment_mime(&item.file_name),
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"

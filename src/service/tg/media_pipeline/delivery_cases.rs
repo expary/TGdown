@@ -721,16 +721,16 @@ async fn real_invalid_video_never_publishes_its_standalone_photo_or_title() {
 #[test]
 fn extension_correction_preserves_template_episode_numbers_and_filename_bounds() {
     assert_eq!(
-        photo::with_extension("旅行.2026.12.26", "mp4"),
+        photo::with_extension("旅行.2026.12.26", "mp4", true),
         "旅行.2026.12.26.mp4"
     );
-    assert_eq!(photo::with_extension("video.MOV", "mp4"), "video.mp4");
+    assert_eq!(photo::with_extension("video.MOV", "mp4", true), "video.mp4");
     assert_eq!(
-        photo::with_extension("original.JPEG", "jpg"),
+        photo::with_extension("original.JPEG", "jpg", true),
         "original.JPEG"
     );
-    assert_eq!(photo::with_extension("movie.m4v", "mp4"), "movie.mp4");
-    let corrected = photo::with_extension(&"第十集".repeat(90), "mp4");
+    assert_eq!(photo::with_extension("movie.m4v", "mp4", true), "movie.mp4");
+    let corrected = photo::with_extension(&"第十集".repeat(90), "mp4", true);
     assert!(corrected.ends_with(".mp4") && corrected.len() <= 255);
 }
 
@@ -968,6 +968,7 @@ async fn real_remux_keeps_episode_numbers_and_explicit_containers_on_restart() {
         ("clip.2026.12", "clip.2026.12.mp4"),
         ("clip.{index}.mp4", "clip.1.mp4"),
         ("clip.mkv", "clip.mkv"),
+        ("clip.mp4.MP4", "clip.mp4"),
         ("电影.第一季.12", "电影.第一季.12.mp4"),
     ] {
         task.rules.filename_template = template.into();
@@ -982,7 +983,12 @@ async fn real_remux_keeps_episode_numbers_and_explicit_containers_on_restart() {
         std::fs::write(&media[0].processed_path, b"x").unwrap();
         assert!(!valid_local_copy(&task, &rows[0], &rows, &source, false).unwrap());
     }
-    let long = media_output_name(format!("{}.12", "电影".repeat(60)), Some("mp4"), true);
+    let long = media_output_name(
+        format!("{}.12", "电影".repeat(60)),
+        Some("mp4"),
+        true,
+        &task.rules,
+    );
     assert!(long.len() <= 255 && long.ends_with(".mp4"));
 }
 
@@ -1234,6 +1240,11 @@ async fn transparent_webp_splits_even_between_two_documents_and_resumes_in_order
         .flat_map(|r| r.published_message_ids.iter().copied())
         .collect::<Vec<_>>();
     assert_eq!(ids, vec![31, 32, 33, 34]);
+    for record in &restored[1..3] {
+        assert!(record.sent_as_document);
+        assert_eq!(record.media_type, "image");
+        assert!(record.file_name.ends_with(".webp"));
+    }
     let log = requests.lock().unwrap();
     assert_eq!(log.len(), 4);
     assert!(log.iter().all(|(method, _)| method == "sendDocument"));
@@ -1318,6 +1329,14 @@ async fn damaged_pixels_and_post_prepare_tampering_block_the_entire_batch_before
             .unwrap_err();
         if fault == "sha256" {
             assert!(err.to_string().contains("校验和"));
+        } else {
+            assert_eq!(err.source, Some(2));
+            let message = err.to_string();
+            assert!(
+                message.contains("消息 2") && message.contains(&media[1].file_name),
+                "{message}"
+            );
+            assert!(message.contains("已停止发送"));
         }
         assert!(requests.lock().unwrap().is_empty());
         assert!(journal.saved.lock().unwrap().is_empty());

@@ -87,7 +87,8 @@ const selectPublishMode = (mode: TgTemplateRules['publish_mode']) => {
           <ElRadio value="document">文件</ElRadio>
         </ElRadioGroup>
         <div v-if="rules.image_send_mode === 'photo'" class="tg-template__hint">
-          静态 WebP 可转为 JPEG，透明图片和动图保留原件。不兼容的相册会按顺序拆分。
+          静态 WebP 可转为 JPEG。JPEG
+          不保留透明度，透明图片和动图会保留原件并按文件发送。不兼容的相册会按顺序拆分。
         </div>
       </div>
     </div>

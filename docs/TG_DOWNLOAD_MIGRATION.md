@@ -1,10 +1,10 @@
 # TG 下载任务迁移、故障测试与回滚
 
-[开发文档](../doc.md) · [职责、状态和提交协议](TG_DOWNLOAD_ARCHITECTURE.md) · [复现记录与关闭条件](TG_DOWNLOAD_ISSUE_REVIEW.md) · [实施清单 #21](https://github.com/expary/TGdown/issues/21#issuecomment-8093166000)
+[开发文档](../doc.md) · [职责、状态和提交协议](TG_DOWNLOAD_ARCHITECTURE.md) · [复现记录与验收结果](TG_DOWNLOAD_ISSUE_REVIEW.md) · [实施清单 #21](https://github.com/expary/TGdown/issues/21#issuecomment-8093166000)
 
 本分支已实现 #21 的职责拆分。原始对照为 [faecaab](https://github.com/expary/TGdown/tree/faecaabdb4498947a649b75a273b150f2a3c2db0)。下表保留评审与回退顺序。每项行为修复仍以对应测试、Issue 和部署的提交为准。
 
-- [入口及依赖检查](../tests/check_tg_download_architecture.py) 核对九个下载路由、启动恢复、流水线依赖方向、扫描器和快照写入入口。脚本的写入检查只枚举服务目录第一层，需另外[复查嵌套生产模块](TG_DOWNLOAD_ISSUE_REVIEW.md#模块检查遗漏了分页代码)。请求与重启后的数据另由运行测试验证。
+- [入口及依赖检查](../tests/check_tg_download_architecture.py) 核对九个下载路由、启动恢复、流水线依赖方向、扫描器和快照写入入口。递归检查子目录，并用[临时副本注入违规调用](../tests/test_tg_download_architecture.py)验证分页模块和同名文件。请求与重启后的数据另由运行测试验证。
 - [状态表](../src/service/tg/stg_download/state/tests.rs) 覆盖允许和拒绝入场、同轮暂停与失败、旧取消信号和新执行轮次。[注册表测试](../src/service/tg/stg_download/registry.rs) 让写操作排队，删除任务并复用 ID，证明旧等待者不能写入新任务。
 - [故障注入](../src/service/tg/stg_download/checkpoint/tests.rs) 使用真正的 `Checkpoints` 与 `TaskJournal`，存储替身以 JSON 往返模拟已保存的内容。`Reject` 在提交前返回错误，`LoseReply` 在写入后丢失响应。确认失败时还要检查真实临时文件是否保留。
 - [跨模块场景](../src/service/tg/stg_download/tests/) 按扫描、下载、调度、重启、回执、转发、清理分组。SQLite 专项使用触发器拒绝终态保存，进程重启脚本则从独立磁盘数据库再次启动后端。
@@ -53,7 +53,7 @@
 
 ### 控制操作与丢失响应
 
-对创建、暂停、继续、删除各做两轮。第一轮在提交前拒绝操作，第二轮在真实保存或删除成功后向任务层返回错误。分别记录当前进程的待调度 ID、库中状态、重新加载后的执行资格。删除场景还要从旧排队项尝试入场和冻结，确认数据库中的任务没有重新出现。详见 [#21 复现和待验收项](TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
+对创建、暂停、继续、删除分别覆盖三种情况。第一轮在提交前拒绝操作，第二轮在真实保存或删除成功后向任务层返回错误。第三轮令回读也失败，检查恢复前禁止新调度和写入，恢复后只能应用经核对的结果。分别记录当前进程的待调度 ID、库中状态、重新加载后的执行资格。删除场景还要从旧排队项尝试入场和冻结，确认数据库中的任务没有重新出现。详见 [#21 故障复现和修复回归](TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
 
 ### 逐步注入发送故障
 
@@ -63,7 +63,7 @@
 | --- | --- | --- |
 | 冻结存库被拒绝 | 文件传输、发送次数均为 0，旧游标为 15 | 读回最后成功的快照。若保存有冻结批次则优先恢复 |
 | 17 的发送前保存失败 | 17 发送次数为 0，16 的 501 保留 | 16 不重复。17 只在重新获准后发送 |
-| 相册准备报告缺块后，补读失败或二次合并报错 | 未提交最终发送。只标记失败成员，保留已确认回执 | 两次恢复都能找到首个缺块编号和后续原因。当前仍有[诊断丢失用例](TG_DOWNLOAD_ISSUE_REVIEW.md#相册补传期间再次失败) |
+| 相册准备报告缺块后，补读失败或二次合并报错 | 未提交最终发送。只标记失败成员，保留已确认回执 | 两次恢复都能找到首个缺块编号和后续原因。见[缺块诊断回归](TG_DOWNLOAD_ISSUE_REVIEW.md#相册补传期间再次失败) |
 | 模拟端收下 17 后断开连接 | 客户端没有 502，不清理文件，不发后续内容 | 保持停止并要求核对。模拟端 17 的接收次数仍为 1 |
 | 17 返回 502，确认写库失败 | 内存中的 502 不回滚，不删除文件 | 分别覆盖最后可读快照有、无 502 的情况。缺失时禁止盲目继续 |
 | 清理前重新保存失败 | 未执行删除 | 重新确认回执成功后只清理归属明确的文件 |
@@ -85,6 +85,8 @@
 | 账号群组缓存 | [#39](https://github.com/expary/TGdown/issues/39) | 第 501 个对话为目标群组时，不能用不完整结果覆盖已知完整缓存。此改动归群组同步模块 |
 
 看板展示另见 [#13](https://github.com/expary/TGdown/issues/13) 至 [#20](https://github.com/expary/TGdown/issues/20)。按实际分支核对数据源。优先对照转发匹配数、部分发布的确认数、轮询失败的失效提示和时间窗口，不用展示值反向修改任务状态。
+
+对 [#93 至 #98 媒体发送](TG_DOWNLOAD_ISSUE_REVIEW.md#八项修复与验收)，普通测试检查图片、附件名称和暂停续发。另运行下面的 `media_pipeline::` 专项，使用本地 FFmpeg、ffprobe 及回环 HTTP 服务检查实际音视频和上传字段。检查 FFmpeg 支持 H.264、VP9、MP3 和 FLAC 编码。
 
 ## 单核低内存验收
 
@@ -118,6 +120,7 @@
 ~~~sh
 set -e
 python3 tests/check_tg_download_architecture.py
+python3 -B tests/test_tg_download_architecture.py
 rustfmt --edition 2021 --check src/service/tg/stg_download.rs
 cargo test --locked -j 1 --lib -- --test-threads=1
 (cd qiluo_vue && pnpm run check:tg && pnpm run check:tg:compile)
@@ -135,6 +138,8 @@ for scenario in lowmem_profile_loads_one_pool_and_bounded_workers \
   sqlite_template_sync_and_live_account_names_survive_restart \
   sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten \
   sqlite_idle_monitor_details_and_resume_use_the_same_durable_version \
+  sqlite_album_repair_errors_survive_two_restarts \
+  sqlite_lost_control_replies_preserve_admission_and_deletion \
   overview_uses_the_correct_account_and_keeps_task_state \
   media_pipeline:: profile_dashboard_queries \
   profile_monitor_snapshots profile_mysql_receipt_encoding

@@ -51,6 +51,8 @@ pub(super) fn original_extension<'a>(
             Some(b"avif" | b"avis") => "avif",
             Some(b"heic" | b"heix" | b"hevc" | b"hevx") => "heic",
             Some(b"qt  ") => "mov",
+            Some(b"M4A " | b"M4B ") if placeholder => "m4a",
+            Some(b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1") if placeholder => "mp4",
             Some(v) if v.starts_with(b"3gp") => "3gp",
             Some(v) if v.starts_with(b"3g2") => "3g2",
             _ if kind == "video" => "mp4",

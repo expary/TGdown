@@ -13,7 +13,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
         let writer = lock_task(id).await?;
         let Some((template, archived)) = writer
             .update(|s| {
-                if s.running || s.batch_in_progress() {
+                if s.pending_control.is_some() || s.running || s.batch_in_progress() {
                     return Ok(None);
                 }
                 let Some(template) = s.pending_template.clone() else {
@@ -108,13 +108,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
             let Ok(durable) = self.0.load(id).await else {
                 return Err(error);
             };
-            let candidate = candidate.clone();
-            let confirmed = tokio::task::spawn_blocking(move || -> Result<bool> {
-                Ok(durable.fingerprint()? == candidate.fingerprint()?)
-            })
-            .await
-            .map_err(|e| Error::Message(format!("模板同步核对中断: {e}")))??;
-            if !confirmed {
+            if !Self::matches_saved(durable, &candidate).await? {
                 return Err(error);
             }
         }

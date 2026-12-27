@@ -100,8 +100,12 @@ pub(super) fn apply_control(
     } else {
         state.download_cancel = Default::default();
     }
-    state.task.status = saved.task.status;
-    state.task.error = saved.task.error;
+    // The worker may have stopped during an outage. A late confirmation of
+    // its pause must not strand it in pausing or erase its stop reason.
+    if state.running || saved.task.status != "pausing" {
+        state.task.status = saved.task.status;
+        state.task.error = saved.task.error;
+    }
     state.task.clone()
 }
 
@@ -152,8 +156,7 @@ pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result
 }
 
 pub(super) fn finish_idle_monitor(state: &mut DownloadTaskState) -> bool {
-    if !state.running
-        || state.pause_requested
+    if !state.accepting_work()
         || state.pending_scan_through.is_some()
         || state.task.status != "running"
         || state
@@ -170,6 +173,7 @@ pub(super) fn finish_idle_monitor(state: &mut DownloadTaskState) -> bool {
 
 pub(super) fn can_start(state: &DownloadTaskState) -> bool {
     !state.running
+        && state.pending_control.is_none()
         && state.archived.is_none()
         && !state.pause_requested
         && state.template_error.is_none()
@@ -229,9 +233,9 @@ pub(super) fn apply_completion(
     snapshot: DownloadSnapshot,
     saved: &Result<()>,
 ) {
-    state.running = false;
     match saved {
         Ok(()) => {
+            state.running = false;
             if matches!(snapshot.task.status.as_str(), "completed" | "monitoring") {
                 state.legacy_batch = false;
             }
@@ -240,15 +244,18 @@ pub(super) fn apply_completion(
             state.pending_scan_through = snapshot.pending_scan_through;
             state.history_scan = snapshot.history_scan;
         }
-        Err(error) => {
-            state.task.status = "error".into();
-            state.task.current_file_name = None;
-            state.task.current_message_id = None;
-            state.task.error = Some(format!(
-                "保存任务进度失败，已停止自动执行。请核对发送结果后手动继续。{error}"
-            ));
-        }
+        Err(error) => stop_after_failed_save(state, error),
     }
+}
+
+pub(super) fn stop_after_failed_save(state: &mut DownloadTaskState, error: &Error) {
+    state.running = false;
+    state.task.status = "error".into();
+    state.task.current_file_name = None;
+    state.task.current_message_id = None;
+    state.task.error = Some(format!(
+        "保存任务进度失败，已停止自动执行。请核对发送结果后手动继续。{error}"
+    ));
 }
 
 #[cfg(test)]
