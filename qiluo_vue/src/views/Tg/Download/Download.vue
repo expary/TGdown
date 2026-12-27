@@ -825,14 +825,6 @@ const recordStatusLabel = (status: string) =>
     skipped: '已跳过',
     failed: '失败'
   })[status] || status
-const recordStatusType = (status: string) =>
-  status === 'downloaded' || status === 'forwarded' || status === 'uploaded'
-    ? 'success'
-    : status === 'failed'
-      ? 'danger'
-      : status === 'skipped' || status === 'unconfirmed'
-        ? 'warning'
-        : 'info'
 const recordMediaTypeLabel = (mediaType: string) =>
   ({
     message: '文字',
@@ -879,6 +871,13 @@ watch(
   },
   { flush: 'sync' }
 )
+// Keep short media stages visible without polling idle, hidden or closed
+// details at the same rate. Record pages still refresh only on a new version.
+const taskPollMs = computed(() =>
+  detailDialogVisible.value && detailTask.value?.status === 'running' && !tasksError.value
+    ? 1000
+    : 5000
+)
 const stopTaskPolling = () => {
   if (taskPollTimer === undefined) return
   window.clearInterval(taskPollTimer)
@@ -890,9 +889,14 @@ const pollTasks = () => {
 const syncTaskPolling = () => {
   if (document.hidden) return stopTaskPolling()
   if (taskPollTimer !== undefined) return
-  taskPollTimer = window.setInterval(pollTasks, 5000)
+  taskPollTimer = window.setInterval(pollTasks, taskPollMs.value)
   pollTasks()
 }
+watch(taskPollMs, (ms) => {
+  if (taskPollTimer === undefined) return
+  window.clearInterval(taskPollTimer)
+  taskPollTimer = window.setInterval(pollTasks, ms)
+})
 const watchTaskVisibility = () => {
   document.addEventListener('visibilitychange', syncTaskPolling)
   syncTaskPolling()
@@ -1534,17 +1538,16 @@ onUnmounted(() => {
           class-name="tg-download__file-status"
           width="134"
           ><template #default="{ row }">
-            <ElTag
-              v-if="detailIsForward && !row.forward_via_upload"
-              :type="recordStatusType(recordStatus(row))"
-              >{{ recordStatusLabel(recordStatus(row)) }}</ElTag
-            >
             <FileProgress
-              v-else
               :file="fileProgress.get(row.message_id)"
               :status="recordStatus(row)"
               :label="recordStatusLabel(recordStatus(row))"
               :task-status="detailTask?.status"
+              :preview-complete="
+                row.media_type === 'video' &&
+                row.preview_published &&
+                row.preview_root_message_id > 0
+              "
               :stale="!!tasksError || !!detailError"
               :error="row.error"
             /> </template></ElTableColumn

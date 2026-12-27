@@ -309,7 +309,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       files: phase
         ? [
             { message_id: 3, phase: 'transcoding', percent: 46 },
-            { message_id: 4, phase: 'preview_frames', percent: null },
+            { message_id: 4, phase: 'preview_frames', percent: 55 },
             { message_id: 5, phase: 'remuxing', percent: null }
           ]
         : [
@@ -380,7 +380,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       .nth(2)
       .getByText(/视频转码/)
       .waitFor()
-    assert.deepEqual(await values(), ['100', '100', '46', null, null])
+    assert.deepEqual(await values(), ['100', '100', '46', '55', null])
     assert.equal(
       await rings.nth(3).getByRole('progressbar', { name: 'FFmpeg 预览取帧' }).count(),
       1
@@ -399,6 +399,40 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     await rings.nth(2).getByText('已暂停').waitFor()
     assert.deepEqual(await values(), ['100', '100', null, null, null])
     assert.equal(await rings.locator('.is-spinning').count(), 0)
+  })
+  await test('monitoring shows per-row rings and FFmpeg results only for confirmed previews', async ({
+    page,
+    open
+  }) => {
+    await page.setViewportSize({ width: 1258, height: 960 })
+    const task = {
+      task_id: '64', account_id: 'A', peer_id: '-123', target_chat_id: '-456',
+      status: 'monitoring', monitor: true, order: 'asc', template_name: '视频发布',
+      downloaded_count: 10, target_count: 10, record_version: 'idle',
+      rules: { publish_mode: 'album', preview_enabled: true, download_mode: 'both' },
+      transfer_progress: { files: [{ message_id: 1, phase: 'transcoding', percent: 25 }] }
+    }
+    const records = Array.from({ length: 10 }, (_, i) => ({
+      message_id: i + 1, status: 'downloaded', file_name: 'media-' + (i + 1),
+      media_type: i === 9 ? 'image' : 'video', size: 2000000,
+      published_message_ids: [100 + i], preview_published: i !== 7,
+      preview_root_message_id: i === 8 ? null : 200 + i, preview_frames_sent: 9
+    }))
+    await open('download', async (url) => {
+      if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+      if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records } }
+    })
+    await page.getByRole('button', { name: '下载记录', exact: true }).click()
+    const cells = page.locator('.tg-download__records tbody tr td:nth-child(2)')
+    await cells.nth(9).locator('.tg-file-progress').waitFor()
+    assert.equal(await cells.locator('[role=progressbar][aria-valuenow="100"]').count(), 10)
+    assert.equal(await cells.getByText('FFmpeg 完成', { exact: true }).count(), 7)
+    assert.equal(await cells.getByRole('progressbar', { name: '已下载 · FFmpeg 预览完成' }).count(), 7)
+    assert.equal(await cells.getByRole('progressbar', { name: '已下载', exact: true }).count(), 3)
+    assert.equal(await cells.locator('.el-tag, .is-spinning').count(), 0)
+    assert.ok(await cells.locator('.tg-file-progress__label').evaluateAll((labels) =>
+      labels.every((label) => label.getBoundingClientRect().right <= label.closest('td').getBoundingClientRect().right)
+    ))
   })
   await test('primary uploads move before album confirmation, with preview traffic and stale polls excluded', async ({
     page,

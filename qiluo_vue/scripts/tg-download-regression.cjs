@@ -48,6 +48,7 @@ function harness(overrides = {}, query = {}) {
     messages = [],
     calls = []
   const intervals = new Map()
+  const intervalMs = () => [...intervals.values()].map((callback) => callback.ms)
   const events = new EventTarget()
   let timerId = 0
   const api = {
@@ -123,8 +124,8 @@ function harness(overrides = {}, query = {}) {
       document: events,
       window: {
         setInterval(cb, ms) {
-          assert.equal(ms, 5000)
-          intervals.set(++timerId, cb)
+          assert.ok([1000, 5000].includes(ms))
+          intervals.set(++timerId, Object.assign(() => cb(), { ms }))
           return timerId
         },
         clearInterval: (id) => intervals.delete(id)
@@ -144,6 +145,7 @@ function harness(overrides = {}, query = {}) {
     activate: () => activated.forEach((cb) => cb()),
     deactivate: () => deactivated.forEach((cb) => cb()),
     intervals,
+    intervalMs,
     setHidden(hidden) {
       events.hidden = hidden
       events.dispatchEvent(new Event('visibilitychange'))
@@ -191,6 +193,39 @@ function harness(overrides = {}, query = {}) {
     h.setHidden(false)
     assert.equal(h.intervals.size, 0)
     assert.equal(reads, 4)
+  })
+  await test('one fast poller only while a visible running detail is open', async () => {
+    const active = { ...task('50'), status: 'running', record_version: 'r1' }
+    const h = harness({
+      GetTgDownloadTasks: async () => list([active]),
+      GetTgDownloadTaskDetail: async () => ({ data: { task: active, records: [] } })
+    })
+    h.mounted.forEach((cb) => cb())
+    await tick()
+    assert.deepEqual(h.intervalMs(), [5000])
+    await h.state.openTaskDetail(active)
+    await tick()
+    assert.deepEqual(h.intervalMs(), [1000])
+    h.setHidden(true)
+    await tick()
+    assert.deepEqual(h.intervalMs(), [])
+    h.setHidden(false)
+    await tick()
+    assert.deepEqual(h.intervalMs(), [1000])
+    h.state.detailTask.value = { ...active, status: 'monitoring' }
+    await tick()
+    assert.deepEqual(h.intervalMs(), [5000])
+    h.state.detailTask.value = active
+    await tick()
+    assert.deepEqual(h.intervalMs(), [1000])
+    h.state.detailDialogVisible.value = false
+    await tick()
+    assert.deepEqual(h.intervalMs(), [5000])
+    h.deactivate()
+    await h.state.openTaskDetail(active)
+    await tick()
+    assert.deepEqual(h.intervalMs(), [])
+    h.unmount()
   })
   await test('cover receipts distinguish uploaded images, skipped files and legacy IDs', async () => {
     const h = harness()

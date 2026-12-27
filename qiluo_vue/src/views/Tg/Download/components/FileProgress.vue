@@ -7,6 +7,7 @@ const props = defineProps<{
   status: string
   label: string
   taskStatus?: string
+  previewComplete?: boolean
   stale: boolean
   error?: string | null
 }>()
@@ -28,7 +29,9 @@ const stages: Record<TgFileProgress['phase'], string> = {
 const state = computed(() => {
   const { file, status, taskStatus, stale } = props
   if (file && taskStatus === 'running' && !stale) {
-    const ffmpeg = ['transcoding', 'remuxing', 'preview', 'preview_frames'].includes(file.phase)
+    const ffmpeg =
+      ['transcoding', 'remuxing', 'preview', 'preview_frames'].includes(file.phase) ||
+      (file.phase === 'cover' && file.percent != null)
     const progress =
       typeof file.percent === 'number' && Number.isFinite(file.percent)
         ? Math.max(0, Math.min(100, Math.floor(file.percent)))
@@ -57,11 +60,22 @@ const state = computed(() => {
     return { label: '等待中', tone: 'muted' }
   }
   if (['downloaded', 'uploaded', 'forwarded'].includes(status)) {
-    return { label: props.label, tone: 'done', percent: 100 }
+    // A preview receipt proves that FFmpeg produced the clip. A downloaded
+    // video alone does not prove it was transcoded or even needed processing.
+    return {
+      label: props.label,
+      tone: 'done',
+      percent: 100,
+      previewDone: status === 'downloaded' && props.previewComplete
+    }
   }
   return { label: props.label, tone: status === 'unconfirmed' ? 'warning' : 'muted' }
 })
-const name = computed(() => (state.value.ffmpeg ? 'FFmpeg ' : '') + state.value.label)
+const name = computed(() => {
+  const { label, ffmpeg, previewDone } = state.value
+  if (previewDone) return label + ' · FFmpeg 预览完成'
+  return ffmpeg ? 'FFmpeg ' + label : label
+})
 </script>
 
 <template>
@@ -96,9 +110,11 @@ const name = computed(() => (state.value.ffmpeg ? 'FFmpeg ' : '') + state.value.
       <span v-else-if="state.tone === 'failed'">!</span>
       <span v-else-if="!state.spin">–</span>
     </div>
-    <span class="tg-file-progress__label"
-      ><small v-if="state.ffmpeg">FFmpeg</small>{{ state.label }}</span
-    >
+    <span class="tg-file-progress__label">
+      <small v-if="state.ffmpeg">FFmpeg</small>
+      {{ state.label }}
+      <small v-if="state.previewDone">FFmpeg 完成</small>
+    </span>
   </div>
 </template>
 
@@ -131,7 +147,7 @@ const name = computed(() => (state.value.ffmpeg ? 'FFmpeg ' : '') + state.value.
   &__label small {
     display: block;
     font-size: 11px;
-    line-height: 13px;
+    line-height: 15px;
   }
   &__ring {
     position: relative;
