@@ -78,8 +78,12 @@ async fn title_resume_uses_frozen_first_caption_and_keeps_distinct_reply_text() 
             r.caption = caption.into();
         }
         let media = prepare_media(&task, &batch).await.unwrap();
-        let (publisher, requests, server) =
-            mock_publisher(vec![reply(1), reply(2), reply(3), reply(4)]).await;
+        let replies = if mode == "text_reply" {
+            vec![reply(1), reply(2), album(3..5)]
+        } else {
+            vec![reply(1), album(2..4)]
+        };
+        let (publisher, requests, server) = mock_publisher(replies).await;
         let log = Checkpoints {
             pause_after: Some(if mode == "text_reply" { 2 } else { 1 }),
             ..Default::default()
@@ -104,6 +108,9 @@ async fn title_resume_uses_frozen_first_caption_and_keeps_distinct_reply_text() 
         .unwrap());
         let requests = requests.lock().unwrap();
         assert!(requests[0].1.contains("FIRST-TITLE"));
+        let (method, payload) = requests.last().unwrap();
+        assert_eq!(method, "sendMediaGroup");
+        assert!(payload.contains("name=\"reply_to_message_id\"\r\n\r\n1\r\n"));
         assert!(requests
             .iter()
             .skip(1)

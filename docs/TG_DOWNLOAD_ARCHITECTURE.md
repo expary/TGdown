@@ -242,6 +242,8 @@ flowchart TD
 [封面模块](../src/service/tg/media_pipeline/cover_replies.rs)负责选图、生成封面、发送标题和保存根消息回执。两条上传路径使用相同的选择结果。[封面设置弹窗](../qiluo_vue/src/views/Tg/DownloadTemplates/components/CoverOptions.vue)维护独立草稿。两个入口都只写模板字段，创建任务时无需另选。操作示例见[封面和原图回复](TELEGRAM_TRANSFERS.md#封面和原图回复)。
 
 - `cover_source` 沿用 `auto`、`original`、`video`、`none`，新增 `video_reply`。取帧策略 `video` 和 `video_reply` 都不使用同组照片做封面。`cover_count` 控制每组封面数量。只有 `video_reply` 读取 `cover_reply_image_limit`，缺省时保留全部原图。两个数量显式指定时均为 1–12。
+- 两种回复模式在附件预检后通过 `reply_ranges` 规划发送。只有同一非空 `grouped_id` 的视频才能合并，按单条消息处理时不合并。用来源记录区分视频和原图回复，再由实际上传类型与单批上限划分兼容区间。视频按来源顺序回复，原图另行回复。已确认视频不参与重试。
+- 每个回复相册共用一次发送意图，保存前核对整组回执的数量、唯一性和目标会话。按来源索引逐项写回消息 ID。账号与 Bot 发送时都保留各段视频的补充说明，已在根消息出现的相同标题会被清空。预览继续逐段处理。
 - 首次提交根消息前将入选图片标为 `cover_image_reply`。它与图片实际作为封面发出后的 `cover_image_confirmed` 互斥。前者仅标记选择结果，回复必须另有 `published_message_ids`，且不能复用根消息 ID。旧记录没有这个标记，修改模板也不会补发历史原图。
 - `cover_published` 和 `publish_root_message_id` 由整组共享。生成的图片回执保存在对应视频的 `cover_message_ids`。恢复时已确认的视频和选中的原图独立判断，图片回复没有回执时仍待发送。清理需等待整组完成且每份原件都有自己的回执。
 

@@ -44,7 +44,6 @@ use video_processing::VideoJob;
 
 const CLOUD_UPLOAD_LIMIT: u64 = 50 * 1024 * 1024;
 const LOCAL_UPLOAD_LIMIT: u64 = 2_000 * 1024 * 1024;
-const ALBUM_ITEM_LIMIT: usize = 10;
 static PROCESSED_COPY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A send must be admitted durably after its rate-limit delay. After each
@@ -1064,7 +1063,7 @@ async fn send_album(
     token: &str,
     chat_id: &str,
     items: &[PreparedMedia],
-    caption: &str,
+    caption: Option<&str>,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
 ) -> SendResult<Vec<i32>> {
@@ -1087,7 +1086,8 @@ async fn send_album(
             "document"
         };
         let mut entry = json!({ "type": media_type, "media": attachment });
-        if index == 0 && !caption.is_empty() {
+        let caption = account_publish::album_caption(caption, index, &item.caption);
+        if !caption.is_empty() {
             entry["caption"] = json!(caption);
         }
         if use_video {
@@ -1242,7 +1242,7 @@ async fn publish_album(
     chat_id: &str,
     chat_type: &str,
     items: &[PreparedMedia],
-    caption: &str,
+    caption: Option<&str>,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
 ) -> SendResult<Vec<i32>> {
@@ -1257,7 +1257,7 @@ async fn publish_album(
                 chat_id,
                 chat_type,
                 &upload_items,
-                (rules.publish_mode != "forward").then_some(caption),
+                caption,
                 reply_to,
                 "document",
             )
@@ -1616,10 +1616,12 @@ impl Destination<'_> {
         preflight(item, self.rules, bot).await
     }
 
+    // A shared caption goes on the first item. With None, preserve each
+    // item's own caption (after suppressing the already published title).
     async fn send(
         &self,
         items: &[PreparedMedia],
-        caption: &str,
+        caption: Option<&str>,
         reply_to: Option<i32>,
     ) -> SendResult<Vec<i32>> {
         local::admitted(Box::pin(self.send_admitted(items, caption, reply_to))).await
@@ -1628,7 +1630,7 @@ impl Destination<'_> {
     async fn send_admitted(
         &self,
         items: &[PreparedMedia],
-        caption: &str,
+        caption: Option<&str>,
         reply_to: Option<i32>,
     ) -> SendResult<Vec<i32>> {
         let Self {
@@ -1639,13 +1641,22 @@ impl Destination<'_> {
             rules,
         } = self;
         let ids = match items {
-            [] if caption.trim().is_empty() => return Err(pipeline_error("不能发送空标题").into()),
-            [] => vec![
-                publish_text(publisher, *account, chat_id, chat_type, caption, reply_to).await?,
-            ],
+            [] => {
+                let title = caption
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| pipeline_error("不能发送空标题"))?;
+                vec![publish_text(publisher, *account, chat_id, chat_type, title, reply_to).await?]
+            }
             [item] => vec![
                 publish_one(
-                    publisher, *account, chat_id, chat_type, item, caption, reply_to, rules,
+                    publisher,
+                    *account,
+                    chat_id,
+                    chat_type,
+                    item,
+                    caption.unwrap_or(&item.caption),
+                    reply_to,
+                    rules,
                 )
                 .await?,
             ],
@@ -1713,74 +1724,56 @@ async fn publish_primary(
         return Ok(false);
     }
     let mut root = batch.iter().find_map(|r| r.publish_root_message_id);
-    let photo_replies = rules.reply_with_images();
-    if photo_replies {
-        // Keep videos as individual replies and group compatible originals
-        // under the same root. Preserve source order within both sets.
-        pending.sort_by_key(|(index, _)| batch[*index].cover_image_reply);
-    }
-    let limit = if matches!(mode, "album" | "forward") || photo_replies {
-        ALBUM_ITEM_LIMIT
-    } else {
-        1
+    let groups = match mode {
+        "cover_reply" | "text_reply" => cover_replies::reply_ranges(&mut pending, batch, rules),
+        "album" | "forward" => account_publish::compatible_album_ranges(&pending, |(_, item)| {
+            account_publish::album_class(
+                &item.media_type,
+                media_send_mode(item, rules),
+                &item.file_name,
+            )
+        }),
+        _ => (0..pending.len()).map(|i| i..i + 1).collect(),
     };
-    let groups = account_publish::compatible_album_ranges(&pending, |(index, item)| {
-        if photo_replies && (!batch[*index].cover_image_reply || !item.caption.trim().is_empty()) {
-            return account_publish::AlbumClass::Standalone;
-        }
-        account_publish::album_class(
-            &item.media_type,
-            media_send_mode(item, rules),
-            &item.file_name,
-        )
-    });
+    // Keep the source indices aligned after ordering replies. Reuse the
+    // preflighted items without cloning every attachment a second time.
+    let (indices, items): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+    let album_title = |range: &std::ops::Range<usize>| {
+        items[range.clone()]
+            .iter()
+            .find(|item| !item.caption.trim().is_empty())
+    };
     if mode == "album" {
-        // Check actual captions of all outgoing chunks before the first send.
-        for range in &groups {
-            for chunk in pending[range.clone()].chunks(limit) {
-                if let Some((_, item)) = chunk.iter().find(|(_, m)| !m.caption.trim().is_empty()) {
-                    captions::check_length(item.message_id, &item.caption, false)?;
-                }
-            }
+        for item in groups.iter().filter_map(album_title) {
+            captions::check_length(item.message_id, &item.caption, false)?;
         }
     }
     for range in groups {
-        for chunk in pending[range].chunks(limit) {
-            let items = chunk
-                .iter()
-                .map(|(_, item)| item.clone())
-                .collect::<Vec<_>>();
-            let sources: Vec<_> = items.iter().map(|m| m.message_id).collect();
-            if !journal
-                .begin(batch, &sources, rules.send_interval_secs)
-                .await?
-            {
-                return Ok(false);
-            }
-            // Telegram uses the first item's caption for a media group. Use
-            // the first non-empty rendered caption in *this* outgoing chunk,
-            // so reordering, splitting, and retrying do not move receipts.
-            let caption = items
-                .iter()
-                .map(|i| i.caption.as_str())
-                .find(|caption| !caption.trim().is_empty())
-                .unwrap_or_default();
-            let ids = transfer::primary_upload(target.send(&items, caption, root))
-                .await
-                .map_err(|e| e.for_sources("媒体发布", &sources))?;
-            receipts::check_new(batch, &ids, false, scope)
-                .map_err(|e| SendFailure::submitted(e).for_sources("媒体发布", &sources))?;
-            if root.is_none() && matches!(mode, "album" | "individual") {
-                root = Some(ids[0]);
-                for record in &mut *batch {
-                    record.publish_root_message_id = root;
-                }
-            }
-            for ((index, item), id) in chunk.iter().zip(ids) {
-                record_upload(&mut batch[*index], item, rules, id);
-            }
-            journal.confirm_delivery(batch, &sources).await?;
+        let caption =
+            (mode == "album").then(|| album_title(&range).map_or("", |m| m.caption.as_str()));
+        let chunk = &items[range.clone()];
+        let sources: Vec<_> = chunk.iter().map(|m| m.message_id).collect();
+        if !journal
+            .begin(batch, &sources, rules.send_interval_secs)
+            .await?
+        {
+            return Ok(false);
         }
+        let ids = transfer::primary_upload(target.send(chunk, caption, root))
+            .await
+            .map_err(|e| e.for_sources("媒体发布", &sources))?;
+        receipts::check_new(batch, &ids, false, scope)
+            .map_err(|e| SendFailure::submitted(e).for_sources("媒体发布", &sources))?;
+        if root.is_none() && matches!(mode, "album" | "individual") {
+            root = Some(ids[0]);
+            for record in &mut *batch {
+                record.publish_root_message_id = root;
+            }
+        }
+        for ((&index, item), id) in indices[range].iter().zip(chunk).zip(ids) {
+            record_upload(&mut batch[index], item, rules, id);
+        }
+        journal.confirm_delivery(batch, &sources).await?;
     }
     // Receipt-backed cleanup runs after the entire batch (including preview)
     // commits. It also reconstructs covers generated before a pause or crash.
@@ -1844,7 +1837,7 @@ async fn publish_previews(
                     return Ok(false);
                 }
                 let root = target
-                    .send(&[preview], &caption, None)
+                    .send(&[preview], Some(&caption), None)
                     .await
                     .map_err(|e| e.for_sources("预览视频发送", &sources))?[0];
                 receipts::check_new(batch, &[root], true, scope)
@@ -1900,7 +1893,7 @@ async fn publish_previews(
                 return Ok(false);
             }
             let ids = target
-                .send(chunk, "", Some(root))
+                .send(chunk, Some(""), Some(root))
                 .await
                 .map_err(|e| e.for_sources("预览帧发送", &sources))?;
             receipts::check_new(batch, &ids, true, scope)

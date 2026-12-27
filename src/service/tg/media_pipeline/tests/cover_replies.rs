@@ -167,3 +167,149 @@ async fn original_photo_replies_without_video_require_a_title_and_keep_distinct_
     assert!(log[2].1.contains("第二张的说明"));
     handle.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn real_video_album_replies_keep_videos_together_and_photos_separate() {
+    let dir = TempDir::new();
+    let first = fixture_video(&dir, "first.mp4", "color=c=red:s=160x96:r=12:d=2", &[]).await;
+    let second = fixture_video(&dir, "second.mp4", "color=c=blue:s=160x96:r=12:d=2", &[]).await;
+    for source in ["video", "video_reply", "original", "auto"] {
+        let mut task = filter_task();
+        task.rules.publish_mode = "cover_reply".into();
+        task.rules.group_mode = "album".into();
+        task.rules.cover_source = source.into();
+        task.rules.cover_layout = "original".into();
+        task.rules.cover_count = 2;
+        task.rules.upload_mode = "bot".into();
+        task.rules.validate_rules().unwrap();
+        let mut batch = vec![
+            file_record(&dir, 1, "image"),
+            video_row(&dir, 2, &first, true),
+            file_record(&dir, 3, "image"),
+            video_row(&dir, 4, &second, true),
+        ];
+        batch[0].caption = "相册标题".into();
+        batch[1].caption = "第一段说明".into();
+        batch[3].caption = "第二段说明".into();
+        let media = prepare_media(&task, &batch).await.unwrap();
+        let (publisher, requests, handle) =
+            mock_publisher(vec![album(51..53), album(53..55), album(55..57)]).await;
+        let journal = Checkpoints::default();
+        assert!(
+            publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+                .await
+                .unwrap()
+        );
+        let log = requests.lock().unwrap();
+        assert_eq!(log.len(), if source == "video_reply" { 3 } else { 2 });
+        assert!(log.iter().all(|(method, _)| method == "sendMediaGroup"));
+        assert!(log[0].1.contains("相册标题"));
+        assert_eq!(log[0].1.matches(r#""type":"photo""#).count(), 2);
+        assert_eq!(log[1].1.matches(r#""type":"video""#).count(), 2);
+        assert_eq!(log[1].1.matches("第一段说明").count(), 1);
+        assert_eq!(log[1].1.matches("第二段说明").count(), 1);
+        for entry in &log[1..] {
+            assert!(entry
+                .1
+                .contains("name=\"reply_to_message_id\"\r\n\r\n51\r\n"));
+            assert!(!entry.1.contains("相册标题"));
+        }
+        assert_eq!(batch[1].published_message_ids, [53]);
+        assert_eq!(batch[3].published_message_ids, [54]);
+        if source == "video_reply" {
+            assert_eq!(log[2].1.matches(r#""type":"photo""#).count(), 2);
+            assert_eq!(batch[0].published_message_ids, [55]);
+            assert_eq!(batch[2].published_message_ids, [56]);
+        }
+        receipts::validate(&task, &batch).unwrap();
+        assert!(batch.iter().all(|r| !needs_primary(r, &task.rules)));
+        handle.abort();
+    }
+}
+
+#[test]
+fn video_replies_respect_source_album_boundaries_and_the_uploaded_type() {
+    let mut rules = filter_task().rules;
+    rules.publish_mode = "cover_reply".into();
+    let batch = [Some(1), Some(1), Some(2), Some(2), None, None]
+        .into_iter()
+        .enumerate()
+        .map(|(i, group)| download_record(i as i32 + 1, group, "video", vec![]))
+        .collect::<Vec<_>>();
+    let mut pending = batch
+        .iter()
+        .map(upload_item)
+        .enumerate()
+        .collect::<Vec<_>>();
+    // Two ungrouped messages are never an album, even though None == None.
+    assert_eq!(
+        cover_replies::reply_ranges(&mut pending, &batch, &rules),
+        [0..2, 2..4, 4..5, 5..6]
+    );
+    // A video classified as a document during preflight splits from playable media.
+    pending[1].1.media_type = "file".into();
+    assert_eq!(
+        cover_replies::reply_ranges(&mut pending, &batch, &rules),
+        [0..1, 1..2, 2..4, 4..5, 5..6]
+    );
+    rules.group_mode = "message".into();
+    assert!(cover_replies::reply_ranges(&mut pending, &batch, &rules)
+        .iter()
+        .all(|r| r.len() == 1));
+}
+
+#[tokio::test]
+async fn video_replies_skip_old_receipts_and_reject_a_partial_album_response() {
+    use crate::service::tg::stg_download::tests::restored_album;
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "cover_reply".into();
+    task.rules.cover_source = "video".into();
+    task.rules.video_send_mode = "document".into();
+    let mut batch = (1..=3)
+        .map(|id| file_record(&dir, id, "video"))
+        .collect::<Vec<_>>();
+    for record in &mut batch {
+        record.cover_published = true;
+        record.publish_root_message_id = Some(41);
+        record.cover_frames_sent = 1;
+    }
+    // An earlier version sent just the first video and its cover.
+    batch[0].cover_message_ids.push(41);
+    batch[0].published_message_ids.push(42);
+    batch[0].local_path = None;
+    let mut batch = restored_album(&task, &batch);
+    let media = prepare_media(&task, &batch).await.unwrap();
+    assert_eq!(
+        media.iter().map(|m| m.message_id).collect::<Vec<_>>(),
+        [2, 3]
+    );
+    let (publisher, requests, server) = mock_publisher(vec![album(43..44), album(43..45)]).await;
+    let journal = Checkpoints::default();
+    let failure = publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+        .await
+        .unwrap_err();
+    assert!(failure.clear_intent.is_empty());
+    assert!(journal.saved.lock().unwrap().is_empty());
+    assert_eq!(batch[0].published_message_ids, [42]);
+    assert!(batch[1..]
+        .iter()
+        .all(|r| r.published_message_ids.is_empty()));
+    // Simulate explicit recovery after the operator checked the destination.
+    assert!(
+        publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+            .await
+            .unwrap()
+    );
+    assert_eq!(batch[1].published_message_ids, [43]);
+    assert_eq!(batch[2].published_message_ids, [44]);
+    let log = requests.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    for (method, body) in log.iter() {
+        assert_eq!(method, "sendMediaGroup");
+        assert!(body.contains("name=\"reply_to_message_id\"\r\n\r\n41\r\n"));
+        assert_eq!(body.matches(r#""type":"document""#).count(), 2);
+    }
+    server.abort();
+}

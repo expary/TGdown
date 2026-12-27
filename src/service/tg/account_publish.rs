@@ -299,9 +299,13 @@ pub(super) async fn send_account_one(
     Ok(message.id())
 }
 
-// Re-uploaded forwards (None) retain each source caption. An explicit album
+// Replies and re-uploaded forwards retain each item's caption. An explicit album
 // title belongs only on the first message, even if its source had no caption.
-fn album_caption<'a>(caption: Option<&'a str>, index: usize, source: &'a str) -> &'a str {
+pub(super) fn album_caption<'a>(
+    caption: Option<&'a str>,
+    index: usize,
+    source: &'a str,
+) -> &'a str {
     match caption {
         Some(first) if index == 0 => first,
         Some(_) => "",

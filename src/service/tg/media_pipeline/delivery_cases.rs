@@ -85,7 +85,7 @@ async fn bot_album_uses_one_unique_file_part_per_photo() {
         chat_type: "group",
         rules: &task.rules,
     };
-    let ids = target.send(&media, "album", None).await.unwrap();
+    let ids = target.send(&media, Some("album"), None).await.unwrap();
     assert_eq!(ids, vec![701, 702]);
     let log = requests.lock().unwrap();
     assert_eq!(log.len(), 1);
@@ -754,21 +754,22 @@ async fn rootless_video_retry_after_restart_only_sends_missing_member() {
     task.rules.video_send_mode = "document".into();
     task.rules.validate_rules().unwrap();
     for restart in [false, true] {
-        let mut batch = vec![
-            file_record(&dir, 16, "video"),
-            file_record(&dir, 17, "video"),
-        ];
+        // The first ten are confirmed as one album. Fail the final request
+        // and resume it without replaying any confirmed video.
+        let mut batch = (16..=26)
+            .map(|id| file_record(&dir, id, "video"))
+            .collect::<Vec<_>>();
         let (publisher, requests, handle) =
-            mock_publisher(vec![reply(501), reply(0), reply(502)]).await;
+            mock_publisher(vec![album(501..511), reply(0), reply(511)]).await;
         let media = prepare_media(&task, &batch).await.unwrap();
         let journal = Checkpoints::default();
         let failure = publish_prepared(&task, &publisher, &mut batch, &media, &journal)
             .await
             .unwrap_err();
-        assert_eq!(failure.source, Some(17));
+        assert_eq!(failure.source, Some(26));
         assert!(failure.clear_intent.is_empty());
         assert_eq!(batch[0].published_message_ids, [501]);
-        assert!(batch[1].published_message_ids.is_empty());
+        assert!(batch[10].published_message_ids.is_empty());
         if restart {
             batch = restored_album(&task, &batch);
         }
@@ -781,9 +782,17 @@ async fn rootless_video_retry_after_restart_only_sends_missing_member() {
                 .await
                 .unwrap()
         );
-        assert_eq!(batch[0].published_message_ids, [501]);
-        assert_eq!(batch[1].published_message_ids, [502]);
-        assert_eq!(requests.lock().unwrap().len(), 3);
+        for (index, record) in batch.iter().enumerate() {
+            assert_eq!(record.published_message_ids, [501 + index as i32]);
+        }
+        let log = requests.lock().unwrap();
+        assert_eq!(
+            log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["sendMediaGroup", "sendDocument", "sendDocument"]
+        );
+        assert!(log
+            .iter()
+            .all(|(_, body)| !body.contains("reply_to_message_id")));
         handle.abort();
     }
 }

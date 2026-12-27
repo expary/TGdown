@@ -38,6 +38,49 @@ pub(super) fn select_image_replies(batch: &mut [TgDownloadRecord], rules: &TgTem
     }
 }
 
+/// Preserve each source album and attach every video in it to the same root.
+/// A video and a photo can both be Visual after preflight, but a photo chosen
+/// as an original reply must never become part of the video album.
+pub(super) fn reply_ranges(
+    pending: &mut [(usize, PreparedMedia)],
+    batch: &[TgDownloadRecord],
+    rules: &TgTemplateRules,
+) -> Vec<std::ops::Range<usize>> {
+    let is_video = |(i, _): &(usize, PreparedMedia)| batch[*i].media_type == "video";
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    for album in pending.chunk_by_mut(|(a, _), (b, _)| {
+        rules.group_mode != "message"
+            && batch[*a].grouped_id.is_some()
+            && batch[*a].grouped_id == batch[*b].grouped_id
+    }) {
+        // Video replies come before any retained photos. For text replies,
+        // keep the first video's position and bring its siblings alongside it.
+        let start = if rules.reply_with_images() {
+            0
+        } else {
+            album.iter().position(is_video).unwrap_or(album.len())
+        };
+        album[start..].sort_by_key(|item| !is_video(item));
+        for part in album.chunk_by(|a, b| is_video(a) == is_video(b)) {
+            let groups = account_publish::compatible_album_ranges(part, |row @ (i, item)| {
+                let group_photo = batch[*i].cover_image_reply && item.caption.trim().is_empty();
+                if !is_video(row) && !group_photo {
+                    return account_publish::AlbumClass::Standalone;
+                }
+                account_publish::album_class(
+                    &item.media_type,
+                    media_send_mode(item, rules),
+                    &item.file_name,
+                )
+            });
+            ranges.extend(groups.into_iter().map(|r| offset + r.start..offset + r.end));
+            offset += part.len();
+        }
+    }
+    ranges
+}
+
 pub(super) async fn prepare_covers(
     media: &[PreparedMedia],
     rules: &TgTemplateRules,
@@ -150,7 +193,7 @@ pub(super) async fn publish_root(
             return Ok(false);
         }
         let id = target
-            .send(&[], title, None)
+            .send(&[], Some(title), None)
             .await
             .map_err(|e| e.for_sources("标题发送", &sources))?[0];
         receipts::check_new(batch, &[id], false, scope)
@@ -193,7 +236,7 @@ pub(super) async fn publish_root(
             return Ok(false);
         }
         let ids = target
-            .send(chunk, if done == 0 { title } else { "" }, root)
+            .send(chunk, Some(if done == 0 { title } else { "" }), root)
             .await
             .map_err(|e| e.for_sources("封面发送", &sources))?;
         receipts::check_new(batch, &ids, false, scope)

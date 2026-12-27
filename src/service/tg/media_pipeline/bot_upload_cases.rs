@@ -173,7 +173,10 @@ async fn bot_upload_waits_for_single_and_album_receipts_then_releases_every_scop
                     .await
                     .map(|id| vec![id])
                 } else {
-                    send_album(&client, &base, "fixture", "-123", &items, "", None, &rules).await
+                    send_album(
+                        &client, &base, "fixture", "-123", &items, None, None, &rules,
+                    )
+                    .await
                 }
             }));
             tokio::time::timeout(Duration::from_secs(4), read.notified())
