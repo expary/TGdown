@@ -336,6 +336,7 @@ impl Server {
 ///   tg_max_backfill_items: 500
 ///   tg_image_memory_mib: 128
 ///   tg_ffmpeg_threads: 1
+///   # tg_x264_lookahead: 8
 ///   tg_ffmpeg_low_priority: true
 ///   tg_sequential_downloads: true
 /// ```
@@ -356,12 +357,27 @@ pub struct Workers {
     /// FFmpeg worker threads per codec/filter pool. Omit to use FFmpeg defaults.
     #[serde(default)]
     pub tg_ffmpeg_threads: Option<std::num::NonZeroU8>,
+    /// Rate-control lookahead of the main libx264 video. Omit to keep its preset.
+    #[serde(default, deserialize_with = "x264_lookahead")]
+    pub tg_x264_lookahead: Option<u8>,
     /// On Linux, give HTTP requests priority over FFmpeg when the CPU is busy.
     #[serde(default)]
     pub tg_ffmpeg_low_priority: bool,
     /// Wait for each media chunk to be written before requesting the next one.
     #[serde(default)]
     pub tg_sequential_downloads: bool,
+}
+
+fn x264_lookahead<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<u8>, D::Error> {
+    let value = Option::<u8>::deserialize(input)?;
+    if value.is_some_and(|frames| frames > 250) {
+        return Err(serde::de::Error::custom(
+            "tg_x264_lookahead must be between 0 and 250 frames",
+        ));
+    }
+    Ok(value)
 }
 
 /// Server middleware configuration structure.
@@ -462,6 +478,23 @@ mod lowmem_tests {
     use super::*;
 
     #[test]
+    fn x264_lookahead_is_opt_in_and_zero_is_explicit() {
+        let parse = |text: &str| serde_yaml::from_str::<Workers>(text);
+        assert_eq!(parse("{}").unwrap().tg_x264_lookahead, None);
+        for frames in [0, 8, 250] {
+            assert_eq!(
+                parse(&format!("tg_x264_lookahead: {frames}"))
+                    .unwrap()
+                    .tg_x264_lookahead,
+                Some(frames)
+            );
+        }
+        for value in ["-1", "251", "256", "8.5", "true"] {
+            assert!(parse(&format!("tg_x264_lookahead: {value}")).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "requires isolated TGDOWN_DATABASE_URL and TGDOWN_JWT_SECRET values; no I/O beyond config"]
     fn lowmem_profile_loads_one_pool_and_bounded_workers() {
         let config = AppConfig::load("lowmem".into()).unwrap();
@@ -479,6 +512,7 @@ mod lowmem_tests {
         assert_eq!(config.workers.tg_max_backfill_items.unwrap().get(), 500);
         assert_eq!(config.workers.tg_image_memory_mib.unwrap().get(), 128);
         assert_eq!(config.workers.tg_ffmpeg_threads.unwrap().get(), 1);
+        assert_eq!(config.workers.tg_x264_lookahead, None);
         assert!(config.workers.tg_ffmpeg_low_priority);
         assert!(config.workers.tg_sequential_downloads);
         assert_eq!(config.cache.cache_type, "memory");

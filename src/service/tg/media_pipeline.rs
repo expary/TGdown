@@ -537,7 +537,19 @@ fn ffmpeg_seek(source: &Path, seek: f64) -> Command {
     ffmpeg_input(source, seek, workers.tg_ffmpeg_threads, nice)
 }
 
-async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask) -> Result<()> {
+fn main_video_rate_control(command: &mut Command, crf: u8, lookahead: Option<u8>) {
+    command.arg("-crf:v:0").arg(crf.min(51).to_string());
+    if let Some(frames) = lookahead {
+        command.arg("-rc-lookahead:v:0").arg(frames.to_string());
+    }
+}
+
+async fn process_video(
+    source: &Path,
+    destination: &Path,
+    task: &TgDownloadTask,
+    lookahead: Option<u8>,
+) -> Result<()> {
     let mode = task.rules.video_mode.as_str();
     if mode == "original" {
         tokio::fs::copy(source, destination).await?;
@@ -561,8 +573,7 @@ async fn process_video(source: &Path, destination: &Path, task: &TgDownloadTask)
             "-preset:v:0",
             "medium",
         ]);
-        command.arg("-crf:v:0");
-        command.arg(task.rules.video_crf.clamp(0, 51).to_string());
+        main_video_rate_control(&mut command, task.rules.video_crf, lookahead);
         command.args([
             "-filter:v:0",
             &info.encode_filter(task.rules.video_width),
@@ -750,7 +761,13 @@ async fn prepare_item(
         }
         let temporary = PendingCopy::new(&destination, video)?;
         if video {
-            process_video(&source, &temporary.0, task).await?;
+            process_video(
+                &source,
+                &temporary.0,
+                task,
+                crate::config::APPCOFIG.workers.tg_x264_lookahead,
+            )
+            .await?;
             if rules.video_mode == "transcode" {
                 let actual = Video::probe(&temporary.0).await?;
                 if actual.extension != "mp4" || actual.codec != Some("h264") {
@@ -2257,6 +2274,23 @@ mod tests {
         cover_canvas_size, process_hashtags, sample_video_timestamps, sanitized_name,
         valid_bot_api_url,
     };
+
+    #[test]
+    fn lookahead_is_specific_to_the_main_video_stream_and_keeps_the_old_default() {
+        for frames in [None, Some(0), Some(8)] {
+            let mut command = super::Command::new("ffmpeg");
+            super::main_video_rate_control(&mut command, 23, frames);
+            let mut args = command.as_std().get_args();
+            assert!(args.by_ref().take(2).eq(["-crf:v:0", "23"]));
+            if let Some(n) = frames {
+                assert!(args
+                    .by_ref()
+                    .take(2)
+                    .eq(["-rc-lookahead:v:0", &n.to_string()]));
+            }
+            assert!(args.next().is_none());
+        }
+    }
 
     #[test]
     fn optional_nice_preserves_ffmpeg_arguments_and_handles_missing_utility() {
