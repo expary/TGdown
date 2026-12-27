@@ -33,7 +33,8 @@ const rules = defineModel<TgTemplateRules>({ required: true })
     />
   </div>
   <p class="tg-template__hint">
-    独立文字最多 4096 字，媒体说明最多 1024 字。变量和替换会影响最终长度，超限时会停止发送并提示。回复不重复已发的相同标题。
+    独立文字最多 4096 字，媒体说明最多 1024
+    字。变量和替换会影响最终长度，超限时会停止发送并提示。回复不重复已发的相同标题。
   </p>
   <div class="tg-template__field">
     <span>文字替换</span>
