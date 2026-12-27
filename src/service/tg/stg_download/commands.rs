@@ -227,10 +227,15 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         created_at: chrono::Local::now().to_rfc3339(),
     };
     validate_delivery(&task).await?;
-    let task_id = task.task_id;
-    CHECKPOINTS.create(&task).await?;
     ensure_task_worker();
-    schedule_task(task_id);
+    let task = match CHECKPOINTS.retry_create(&task).await? {
+        Some(existing) => existing,
+        None => {
+            CHECKPOINTS.create(&task).await?;
+            task
+        }
+    };
+    schedule_task(task.task_id);
     Ok(task)
 }
 

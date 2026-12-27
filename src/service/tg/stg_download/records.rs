@@ -342,7 +342,7 @@ pub(super) fn start_download(
     state: &mut DownloadTaskState,
     position: usize,
 ) -> Result<Option<(TgDownloadRecord, tokio_util::sync::CancellationToken)>> {
-    if state.pause_requested || !state.running {
+    if !state.accepting_work() {
         return Ok(None);
     }
     let record = state

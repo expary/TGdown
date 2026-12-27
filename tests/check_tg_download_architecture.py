@@ -5,34 +5,49 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 TG = ROOT / 'src/service/tg'
-SERVICE = TG / 'stg_download'
+# These files are included inside media_pipeline's cfg(test) module only.
+TEST_INCLUDES = {'media_pipeline/' + name + '_cases.rs' for name in ('delivery', 'bot_upload', 'caption')}
 
 
 def production(path):
-    # Inline test modules follow production code. External test modules are
-    # intentionally outside this check and can exercise the public HTTP handlers.
+    # Top-level Rust modules here use rustfmt indentation. Strip only the
+    # test block, so a production function below it is still checked.
     source = path.read_text(encoding='utf-8')
-    body = re.split(r'(?m)^#\[cfg\(test\)\]\s*mod \w+\s*\{', source, maxsplit=1)[0]
+    body = re.sub(r'(?ms)^#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod \w+\s*\{.*?^\}', '', source)
     return re.sub(r'(?m)//.*$', '', body)
 
 
-def check():
+def modules(root):
+    yield root.with_suffix('.rs')
+    for path in sorted(root.rglob('*.rs')):
+        relative = path.relative_to(root)
+        if path.name == 'tests.rs' or 'tests' in relative.parts[:-1]:
+            continue
+        if path.relative_to(root.parent).as_posix() not in TEST_INCLUDES:
+            yield path
+
+
+def check(tg=TG):
+    service = tg / 'stg_download'
     writes = {'save_state': [], 'delete_state': []}
-    for path in [SERVICE.with_suffix('.rs'), *SERVICE.glob('*.rs')]:
+    for path in modules(service):
+        location = path.relative_to(tg).as_posix()
         code = production(path)
         for method, sites in writes.items():
-            sites.extend([path.name] * len(re.findall(rf'\b{method}\s*\(', code)))
-        if path.stem in {'state', 'records'} and re.search(r'\basync\b|\.await\b|\bstd::fs\b', code):
-            yield f'{path.name}: move I/O out of task and record transitions'
-        if path.stem == 'scanning' and re.search(r'\b(registry|checkpoint|TgDownloadPersistence)\b', code):
-            yield 'scanning.rs: return a ScanPage to the runner without accessing task storage'
+            sites.extend([location] * len(re.findall(rf'\b{method}\s*\(', code)))
+        module = path.relative_to(service).parts[0].removesuffix('.rs') if path.parent != tg else ''
+        if module in {'state', 'records'} and re.search(r'\basync\b|\.await\b|\bstd::fs\b', code):
+            yield f'{location}: move I/O out of task and record transitions'
+        if module == 'scanning' and re.search(r'\b(registry|checkpoint|TgDownloadPersistence)\b', code):
+            yield f'{location}: return a ScanPage to the runner without accessing task storage'
     for method, sites in writes.items():
-        if sites != ['checkpoint.rs']:
+        if sites != ['stg_download/checkpoint.rs']:
             yield f'{method} must have a single adapter in checkpoint.rs, found {sites}'
 
-    for path in [TG / 'media_files.rs', TG / 'media_pipeline.rs', *(TG / 'media_pipeline').glob('*.rs')]:
-        if path.name != 'delivery_cases.rs' and re.search(r'\bstg_download\b', production(path)):
-            yield f'{path.name}: shared file rules and the media pipeline cannot depend on stg_download'
+    for root in [tg / 'media_files', tg / 'media_pipeline']:
+        for path in modules(root):
+            if re.search(r'\bstg_download\b', production(path)):
+                yield f'{path.relative_to(tg)}: shared file rules and the media pipeline cannot depend on stg_download'
 
     router = production(ROOT / 'src/api/tg.rs')
     routes = re.findall(r'\.route\(\s*"([^"]+)"(?:(?!\.route\()[\s\S])*?\b(get|post|delete)\(stg_download::(\w+)\)', router)
