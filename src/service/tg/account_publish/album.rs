@@ -5,7 +5,7 @@ use super::{
     account_error, effective_send_mode, upload_item_file, AccountUploadItem, ItemUpload,
     TransferScope, Video, PART_BYTES,
 };
-use crate::common::error::Result;
+use crate::common::error::{Error, Result};
 use crate::service::tg::media_pipeline::video::Posters;
 use grammers_client::{
     media::{InputVideo, Media, Uploaded},
@@ -196,13 +196,25 @@ fn matches_reference(input: &InputMedia, reference: &InputMedia) -> bool {
     }
 }
 
+// Keep Telegram's original diagnosis even if the next attempt fails locally,
+// is rejected by part storage or returns a different RPC error. The list is
+// bounded by MAX_REPAIRS plus the last reported index. Never include file data.
+fn merge_error(missing: &[i32], cause: impl std::fmt::Display) -> Error {
+    if missing.is_empty() {
+        return account_error(cause);
+    }
+    account_error(format!(
+        "合并文件时收到 FILE_PART_MISSING，缺块编号 {missing:?}。{cause}"
+    ))
+}
+
 async fn confirm(
     storage: &impl AlbumStorage,
     input: &InputMedia,
     file: &mut File,
     original: &Metadata,
 ) -> Result<InputMedia> {
-    let mut repaired = Vec::new();
+    let mut missing = Vec::new();
     loop {
         let err = match storage.resolve(input).await {
             Ok(Some(mut reference)) if matches_reference(input, &reference) => {
@@ -216,30 +228,32 @@ async fn confirm(
                 }
                 return Ok(reference);
             }
-            Ok(_) => return Err(account_error("Telegram 未返回匹配的相册媒体引用")),
+            Ok(_) => return Err(merge_error(&missing, "合并时未返回匹配的相册媒体引用")),
             Err(InvocationError::Rpc(err))
                 if err.code == 400 && err.name == "FILE_PART_MISSING" =>
             {
                 err
             }
-            Err(error) => return Err(account_error(error)),
+            Err(error) => return Err(merge_error(&missing, format!("合并文件失败。{error}"))),
         };
         let Some(part) = err.value.and_then(|n| i32::try_from(n).ok()) else {
-            return Err(account_error(err));
+            return Err(merge_error(&missing, format!("缺块编号无效。{err}")));
         };
         tracing::warn!(
             part,
             code = "FILE_PART_MISSING",
-            repairs = repaired.len(),
+            repairs = missing.len(),
             "Telegram 合并相册文件时缺少上传分块"
         );
-        let reason = || {
-            account_error(format!(
-                "Telegram 未能合并文件，缺少编号 {part} 的上传分块（FILE_PART_MISSING）"
-            ))
-        };
-        if repaired.len() >= MAX_REPAIRS || repaired.contains(&part) {
-            return Err(reason());
+        if missing.contains(&part) {
+            return Err(merge_error(
+                &missing,
+                format!("补传后仍报告缺块 {part}，已停止重试"),
+            ));
+        }
+        missing.push(part);
+        if missing.len() > MAX_REPAIRS {
+            return Err(merge_error(&missing, "已达到单文件补传次数上限"));
         }
         let source = match input {
             InputMedia::UploadedDocument(doc) => {
@@ -250,20 +264,22 @@ async fn confirm(
                     .as_ref()
                     .is_some_and(|thumb| part_count(thumb).is_none_or(|n| part < n))
                 {
-                    return Err(reason());
+                    return Err(merge_error(&missing, "无法区分原文件与缩略图的分块"));
                 }
                 &doc.file
             }
             InputMedia::UploadedPhoto(photo) => &photo.file,
-            _ => return Err(reason()),
+            _ => return Err(merge_error(&missing, "该媒体类型不能补传")),
         };
         let Some(total) = part_count(source)
             .filter(|&n| part < n && n as u64 == original.len().div_ceil(PART_BYTES))
         else {
-            return Err(reason());
+            return Err(merge_error(&missing, "缺块编号越界或文件分块总数不符"));
         };
 
-        let bytes = read_part(file, original, part).await?;
+        let bytes = read_part(file, original, part)
+            .await
+            .map_err(|e| merge_error(&missing, format!("补读分块失败。{e}")))?;
         let request = match source {
             InputFile::Big(big) => Part::Big(upload::SaveBigFilePart {
                 file_id: big.id,
@@ -276,13 +292,16 @@ async fn confirm(
                 file_part: part,
                 bytes,
             }),
-            _ => return Err(reason()),
+            _ => return Err(merge_error(&missing, "原上传文件类型不能补传")),
         };
-        if !storage.save(request).await.map_err(account_error)? {
-            return Err(reason());
+        if !storage
+            .save(request)
+            .await
+            .map_err(|e| merge_error(&missing, format!("补传分块失败。{e}")))?
+        {
+            return Err(merge_error(&missing, "Telegram 拒收补传分块"));
         }
         tracing::info!(part, total, "已补传相册文件分块，等待 Telegram 确认文件");
-        repaired.push(part);
     }
 }
 
@@ -297,22 +316,18 @@ fn part_count(file: &InputFile) -> Option<i32> {
 async fn read_part(file: &mut File, original: &Metadata, part: i32) -> Result<Vec<u8>> {
     // Use the original open handle, not the path. Re-reading a missing part
     // must not add bytes to the visible progress of the completed file.
-    let offset = u64::try_from(part).map_err(account_error)? * PART_BYTES;
+    let offset =
+        u64::try_from(part).map_err(|_| Error::Message("无效的分块编号".into()))? * PART_BYTES;
     let length = original.len().saturating_sub(offset).min(PART_BYTES);
     if length == 0 {
-        return Err(account_error("上传分块编号超出本地文件范围"));
+        return Err(Error::Message("上传分块编号超出本地文件范围".into()));
     }
     let mut bytes = vec![0; length as usize];
-    file.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(account_error)?;
-    file.read_exact(&mut bytes).await.map_err(account_error)?;
-    let current = file.metadata().await.map_err(account_error)?;
-    if current.len() != original.len()
-        || current.modified().map_err(account_error)?
-            != original.modified().map_err(account_error)?
-    {
-        return Err(account_error("本地文件已变化，已停止补传"));
+    file.seek(SeekFrom::Start(offset)).await?;
+    file.read_exact(&mut bytes).await?;
+    let current = file.metadata().await?;
+    if current.len() != original.len() || current.modified()? != original.modified()? {
+        return Err(Error::Message("本地文件已变化，已停止补传".into()));
     }
     Ok(bytes)
 }
@@ -330,6 +345,7 @@ mod tests {
         errors: RefCell<VecDeque<InvocationError>>,
         saved: RefCell<Vec<Part>>,
         refuse: bool,
+        save_error: bool,
         no_reference: bool,
     }
     impl Storage {
@@ -377,8 +393,21 @@ mod tests {
         }
         async fn save(&self, part: Part) -> std::result::Result<bool, InvocationError> {
             self.saved.borrow_mut().push(part);
+            if self.save_error {
+                return Err(rpc_failure("TEST_SAVE_FAILURE"));
+            }
             Ok(!self.refuse)
         }
+    }
+
+    fn rpc_failure(name: &str) -> InvocationError {
+        InvocationError::Rpc(
+            tl::types::RpcError {
+                error_code: 500,
+                error_message: name.into(),
+            }
+            .into(),
+        )
     }
 
     fn small(parts: i32) -> InputFile {
@@ -494,9 +523,15 @@ mod tests {
             (vec![u32::MAX], 0),
         ] {
             let storage = Storage::missing(&missing);
-            assert!(confirm(&storage, &input, &mut file, &original)
+            let message = confirm(&storage, &input, &mut file, &original)
                 .await
-                .is_err());
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(message.contains("FILE_PART_MISSING"), "{message}");
+            for part in missing {
+                assert!(message.contains(&part.to_string()), "{message}");
+            }
             assert_eq!(storage.saved.borrow().len(), expected);
         }
         let mut storage = Storage::missing(&[1]);
@@ -513,6 +548,67 @@ mod tests {
             .await
             .is_err());
         assert!(storage.saved.borrow().is_empty());
+    }
+
+    async fn failed_repair(case: &str) -> Error {
+        let (mut file, original) = test_file(963 * PART_BYTES + 17).await;
+        let input = document(
+            tl::types::InputFileBig {
+                id: 55,
+                parts: 964,
+                name: "private-name.mp4".into(),
+            }
+            .into(),
+            "private-name.mp4",
+        );
+        let mut storage = Storage::missing(&[962]);
+        match case {
+            "拒收" => storage.refuse = true,
+            "补读" => file.set_len(962 * PART_BYTES + 16).await.unwrap(),
+            "TEST_SAVE_FAILURE" => storage.save_error = true,
+            "TEST_MERGE_FAILURE" => storage.errors.borrow_mut().push_back(rpc_failure(case)),
+            "媒体引用" => storage.no_reference = true,
+            _ => panic!("unknown test case"),
+        }
+        let error = confirm(&storage, &input, &mut file, &original)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(storage.saved.borrow().len(), usize::from(case != "补读"));
+        let message = error.to_string();
+        assert!(
+            message.contains("FILE_PART_MISSING")
+                && message.contains("962")
+                && message.contains(case),
+            "{message}"
+        );
+        assert!(!message.contains("private-name"));
+        error
+    }
+
+    const FAILURES: [&str; 5] = [
+        "拒收",
+        "补读",
+        "TEST_SAVE_FAILURE",
+        "TEST_MERGE_FAILURE",
+        "媒体引用",
+    ];
+
+    #[tokio::test]
+    async fn later_errors_retain_the_original_missing_part_and_failed_stage() {
+        for case in FAILURES {
+            failed_repair(case).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a dedicated empty in-memory SQLite database"]
+    async fn sqlite_album_repair_errors_survive_two_restarts() {
+        for case in FAILURES {
+            let failure = super::super::preparation_failure(1, 2, failed_repair(case).await)
+                .for_sources("媒体发布", &[17, 18]);
+            crate::service::tg::stg_download::tests::check_repair_recovery(failure, case).await;
+        }
     }
 
     #[tokio::test]

@@ -71,8 +71,8 @@ impl Card {
                     daily_forward_limit: t.rules.daily_limit(),
                 },
                 daily: super::super::daily::view(t, super::super::daily::today()),
-                status: t.status.clone(),
-                error: t.error.clone(),
+                status: s.visible_status().to_owned(),
+                error: s.visible_error(),
                 created_at: t.created_at.clone(),
                 target_count: t.target_count,
                 downloaded_count: t.downloaded_count,
@@ -104,11 +104,12 @@ pub(in crate::service::tg::stg_download) struct DownloadPage {
     selected: Option<Card>,
 }
 
-fn matches(task: &TgDownloadTask, keyword: &str, accounts: &HashSet<i64>) -> bool {
+fn matches(state: &DownloadTaskState, keyword: &str, accounts: &HashSet<i64>) -> bool {
+    let task = &state.task;
     if keyword.is_empty() || accounts.contains(&task.account_id) {
         return true;
     }
-    let status = match task.status.as_str() {
+    let status = match state.visible_status() {
         "pending" => "等待中",
         "running" => "执行中",
         "monitoring" => "监听中",
@@ -131,8 +132,9 @@ fn matches(task: &TgDownloadTask, keyword: &str, accounts: &HashSet<i64>) -> boo
         task.peer_id.to_string().as_str(),
         task.target_chat_id.as_deref().unwrap_or_default(),
         task.chat_type.as_str(),
-        task.status.as_str(),
+        state.visible_status(),
         status,
+        state.pending_control.as_ref().map_or("", |op| op.message()),
         task.template_name.as_deref().unwrap_or_default(),
         mode,
         if task.rules.publish_mode == "forward" {
@@ -178,7 +180,7 @@ pub(in crate::service::tg::stg_download) async fn download_page(
     let (total, page, rows, selected) = registry::read_all(|tasks| {
         let mut matched = tasks
             .values()
-            .filter(|s| matches(&s.task, &keyword, &accounts))
+            .filter(|s| matches(s, &keyword, &accounts))
             .collect::<Vec<_>>();
         let total = matched.len();
         let page = query
@@ -220,4 +222,25 @@ pub(in crate::service::tg::stg_download) async fn download_page(
         row.account_name = names.get(&row.account_id).cloned();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::tg::test_fixtures::filter_task;
+
+    #[test]
+    fn search_and_cards_agree_while_a_control_reply_is_unresolved() {
+        let mut state = DownloadTaskState::new(filter_task());
+        let accounts = HashSet::new();
+        assert!(matches(&state, "等待中", &accounts));
+        state.pending_control = Some(registry::PendingControl::Delete);
+        let card = Card::capture(&state).0;
+        assert_eq!(card.status, "error");
+        assert_eq!(card.error, state.task_view().error);
+        assert!(!matches(&state, "等待中", &accounts));
+        for keyword in ["error", "失败", "待核对"] {
+            assert!(matches(&state, keyword, &accounts));
+        }
+    }
 }

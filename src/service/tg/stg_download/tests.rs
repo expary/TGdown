@@ -13,6 +13,8 @@ mod receipts;
 mod restarts;
 mod scans;
 
+pub(crate) use receipts::check_repair_recovery;
+
 pub(crate) async fn cleanup_batch(
     task: &TgDownloadTask,
     records: &mut [TgDownloadRecord],

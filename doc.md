@@ -4,7 +4,7 @@
 
 | 要做的事 | 阅读入口 |
 | --- | --- |
-| 复核 #21 拆分、SQLite 分段和 #29 上传缺块 | [复现记录、已知问题与关闭条件](docs/TG_DOWNLOAD_ISSUE_REVIEW.md) |
+| 复核 #21 任务拆分、#29 上传缺块、#93 至 #98 媒体发送 | [八项修复、历史复现和回归入口](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#八项修复与验收) · [SQLite 分段边界和复测数据](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#历史分段和快照共享) |
 | 调整下载任务的模块边界、状态、快照或回执 | [下载任务架构与职责拆分](docs/TG_DOWNLOAD_ARCHITECTURE.md) · [迁移、故障测试与回滚](docs/TG_DOWNLOAD_MIGRATION.md) |
 | 排查传输、恢复、清理和进度 | [传输约定](docs/TELEGRAM_TRANSFERS.md) · [链路审计与人工恢复](docs/TG_FULL_AUDIT.md) |
 | 评估单核、小内存服务器 | [低配部署](docs/TG_LOWMEM.md) · [运行性能与复测记录](docs/TG_RUNTIME_AUDIT.md) |
@@ -17,7 +17,9 @@
 2. 从 [下载服务](src/service/tg/stg_download.rs) 区分手动操作与后台任务。后台任务的并发由 [调度器](src/service/tg/download_scheduler.rs) 控制，文件读写由 [传输模块](src/service/tg/transfer.rs) 限流。
 3. 对照 [媒体流水线](src/service/tg/media_pipeline.rs) 的发送步骤和 [任务快照](src/model/tg/download_persistence.rs)。查重启问题时从 [启动入口](src/app.rs) 反向核对。
 
-[#21](https://github.com/expary/TGdown/issues/21) 的模块已拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，八类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。遇到控制请求报错，先核对数据库和调度状态，再决定是否重试。数据库提交成功后响应丢失，可能导致两者不一致。详见[故障复现与验收](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
+[#21](https://github.com/expary/TGdown/issues/21) 的模块已拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，八类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。创建、暂停、继续或删除遇到提交错误后，[控制层](src/service/tg/stg_download/checkpoint/control.rs)会核对写库。结果仍不明确时任务暂时停止调度，详见[故障复现与验收](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
+
+遇到 `FILE_PART_MISSING`，先按[相册补传记录](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#相册补传期间再次失败)查看成员位置、缺块编号和失败阶段。排查 WebP、WebM、文件名和损坏附件时，对照[发送前预检及回执](docs/TELEGRAM_TRANSFERS.md#视频图片与封面)和[附件测试](src/service/tg/media_pipeline/tests/attachments.rs)。
 
 ## 本地开发与构建
 

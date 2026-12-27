@@ -1597,9 +1597,12 @@ onUnmounted(() => {
         ><ElTableColumn
           v-if="detailTask?.rules?.publish_mode && detailTask.rules.publish_mode !== 'none'"
           :label="detailIsForward ? '转发回执' : '发布回执'"
-          min-width="86"
+          min-width="100"
           show-overflow-tooltip
-          ><template #default="{ row }">{{ publishReceiptLabel(row) }}</template></ElTableColumn
+          ><template #default="{ row }">
+            <span>{{ publishReceiptLabel(row) }}</span>
+            <div v-if="row.sent_as_document && row.published_message_ids?.length">按文件发送</div>
+          </template></ElTableColumn
         ><ElTableColumn
           v-if="!detailIsForward && detailTask?.rules?.preview_enabled"
           label="视频预览"

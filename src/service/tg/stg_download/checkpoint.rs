@@ -50,71 +50,6 @@ pub(super) static CHECKPOINTS: Checkpoints<TgDownloadPersistence> =
     Checkpoints(TgDownloadPersistence);
 
 impl<S: SnapshotStore> Checkpoints<S> {
-    pub(super) async fn create(&self, task: &TgDownloadTask) -> Result<()> {
-        let state = DownloadTaskState::new(task.clone());
-        self.0
-            .save(Write::Create, &state.writable_snapshot()?)
-            .await?;
-        registry::register(state).await
-    }
-
-    pub(super) async fn delete(&self, id: i64) -> Result<()> {
-        let writer = lock_task(id).await?;
-        writer.update(|state| state::check_delete(state)).await?;
-        self.0.delete(id).await?;
-        writer.remove().await?;
-        Ok(())
-    }
-
-    pub(super) async fn control(&self, id: i64, pause: bool) -> Result<TgDownloadTask> {
-        let writer = lock_task(id).await?;
-        let archived = writer
-            .update(|s| {
-                if !pause {
-                    if let Some(reason) = &s.template_error {
-                        return Err(Error::bad_request(reason.clone()));
-                    }
-                }
-                Ok(s.archived.map(|a| (a, s.task_view())))
-            })
-            .await?;
-        if let Some((summary, task)) = archived {
-            if pause && task.status == "paused" {
-                return Ok(task);
-            }
-            if pause || !matches!(task.status.as_str(), "paused" | "error") {
-                return Err(Error::bad_request("任务当前不能执行该操作"));
-            }
-            let saved = archive::verify(self.0.load(id).await?, summary).await?;
-            let restored =
-                tokio::task::spawn_blocking(move || DownloadTaskState::from_snapshot(saved))
-                    .await
-                    .map_err(|e| Error::Message(format!("下载任务索引恢复中断: {e}")))?;
-            let next = state::pause_transition(&restored, false)?;
-            // Do not expose the records or admit a worker until resume itself is durable.
-            self.0.save(Write::Control, &next).await?;
-            return writer
-                .update(|s| {
-                    s.hydrate(restored);
-                    Ok(state::apply_control(s, next))
-                })
-                .await;
-        }
-        let snapshot = writer.update(|s| state::pause_transition(s, pause)).await?;
-        // Do not expose pending or cancel reads on a failed write. In-flight
-        // transfers can finish during the save, so merge control fields only.
-        self.0.save(Write::Control, &snapshot).await?;
-        let summary = archive::after_save(&snapshot).await;
-        let (task, retired) = writer
-            .update(|s| {
-                let task = state::apply_control(s, snapshot);
-                Ok((task, summary.map(|summary| s.archive(summary))))
-            })
-            .await?;
-        drop(retired);
-        Ok(task)
-    }
-
     /// None stops this cycle before any transfer. A partial history page is
     /// persisted by finish() as pending before the scheduler slot is released.
     pub(super) async fn freeze(
@@ -129,7 +64,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
         let now = chrono::Local::now().fixed_offset();
         let Some((positions, snapshot)) = writer
             .update(|state| {
-                if state.pause_requested || !state.running {
+                if !state.accepting_work() {
                     return Ok(None);
                 }
                 let new_selection = !items.is_empty() || state.history_scan.is_some();
@@ -157,7 +92,14 @@ impl<S: SnapshotStore> Checkpoints<S> {
 
     pub(super) async fn progress(&self, id: i64) -> Result<()> {
         let writer = lock_task(id).await?;
-        let snapshot = writer.snapshot().await?;
+        let snapshot = writer
+            .update(|s| {
+                if !s.running {
+                    return Err(Error::conflict("任务已停止，不能写入旧进度"));
+                }
+                s.writable_snapshot()
+            })
+            .await?;
         self.0.save(Write::Progress, &snapshot).await
     }
 
@@ -170,7 +112,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
         let writer = lock_task(id).await?;
         let Some(snapshot) = writer
             .update(|state| {
-                if state.pause_requested || !state.running {
+                if !state.accepting_work() {
                     return Ok(None);
                 }
                 super::daily::before_send(state, super::daily::today())?;
@@ -197,6 +139,9 @@ impl<S: SnapshotStore> Checkpoints<S> {
         let writer = lock_task(id).await?;
         let snapshot = writer
             .update(|s| {
+                if !s.running {
+                    return Err(Error::conflict("任务已停止，不能写入旧回执"));
+                }
                 merge_batch(s, batch, &[])?;
                 s.writable_snapshot()
             })
@@ -218,7 +163,24 @@ impl<S: SnapshotStore> Checkpoints<S> {
         verify: impl FnOnce(&DownloadSnapshot, i32) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         let writer = lock_task(id).await?;
-        let snapshot = writer.snapshot().await?;
+        let snapshot = writer
+            .update(|s| {
+                if !s.running {
+                    return Err(Error::conflict("任务已停止，不能重复收尾"));
+                }
+                if let Some(pending) = &s.pending_control {
+                    // Let the reservation drain, but never overwrite a pause whose
+                    // commit is still unknown. Keep even late receipts in memory.
+                    let error = Error::conflict(pending.message());
+                    state::stop_after_failed_save(
+                        s,
+                        &Error::conflict("控制操作未能及时确认，本轮进度没有提交。"),
+                    );
+                    return Err(error);
+                }
+                s.writable_snapshot()
+            })
+            .await?;
         let result = match (result, snapshot.pending_scan_through) {
             (Ok(cursor), Some(through)) if !snapshot.pause_requested => {
                 let check = snapshot.clone();
@@ -251,6 +213,7 @@ impl<S: SnapshotStore> Checkpoints<S> {
     }
 }
 
+mod control;
 mod template;
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use super::runner;
 use super::source::check_monitor_destinations;
 use super::state::{seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
 use crate::common::error::Result;
-use crate::model::tg::args::atg_download::TgDownloadTask;
+use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
 use crate::model::tg::record_history::RecordHistory;
@@ -49,25 +49,34 @@ pub(super) fn restore_status(
     }
     let interrupted = matches!(task.status.as_str(), "running" | "pausing");
     let sending = task.rules.publish_mode != "none" || task.rules.preview_enabled;
-    let pending = records.iter().any(|record| {
+    let pending = |record: &TgDownloadRecord| {
         record.publish_in_progress
             || (!task.settled(record.message_id)
                 && matches!(record.status.as_str(), "downloaded" | "skipped")
                 && (needs_primary(record, &task.rules) || needs_preview(record, &task.rules)))
-    });
-    if sending && (interrupted || pending) {
+    };
+    if sending && (interrupted || records.iter().any(pending)) {
         // Keep the actionable diagnosis on restore. A missing upload part is
         // not a receipt, and the task must remain stopped until manual review.
-        let part_detail = task
+        // A later checkpoint failure can mask the member error in the task
+        // header. Restore that detail once, retaining the checkpoint error too.
+        let detail = records.iter().find_map(|record| {
+            record
+                .error
+                .as_deref()
+                .filter(|e| e.contains("FILE_PART_MISSING") && pending(record))
+        });
+        if let Some(detail) = detail {
+            task.error = Some(match task.error.take().filter(|old| !old.is_empty()) {
+                Some(old) if old.contains(detail) => old,
+                Some(old) if !detail.contains(&old) => format!("{old}。{detail}"),
+                _ => detail.to_owned(),
+            });
+        }
+        let missing_part = task
             .error
             .as_deref()
-            .into_iter()
-            .chain(records.iter().filter_map(|record| record.error.as_deref()))
-            .find(|detail| detail.contains("FILE_PART_MISSING"));
-        let missing_part = part_detail.is_some();
-        if task.error.is_none() && missing_part {
-            task.error = part_detail.map(str::to_owned);
-        }
+            .is_some_and(|e| e.contains("FILE_PART_MISSING"));
         task.status = "error".into();
         let message = if missing_part {
             "Telegram 合并上传文件时缺少分块（FILE_PART_MISSING），请核对目标群后手动重试。详见消息明细"

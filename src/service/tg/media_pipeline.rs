@@ -127,15 +127,6 @@ fn sanitized_name(name: &str) -> String {
     }
 }
 
-// Use the same bounded name for the atomic write and for restart validation.
-// A template can omit the original suffix or end in an episode number.
-fn output_name(name: String, extension: Option<&str>) -> String {
-    match extension {
-        Some(ext) => photo::with_extension(&name, ext),
-        None => bounded_file_name(name),
-    }
-}
-
 // Treat episode numbers, dates and dotted titles as part of the base name.
 // Recognize explicit video containers even if the input uses a different one.
 fn needs_remux_suffix(name: &str) -> bool {
@@ -151,11 +142,24 @@ fn needs_remux_suffix(name: &str) -> bool {
     .any(|valid| suffix.eq_ignore_ascii_case(valid))
 }
 
-fn media_output_name(name: String, extension: Option<&str>, remux: bool) -> String {
-    if let Some(ext) = extension.filter(|_| remux) {
-        return bounded_file_name(format!("{name}.{ext}"));
+// Use the same bounded name for the atomic write and for restart validation.
+// A template can omit the original suffix or end in an episode number.
+fn media_output_name(
+    name: String,
+    extension: Option<&str>,
+    remux: bool,
+    rules: &TgTemplateRules,
+) -> String {
+    match extension {
+        Some(ext) if remux => bounded_file_name(format!("{name}.{ext}")),
+        Some(ext) => photo::with_extension(&name, ext, rules.filename_mode == "template"),
+        // A recognized suffix selects the requested container on remux.
+        None if remux && rules.filename_mode == "template" => match name.rsplit_once('.') {
+            Some((_, ext)) => photo::with_extension(&name, ext, true),
+            None => bounded_file_name(name),
+        },
+        None => bounded_file_name(name),
     }
-    output_name(name, extension)
 }
 
 fn processed_file_path(task_id: i64, record: &TgDownloadRecord, file_name: &str) -> PathBuf {
@@ -220,6 +224,7 @@ pub(super) fn valid_local_copy(
         name,
         extension,
         record.media_type == "video" && task.rules.video_mode == "remux",
+        &task.rules,
     );
     let expected = processed_file_path(task.task_id, record, &name);
     if record.processed_path.as_deref().map(Path::new) != Some(&expected) {
@@ -701,6 +706,17 @@ fn source_cover(task_id: i64, record: &TgDownloadRecord) -> Option<PathBuf> {
         })
 }
 
+fn attachment_failure(id: i32, name: &str, stage: &str, error: Error) -> DeliveryFailure {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name = bounded_file_name(sanitized_name(leaf));
+    DeliveryFailure::preparing(
+        id,
+        pipeline_error(format!(
+            "来源消息 {id} 的文件「{name}」{stage}失败，已停止发送。{error}"
+        )),
+    )
+}
+
 async fn prepare_media(
     task: &TgDownloadTask,
     records: &[TgDownloadRecord],
@@ -721,9 +737,9 @@ async fn prepare_media(
             continue;
         }
         local::check()?;
-        let item = prepare_item(task, records, record)
-            .await
-            .map_err(|err| DeliveryFailure::preparing(record.message_id, err))?;
+        let item = prepare_item(task, records, record).await.map_err(|err| {
+            attachment_failure(record.message_id, &record.original_file_name, "准备", err)
+        })?;
         prepared.push(item);
     }
     Ok(prepared)
@@ -809,7 +825,7 @@ async fn prepare_item(
         }
     }
     let video = video_mode != "original";
-    let file_name = media_output_name(name, extension, video_mode == "remux");
+    let file_name = media_output_name(name, extension, video_mode == "remux", rules);
     let convert = image.is_some();
     let destination = processed_file_path(task.task_id, record, &file_name);
     let checksum_algorithm = checksum_algorithm(rules);
@@ -862,11 +878,7 @@ async fn prepare_item(
         .await
     }
     .await
-    .map_err(|error: Error| {
-        pipeline_error(format!(
-            "消息 {message_id} 的处理副本生成失败，已保留进度: {error}"
-        ))
-    })?;
+    .map_err(|error: Error| pipeline_error(format!("处理副本生成失败，已保留进度。{error}")))?;
     Ok(PreparedMedia {
         message_id: record.message_id,
         processed_path: destination,
@@ -1043,7 +1055,10 @@ async fn preflight(item: &mut PreparedMedia, rules: &TgTemplateRules, bot: bool)
     if rules.publish_mode == "forward" {
         let ext =
             integrity::original_extension(&item.processed_path, &item.file_name, &item.media_type)?;
-        item.file_name = output_name(item.file_name.clone(), ext);
+        item.file_name = match ext {
+            Some(ext) => photo::with_extension(&item.file_name, ext, false),
+            None => bounded_file_name(item.file_name.clone()),
+        };
     }
     integrity::before_send(item).await?;
     let mime = attachment_mime(&item.file_name);
@@ -1057,7 +1072,7 @@ async fn preflight(item: &mut PreparedMedia, rules: &TgTemplateRules, bot: bool)
     } else if item.media_type == "video" && rules.video_send_mode == "video" {
         let info = Video::probe(&item.processed_path).await?;
         integrity::decode_streams(&item.processed_path, true).await?;
-        item.file_name = photo::with_extension(&item.file_name, info.extension);
+        item.file_name = photo::with_extension(&item.file_name, info.extension, false);
         if info.mime == "video/webm"
             || (bot && info.mime != "video/mp4")
             || (rules.video_mode == "compatible" && info.preserve_as_file)
@@ -1263,6 +1278,20 @@ fn media_send_mode<'a>(item: &PreparedMedia, rules: &'a TgTemplateRules) -> &'a 
         "image" => rules.image_send_mode.as_str(),
         _ => "document",
     }
+}
+
+// Stamp the actual request mode only after validating the whole response.
+// Keep the source media type for previews, grouping and restart decisions.
+fn record_upload(
+    record: &mut TgDownloadRecord,
+    item: &PreparedMedia,
+    rules: &TgTemplateRules,
+    id: i32,
+) {
+    record.published_message_ids.push(id);
+    record.file_name.clone_from(&item.file_name);
+    record.sent_as_document = matches!(record.media_type.as_str(), "video" | "image")
+        && media_send_mode(item, rules) == "document";
 }
 
 fn account_upload_item(
@@ -1888,7 +1917,7 @@ async fn publish_primary(
         target
             .preflight(item)
             .await
-            .map_err(|e| DeliveryFailure::preparing(item.message_id, e))?;
+            .map_err(|e| attachment_failure(item.message_id, &item.file_name, "预检", e))?;
     }
     let mut root = batch.iter().find_map(|r| r.publish_root_message_id);
     if matches!(mode, "cover_reply" | "text_reply") {
@@ -1944,10 +1973,9 @@ async fn publish_primary(
             }
             let mut done = sent;
             for cover in &mut covers[sent..] {
-                target
-                    .preflight(cover)
-                    .await
-                    .map_err(|e| DeliveryFailure::preparing(cover.message_id, e))?;
+                target.preflight(cover).await.map_err(|e| {
+                    attachment_failure(cover.message_id, &cover.file_name, "封面预检", e)
+                })?;
             }
             let remaining = &covers[sent..];
             let groups = account_publish::compatible_album_ranges(remaining, |m| {
@@ -1975,7 +2003,7 @@ async fn publish_primary(
                         .iter_mut()
                         .find(|r| r.media_type == "image" && r.message_id == cover.message_id)
                     {
-                        record.published_message_ids.push(receipt);
+                        record_upload(record, cover, rules, receipt);
                         record.cover_image_confirmed = true;
                     } else if let Some(owner) =
                         batch.iter_mut().find(|r| r.message_id == cover.message_id)
@@ -2044,8 +2072,8 @@ async fn publish_primary(
                     record.publish_root_message_id = root;
                 }
             }
-            for ((index, _), id) in chunk.iter().zip(ids) {
-                batch[*index].published_message_ids.push(id);
+            for ((index, item), id) in chunk.iter().zip(ids) {
+                record_upload(&mut batch[*index], item, rules, id);
             }
             journal.confirm_delivery(batch, &sources).await?;
         }
@@ -2326,6 +2354,9 @@ fn record_prepared(
             continue;
         }
         let item = prepared_for(media, record)?;
+        if record.published_message_ids.is_empty() {
+            record.file_name.clone_from(&item.file_name);
+        }
         record.processed_path = Some(item.processed_path.to_string_lossy().into_owned());
         record.processed_size = item.processed_size;
         record.checksum.clone_from(&item.checksum);
@@ -2518,6 +2549,7 @@ mod delivery_tests {
     use std::sync::{Arc, Mutex};
 
     include!("media_pipeline/delivery_cases.rs");
+    include!("media_pipeline/tests/attachments.rs");
     include!("media_pipeline/bot_upload_cases.rs");
     include!("media_pipeline/caption_cases.rs");
 

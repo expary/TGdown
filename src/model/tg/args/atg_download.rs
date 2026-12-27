@@ -309,12 +309,16 @@ pub struct TgDownloadRecord {
     pub original_file_name: String,
     pub local_path: Option<String>,
     pub processed_path: Option<String>,
-    /// Bytes of the final output, including any checksum marker. Source size is independent.
+    /// Bytes of the final output. Source size is independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processed_size: Option<u64>,
     pub checksum: Option<String>,
     pub checksum_algorithm: Option<String>,
     pub published_message_ids: Vec<i32>,
+    /// An image or video was submitted as a document and received a receipt.
+    /// Legacy receipts do not establish which upload mode was used.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sent_as_document: bool,
     /// Actual sends only. Reply roots referenced by other records aren't deliveries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cover_message_ids: Vec<i32>,

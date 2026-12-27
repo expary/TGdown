@@ -28,6 +28,8 @@ struct Disk {
     attempts: Vec<Write>,
     fault: Option<(Write, Fault)>,
     reject_delete: bool,
+    lose_delete_reply: bool,
+    unreadable: bool,
 }
 
 #[derive(Default)]
@@ -52,7 +54,15 @@ impl Store {
 
 impl SnapshotStore for Store {
     async fn load(&self, id: i64) -> Result<DownloadSnapshot> {
-        let saved = self.durable();
+        let disk = self.disk.lock().unwrap();
+        if disk.unreadable {
+            return Err(Error::Message("read failed".into()));
+        }
+        let bytes = disk
+            .durable
+            .as_deref()
+            .ok_or_else(|| Error::not_found("no snapshot"))?;
+        let saved: DownloadSnapshot = serde_json::from_slice(bytes).unwrap();
         assert_eq!(id, saved.task.task_id);
         Ok(saved)
     }
@@ -82,6 +92,9 @@ impl SnapshotStore for Store {
             return Err(Error::Message("delete failed".into()));
         }
         disk.durable = None;
+        if disk.lose_delete_reply {
+            return Err(Error::Message("delete reply lost".into()));
+        }
         Ok(())
     }
 }
@@ -658,4 +671,5 @@ async fn only_successfully_saved_idle_pauses_and_monitor_errors_release_history(
     }
 }
 
+mod control;
 mod template_sync;

@@ -204,6 +204,26 @@ fn missing_part_diagnosis_survives_restart_without_scheduling_a_resend() {
 }
 
 #[test]
+fn missing_part_detail_is_taken_from_the_unfinished_member_only() {
+    let mut task = filter_task();
+    task.status = "error".into();
+    task.rules.publish_mode = "album".into();
+    task.error = Some("FILE_PART_MISSING".into());
+    let mut confirmed = download_record(16, Some(1), "video", vec![501]);
+    confirmed.error = Some("FILE_PART_MISSING 123".into());
+    let mut current = download_record(17, Some(1), "video", vec![]);
+    current.error = Some("相册第 2/2 个文件 FILE_PART_MISSING 962".into());
+    let records = vec![confirmed, current].into();
+    for _ in 0..2 {
+        recovery::restore_status(&mut task, false, &records);
+        let diagnosis = task.error.as_deref().unwrap();
+        assert!(!diagnosis.contains("123"), "{diagnosis}");
+        assert_eq!(diagnosis.matches("962").count(), 1);
+        assert!(diagnosis.contains("核对"));
+    }
+}
+
+#[test]
 fn restored_monitor_blocks_uncertain_sends_and_keeps_confirmed_receipts() {
     for (preview, in_flight, blocked) in [
         (false, false, false),

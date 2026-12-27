@@ -294,7 +294,7 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
             download_positions(task, std::mem::take(&mut plan.downloads)).await?;
         }
         let Some((mut batch, cancel)) = registry::read(id, |s| {
-            (s.running && !s.pause_requested)
+            s.accepting_work()
                 .then(|| (plan.records(&s.records), s.download_cancel.clone()))
         })
         .await?
