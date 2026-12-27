@@ -2,6 +2,7 @@
 import { onBeforeUnmount, reactive, ref, unref, watch } from 'vue'
 import { GetTgAccountList, AddTgAccount, EditTgAccount, DelTgAccount } from '@/api/tgaccount'
 import type { TgAccountType } from '@/api/tgaccount'
+import { accountTitle } from '@/api/tgaccount/names'
 import { useTable } from '@/hooks/web/useTable'
 import { Table, TableColumn } from '@/components/Table'
 import { Search } from '@/components/Search'
@@ -51,7 +52,7 @@ const tableColumns = reactive<TableColumn[]>([
     field: 'name',
     label: '账号名称',
     slots: {
-      default: (data: any) => <span class="font-600">{data.row.name}</span>
+      default: (data: any) => <span class="font-600">{accountTitle(data.row)}</span>
     }
   },
   {

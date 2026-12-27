@@ -53,6 +53,7 @@ pub(super) async fn ready_ids() -> Vec<i64> {
 }
 
 pub(super) async fn schedule_ready() {
+    super::template_sync::refresh_ready().await;
     for id in ready_ids().await {
         schedule_task(id);
     }
@@ -75,6 +76,13 @@ pub(super) async fn run_task_once(task_id: i64, reservation: Reservation) {
         };
         cycle
     };
+    run_admitted(task_id, cycle).await;
+    if super::template_sync::refresh(task_id).await {
+        schedule_task(task_id);
+    }
+}
+
+async fn run_admitted(task_id: i64, cycle: Cycle) {
     let seeding = cycle.seed_monitor_cursor;
     let result = match run_cycle(cycle).await {
         Ok(Outcome::Idle) => return,

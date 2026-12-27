@@ -30,6 +30,9 @@ pub(super) fn pending_forward_download(task: &TgDownloadTask, record: &TgDownloa
 }
 
 pub(super) fn needs_batch(task: &TgDownloadTask, record: &TgDownloadRecord) -> bool {
+    if task.settled(record.message_id) {
+        return false;
+    }
     if pending_forward_download(task, record) {
         return true;
     }

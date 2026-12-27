@@ -35,7 +35,8 @@ import { confirmationSummary, modeLabel, rangeLabel, taskMode } from '../task-mo
 import { BaseButton } from '@/components/Button'
 import { GetTgAccountList } from '@/api/tgaccount'
 import type { TgAccountType } from '@/api/tgaccount'
-import { accountTitle, selectableAccount, selectionPages } from '../selection-pages'
+import { accountTitle } from '@/api/tgaccount/names'
+import { selectableAccount, selectionPages } from '../selection-pages'
 import TgIdentitySelect from '../components/TgIdentitySelect.vue'
 import { useSourceAvatar } from './useSourceAvatar'
 import { GetTgGroups } from '@/api/tglogin'
@@ -258,7 +259,7 @@ const filteredTasks = computed(() => {
     return [
       task.task_id,
       task.account_id,
-      accountName(task.account_id),
+      task.account_name || accountName(task.account_id),
       task.peer_id,
       task.target_chat_id,
       task.chat_type,
@@ -299,7 +300,7 @@ const previewNotice = computed(() => {
   const bot = botAccounts.value.find((row) => row.id === selectedBotId.value)
   const sender = usesAccountSender.value
     ? '账号 ' + (accountNames.value.get(account) || '') + '（' + account + '）'
-    : '机器人 ' + (bot?.name || '') + '（' + (bot?.id || '未选择') + '）'
+    : '机器人 ' + (bot ? accountTitle(bot) : '') + '（' + (bot?.id || '未选择') + '）'
   return (
     '预览短片和截图由' +
     sender +
@@ -397,8 +398,8 @@ const loadTasks = async () => {
       ? accounts.value
           .filter(
             (a) =>
-              a.name?.toLowerCase().includes(keyword) ||
-              a.display_name?.toLowerCase().includes(keyword)
+              accountTitle(a).toLowerCase().includes(keyword) ||
+              a.local_name?.toLowerCase().includes(keyword)
           )
           .map((a) => a.id)
           .join(',')
@@ -746,6 +747,7 @@ const deleteTask = async (task: TgDownloadTask) => {
   }
 }
 const taskStatus = (task: TgDownloadTask) => {
+  if (task.template_update?.blocked) return '模板待处理'
   if (task.status === 'running') {
     if (task.transfer_progress?.phase === 'downloading') return '下载中'
     if (task.transfer_progress?.phase === 'uploading') return '上传中'
@@ -966,7 +968,9 @@ onUnmounted(() => {
     <div v-else class="tg-download__task-list">
       <div v-for="task in pageTasks" :key="task.task_id" class="tg-download__task">
         <div class="tg-download__task-main">
-          <strong>{{ accountName(task.account_id) }} · {{ task.peer_id }}</strong>
+          <strong
+            >{{ task.account_name || accountName(task.account_id) }} · {{ task.peer_id }}</strong
+          >
           <span>{{ modeLabel(task.rules) }}</span>
           <span v-if="task.target_chat_id">目标群 {{ task.target_chat_id }}</span>
           <span v-if="task.deduplicated_count && !isForwardTask(task)"
@@ -980,7 +984,7 @@ onUnmounted(() => {
           <span>{{ task.monitor ? '持续监听' : '仅历史消息' }}</span>
           <ElTag
             :type="
-              task.status === 'error'
+              task.template_update?.blocked || task.status === 'error'
                 ? 'danger'
                 : task.status === 'completed'
                   ? 'success'
@@ -991,6 +995,9 @@ onUnmounted(() => {
           >
             {{ taskStatus(task) }}
           </ElTag>
+          <span v-if="task.template_update" class="tg-download__template-update" role="status">{{
+            task.template_update.message
+          }}</span>
           <span v-if="task.error" class="tg-download__task-error">{{ task.error }}</span>
           <ProgressMeter
             class="tg-download__list-progress"
@@ -1014,7 +1021,7 @@ onUnmounted(() => {
         </div>
         <div class="tg-download__task-actions"
           ><BaseButton
-            v-if="task.status !== 'completed'"
+            v-if="task.status !== 'completed' && !task.template_update?.blocked"
             size="small"
             :loading="taskActionId === task.task_id"
             :disabled="task.status === 'pausing'"
@@ -1245,7 +1252,7 @@ onUnmounted(() => {
               <ElOption
                 v-for="bot in botAccounts"
                 :key="bot.id"
-                :label="bot.name || bot.display_name || bot.id"
+                :label="accountTitle(bot)"
                 :value="bot.id"
               />
             </ElSelect>
@@ -1346,7 +1353,7 @@ onUnmounted(() => {
             v-if="detailTask"
             size="small"
             :type="
-              detailTask.status === 'error'
+              detailTask.template_update?.blocked || detailTask.status === 'error'
                 ? 'danger'
                 : detailTask.status === 'paused'
                   ? 'warning'
@@ -1364,6 +1371,7 @@ onUnmounted(() => {
           <BaseButton
             v-if="
               detailTask &&
+              !detailTask.template_update?.blocked &&
               ['paused', 'error'].includes(detailTask.status) &&
               !detailError &&
               !tasksError &&
@@ -1664,6 +1672,10 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tg-download__template-update {
+  color: var(--el-color-warning) !important;
+  white-space: normal;
 }
 .tg-download__task-error {
   color: var(--el-color-danger) !important;

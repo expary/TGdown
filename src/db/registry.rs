@@ -208,13 +208,17 @@ pub async fn db() -> &'static DatabaseConnection {
     &reg.conns[reg.default_idx]
 }
 
+fn writer(reg: &DbRegistry) -> &DatabaseConnection {
+    &reg.conns[reg.rw.as_ref().map_or(reg.default_idx, |rw| rw.write_idx)]
+}
+
 pub async fn db_write() -> &'static DatabaseConnection {
-    let reg = registry().await;
-    if let Some(rw) = &reg.rw {
-        &reg.conns[rw.write_idx]
-    } else {
-        &reg.conns[reg.default_idx]
-    }
+    writer(registry().await)
+}
+
+/// Optional projections on in-memory data must not open a new connection pool.
+pub(crate) fn connected_writer() -> Option<&'static DatabaseConnection> {
+    DB_REGISTRY.get().map(writer)
 }
 
 pub async fn db_read() -> &'static DatabaseConnection {

@@ -71,6 +71,7 @@ export interface TgTransferProgress {
 
 export interface TgDownloadTask {
   task_id: string
+  account_name?: string | null
   account_id: string
   peer_id: string
   chat_type: string
@@ -79,6 +80,7 @@ export interface TgDownloadTask {
   monitor: boolean
   template_id?: string | null
   template_name?: string | null
+  template_update?: { message: string; blocked: boolean } | null
   rules?: TgTemplateRules | null
   media_types?: string[]
   caption_keywords?: string[]
@@ -308,6 +310,7 @@ type SummaryTask = Pick<
   TgDownloadTask,
   | 'task_id'
   | 'account_id'
+  | 'account_name'
   | 'peer_id'
   | 'template_name'
   | 'created_at'

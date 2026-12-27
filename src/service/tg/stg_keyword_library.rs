@@ -11,7 +11,7 @@ pub async fn list() -> impl IntoResponse {
 }
 
 pub async fn save(VJson(arg): VJson<TgKeywordLibrarySave>) -> impl IntoResponse {
-    ApiResponse::from_result(TgKeywordLibraryModel::save(arg).await)
+    ApiResponse::from_result(super::stg_download::save_library(arg).await)
 }
 
 pub async fn delete(VQuery(arg): VQuery<TgKeywordLibraryId>) -> impl IntoResponse {

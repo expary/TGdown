@@ -86,6 +86,7 @@ function harness(overrides = {}, query = {}) {
         onDeactivated: (cb) => deactivated.push(cb),
         onUnmounted: (cb) => unmounted.push(cb)
       }
+    if (id === '@/api/tgaccount/names') return loadModule('../../api/tgaccount/names.ts')
     if (id === '../selection-pages') return loadModule('selection-pages.ts')
     if (id === './useSourceAvatar') return loadModule('Download/useSourceAvatar.ts',{vue:imports('vue'),'@/api/tglogin':api})
     if (id === '../task-mode') return taskMode

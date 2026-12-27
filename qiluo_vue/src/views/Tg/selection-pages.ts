@@ -6,10 +6,6 @@ export const selectableAccount = (row: TgAccountType, kind: AccountType) =>
   (row.status == null || row.status === '0') &&
   (kind === 'bot' || row.session_path == null || !!row.session_path.trim())
 
-export const accountTitle = (row: TgAccountType) =>
-  row.display_name?.trim() ||
-  (row.name && !/^新TG账号\s*\d+$/.test(row.name) ? row.name : 'TG 账号 · ' + row.id.slice(-6))
-
 // Account and bot-chat endpoints expose bounded pages. Count every fetched row
 // before filtering out private chats and ignore pages from a superseded dialog.
 export async function selectionPages<T>(

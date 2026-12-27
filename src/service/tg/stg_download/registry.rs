@@ -2,7 +2,8 @@
 
 use super::resources;
 use crate::common::error::{Error, Result};
-use crate::model::tg::args::atg_download::TgDownloadTask;
+use crate::model::tg::args::atg_download::{TgDeliveryWindow, TgDownloadTask, TgTemplateUpdate};
+use crate::model::tg::args::atg_download_template::TgDownloadTemplate;
 use crate::model::tg::download_persistence::{DownloadSnapshot, HistoryScan};
 use crate::model::tg::record_history::RecordHistory;
 use crate::service::tg::receipts;
@@ -21,20 +22,42 @@ pub(super) struct ReceiptCounts {
 }
 
 impl ReceiptCounts {
-    pub(super) fn read(records: &RecordHistory, cover_reply: bool) -> Self {
+    pub(super) fn read(records: &RecordHistory, task: &TgDownloadTask) -> Self {
+        Self::by_window(
+            records,
+            &TgDeliveryWindow::new(&task.rules, i32::MAX),
+            &task.template_history,
+        )
+    }
+
+    pub(super) fn by_window(
+        records: &RecordHistory,
+        current: &TgDeliveryWindow,
+        history: &[TgDeliveryWindow],
+    ) -> Self {
         let mut counts = Self::default();
         let mut primary = std::collections::HashSet::new();
         let mut previews = std::collections::HashSet::new();
         for record in records.iter() {
+            let past = TgDeliveryWindow::find(history, record.message_id);
+            let policy = past.unwrap_or(current);
             let video = record.media_type == "video";
-            if video {
+            if video && past.is_none_or(|old| old.preview_enabled) {
                 counts.videos += 1;
                 counts.previews += usize::from(
                     receipts::preview_confirmed(record)
-                        && previews.insert(record.preview_root_message_id),
+                        && previews.insert((
+                            policy
+                                .preview_target_chat_id
+                                .as_deref()
+                                .and_then(|v| v.trim().parse::<i64>().ok()),
+                            record.preview_root_message_id,
+                        )),
                 );
             }
-            if receipts::associated(record, cover_reply) {
+            if past.is_some_and(|old| old.publish_mode == "none")
+                || receipts::associated(record, policy.publish_mode == "cover_reply")
+            {
                 // A historical association with the album root is not a photo receipt.
                 counts.excluded += 1;
             } else if receipts::confirmed(&record.published_message_ids)
@@ -89,6 +112,8 @@ type RetiredHistory = (
 pub(super) struct DownloadTaskState {
     // A durable terminal or idle stopped task has no writable records until reloaded.
     pub(super) archived: Option<super::archive::Summary>,
+    pub(super) pending_template: Option<Arc<TgDownloadTemplate>>,
+    pub(super) template_error: Option<String>,
     pub(super) record_version: RecordVersion,
     pub(super) created_instant: Option<chrono::DateTime<chrono::FixedOffset>>,
     pub(super) resources: Arc<resources::ResourceCache>,
@@ -109,6 +134,8 @@ pub(super) struct DownloadTaskState {
     pub(super) last_scanned_message_id: Option<i32>,
     pub(super) pending_scan_through: Option<i32>,
     pub(super) history_scan: Option<HistoryScan>,
+    // Older releases could leave an interrupted batch without a frozen range.
+    pub(super) legacy_batch: bool,
 }
 
 impl DownloadTaskState {
@@ -134,12 +161,24 @@ impl DownloadTaskState {
         } = snapshot;
         let mut record_positions = HashMap::with_capacity(records.len());
         let mut next_record_id = 1;
+        let mut legacy_batch = false;
+        let check_legacy = history_scan.is_none()
+            && pending_scan_through.is_none()
+            && !matches!(task.status.as_str(), "completed" | "monitoring");
         for (position, record) in records.iter().enumerate() {
+            if check_legacy && !legacy_batch {
+                legacy_batch = record.publish_in_progress
+                    || super::records::transfer_pending(record)
+                    || record.message_id > last_scanned_message_id.unwrap_or(0);
+            }
             record_positions.insert(record.message_id, position);
             next_record_id = next_record_id.max(record.record_id.saturating_add(1));
         }
         Self {
             archived: None,
+            legacy_batch,
+            pending_template: None,
+            template_error: None,
             resources: Arc::default(),
             write_lock: Arc::default(),
             download_cancel: Default::default(),
@@ -159,8 +198,51 @@ impl DownloadTaskState {
         }
     }
 
+    pub(super) fn queue_template(&mut self, template: &Arc<TgDownloadTemplate>) -> bool {
+        if self.task.template_id != Some(template.id)
+            || (self.pending_template.is_none()
+                && self.template_error.is_none()
+                && super::template_sync::matches(&self.task, template))
+        {
+            return false;
+        }
+        self.pending_template = Some(template.clone());
+        self.template_error = None;
+        true
+    }
+
+    pub(super) fn template_update(&self) -> Option<TgTemplateUpdate> {
+        if let Some(error) = &self.template_error {
+            return Some(TgTemplateUpdate {
+                blocked: true,
+                message: error.clone(),
+            });
+        }
+        self.pending_template.as_ref().map(|_| TgTemplateUpdate {
+            blocked: false,
+            message: if self.running || self.batch_in_progress() {
+                "模板已更新，当前批次结束后自动切换".to_owned()
+            } else {
+                "正在同步模板".to_owned()
+            },
+        })
+    }
+
+    pub(super) fn summary_status(&self) -> &str {
+        if self.template_error.is_some() {
+            "error"
+        } else {
+            &self.task.status
+        }
+    }
+
+    pub(super) fn batch_in_progress(&self) -> bool {
+        self.legacy_batch || self.pending_scan_through.is_some() || self.history_scan.is_some()
+    }
+
     pub(super) fn task_view(&self) -> TgDownloadTask {
         TgDownloadTask {
+            template_update: self.template_update(),
             record_version: Some(self.record_version.token.to_string()),
             ..self.task.clone()
         }
@@ -231,6 +313,20 @@ pub(super) async fn update<T>(
 ) -> Result<T> {
     let mut tasks = TASKS.lock().await;
     change(tasks.get_mut(&id).ok_or_else(missing_task)?)
+}
+
+/// Publish one shared revision to all subscribers before admitting new cycles.
+/// A task writer may still be committing the previous revision. It may only
+/// remove the pending pointer it actually consumed.
+pub(super) async fn queue_template(template: Arc<TgDownloadTemplate>) -> Vec<i64> {
+    let mut tasks = TASKS.lock().await;
+    let mut ids = Vec::new();
+    for state in tasks.values_mut() {
+        if state.queue_template(&template) {
+            ids.push(state.task.task_id);
+        }
+    }
+    ids
 }
 
 pub(super) async fn register(state: DownloadTaskState) -> Result<()> {

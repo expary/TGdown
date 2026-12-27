@@ -302,7 +302,7 @@ const saveTemplate = async () => {
         ElMessage.warning('已保存提交时的模板。你又修改了内容，请再次保存。')
       } else {
         dialogVisible.value = false
-        ElMessage.success('模板已保存')
+        ElMessage.success(form.id ? '模板已保存，关联任务将自动同步' : '模板已保存')
       }
     }
     await loadTemplates()
@@ -412,6 +412,9 @@ onMounted(() => {
         :title="libraryWarning"
         description="请在筛选设置中更换屏蔽词库，或明确清空关联后再保存。"
       />
+      <p v-if="form.id" class="tg-template__hint">
+        保存后，关联任务自动更新。正在处理的批次结束后切换，已暂停的任务保持暂停。
+      </p>
       <div class="tg-template__identity">
         <ElInput v-model="form.name" maxlength="80" show-word-limit placeholder="模板名称" />
         <ElInput v-model="form.remark" maxlength="255" placeholder="用途说明（选填）" />
@@ -440,12 +443,12 @@ onMounted(() => {
               >历史处理完即结束，后续新消息不会自动下载或转发。</template
             >
             <template v-else-if="rules.download_mode === 'monitor'"
-              >从任务首次启动时的最新消息开始监听，跳过此前已有的消息。</template
+              >新任务从首次启动时的最新消息开始监听，跳过此前已有的消息。</template
             >
-            <template v-else
-              >先按下方范围处理历史，再持续检查新消息。新任务不会继承旧任务的发布回执。</template
+            <template v-else>新任务先按下方范围处理历史，再持续检查新消息。</template>
+            <template v-if="form.id && rules.download_mode !== 'history'"
+              >已完成的关联任务会从上次扫描位置继续，已处理的消息不会重发。</template
             >
-            模板修改仅对新任务生效。
           </p>
           <template v-if="rules.download_mode !== 'monitor'">
             <div class="tg-template__field">

@@ -14,13 +14,18 @@ struct Mode {
 #[derive(Serialize)]
 struct Card {
     task_id: String,
-    account_id: String,
+    #[serde(with = "crate::common::ser::i64_to_string")]
+    account_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_name: Option<String>,
     peer_id: String,
     chat_type: String,
     limit: u16,
     order: String,
     monitor: bool,
     template_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    template_update: Option<TgTemplateUpdate>,
     rules: Mode,
     target_chat_id: Option<String>,
     status: String,
@@ -46,13 +51,15 @@ impl Card {
         (
             Self {
                 task_id: t.task_id.to_string(),
-                account_id: t.account_id.to_string(),
+                account_id: t.account_id,
+                account_name: None,
                 peer_id: t.peer_id.to_string(),
                 chat_type: t.chat_type.clone(),
                 limit: t.limit,
                 order: t.order.clone(),
                 monitor: t.monitor,
                 template_name: t.template_name.clone(),
+                template_update: s.template_update(),
                 target_chat_id: t.target_chat_id.clone(),
                 rules: Mode {
                     publish_mode: t.rules.publish_mode.clone(),
@@ -141,13 +148,27 @@ pub(in crate::service::tg::stg_download) async fn download_page(
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    let accounts: HashSet<i64> = query
+    let mut accounts: HashSet<i64> = query
         .account_ids
         .as_deref()
         .unwrap_or_default()
         .split(',')
         .filter_map(|s| s.parse().ok())
         .collect();
+    let searched = if keyword.is_empty() {
+        None
+    } else {
+        let ids =
+            registry::read_all(|tasks| tasks.values().map(|s| s.task.account_id).collect()).await;
+        let names = account_names(ids).await;
+        accounts.extend(
+            names
+                .iter()
+                .filter(|(_, name)| name.to_lowercase().contains(&keyword))
+                .map(|(id, _)| *id),
+        );
+        Some(names)
+    };
     let (total, page, rows, selected) = registry::read_all(|tasks| {
         let mut matched = tasks
             .values()
@@ -169,10 +190,28 @@ pub(in crate::service::tg::stg_download) async fn download_page(
         (total, page, rows, selected)
     })
     .await;
-    DownloadPage {
+    let mut result = DownloadPage {
         total,
         page,
         list: rows.into_iter().map(Card::finish).collect(),
         selected: selected.map(Card::finish),
+    };
+    let names = match searched {
+        Some(names) => names,
+        None => {
+            account_names(
+                result
+                    .list
+                    .iter()
+                    .chain(&result.selected)
+                    .map(|r| r.account_id)
+                    .collect(),
+            )
+            .await
+        }
+    };
+    for row in result.list.iter_mut().chain(&mut result.selected) {
+        row.account_name = names.get(&row.account_id).cloned();
     }
+    result
 }

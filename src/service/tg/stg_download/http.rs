@@ -23,7 +23,7 @@ pub async fn download(VJson(arg): VJson<TgMediaDownload>) -> impl IntoResponse {
 }
 
 pub async fn create_task(VJson(arg): VJson<TgDownloadTaskCreate>) -> impl IntoResponse {
-    ApiResponse::from_result(commands::create(arg).await)
+    ApiResponse::from_result(queries::with_name(commands::create(arg).await).await)
 }
 
 pub async fn delete_task(VQuery(arg): VQuery<TgDownloadTaskId>) -> impl IntoResponse {
@@ -31,11 +31,11 @@ pub async fn delete_task(VQuery(arg): VQuery<TgDownloadTaskId>) -> impl IntoResp
 }
 
 pub async fn pause_task(VJson(arg): VJson<TgDownloadTaskId>) -> impl IntoResponse {
-    ApiResponse::from_result(commands::pause(arg.task_id).await)
+    ApiResponse::from_result(queries::with_name(commands::pause(arg.task_id).await).await)
 }
 
 pub async fn resume_task(VJson(arg): VJson<TgDownloadTaskId>) -> impl IntoResponse {
-    ApiResponse::from_result(commands::resume(arg.task_id).await)
+    ApiResponse::from_result(queries::with_name(commands::resume(arg.task_id).await).await)
 }
 
 pub async fn task_list(VQuery(query): VQuery<TgTaskListQuery>) -> impl IntoResponse {

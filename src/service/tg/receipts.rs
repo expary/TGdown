@@ -27,17 +27,26 @@ pub(super) fn preview_confirmed(r: &Record) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) struct Scope {
-    separate: bool,
+    // None is the primary chat. A template may change the preview chat.
+    preview_chat: Option<i64>,
     cover_reply: bool,
 }
 
 impl Scope {
     pub(super) fn new(rules: &TgTemplateRules, primary: Option<&str>) -> Self {
+        Self::from_chats(
+            primary,
+            rules.preview_target_chat_id.as_deref(),
+            &rules.publish_mode,
+        )
+    }
+
+    fn from_chats(primary: Option<&str>, preview: Option<&str>, mode: &str) -> Self {
         let chat = |s: Option<&str>| s.and_then(|id| id.trim().parse::<i64>().ok());
-        let main = chat(primary);
+        let (main, preview) = (chat(primary), chat(preview));
         Self {
-            separate: main.is_none() || main != chat(rules.preview_target_chat_id.as_deref()),
-            cover_reply: rules.publish_mode == "cover_reply",
+            preview_chat: (main.is_none() || main != preview).then_some(preview.unwrap_or(0)),
+            cover_reply: mode == "cover_reply",
         }
     }
 
@@ -46,20 +55,19 @@ impl Scope {
     }
 }
 
-// A single task has at most two destinations. Never compare message numbers
-// across unrelated chats or count a shared reply root as an additional send.
-type Key = (bool, i32);
+// A message number is unique only in its destination chat.
+type Key = (Option<i64>, i32);
 fn keys(r: &Record, scope: Scope) -> impl Iterator<Item = Key> + '_ {
     r.published_message_ids
         .iter()
         .filter(move |_| !associated(r, scope.cover_reply))
         .chain(&r.cover_message_ids)
-        .map(|&id| (false, id))
+        .map(|&id| (None, id))
         .chain(
             r.preview_root_message_id
                 .iter()
                 .chain(&r.preview_frame_message_ids)
-                .map(move |&id| (scope.separate, id)),
+                .map(move |&id| (scope.preview_chat, id)),
         )
 }
 
@@ -93,9 +101,20 @@ impl Index {
         records: impl IntoIterator<Item = &'a Record>,
     ) -> Result<Self> {
         let mut index = Self::default();
-        let scope = Scope::for_task(task);
+        let current = Scope::for_task(task);
         for r in records {
-            check_record(r, task.rules.preview_enabled)?;
+            let (scope, preview) = match task.delivery_window(r.message_id) {
+                Some(window) => (
+                    Scope::from_chats(
+                        task.target_chat_id.as_deref(),
+                        window.preview_target_chat_id.as_deref(),
+                        &window.publish_mode,
+                    ),
+                    window.preview_enabled,
+                ),
+                None => (current, task.rules.preview_enabled),
+            };
+            check_record(r, preview)?;
             for key in keys(r, scope) {
                 if key.1 <= 0 || index.0.insert(key, r.message_id).is_some() {
                     return Err(conflict(r.message_id));
@@ -134,10 +153,14 @@ pub(super) fn check_new(
     preview: bool,
     destinations: Scope,
 ) -> Result<()> {
-    let scope = preview && destinations.separate;
+    let scope = if preview {
+        destinations.preview_chat
+    } else {
+        None
+    };
     if !confirmed(ids)
         || batch.iter().any(|r| {
-            (!scope
+            (scope.is_none()
                 && r.publish_root_message_id
                     .is_some_and(|root| ids.contains(&root)))
                 || keys(r, destinations).any(|(other, id)| scope == other && ids.contains(&id))

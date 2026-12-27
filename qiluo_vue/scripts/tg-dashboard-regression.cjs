@@ -33,7 +33,7 @@ function mount(live = false, view = 'analysis') {
     GetTgTaskSummary: async () => response([]),
     GetTgDownloadTemplates: async () => response([])
   }
-  const tg = loadModule('api/dashboard/tg', { '@/api/tgaccount': api, '@/api/tgdownload': api })
+  const tg = loadModule('api/dashboard/tg', { '@/api/tgaccount': api, '@/api/tgaccount/names': loadModule('api/tgaccount/names', {}), '@/api/tgdownload': api })
   const hooks = {}
   const document = new EventTarget()
   document.hidden = false

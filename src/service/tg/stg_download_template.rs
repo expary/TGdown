@@ -14,7 +14,7 @@ pub async fn save(VJson(arg): VJson<TgDownloadTemplateSave>) -> impl IntoRespons
     if let Err(error) = arg.validate() {
         return ApiResponse::bad_request(format!("参数校验失败: {error}"));
     }
-    ApiResponse::from_result(TgDownloadTemplateModel::save(arg).await)
+    ApiResponse::from_result(super::stg_download::save_template(arg).await)
 }
 
 pub async fn delete(VQuery(arg): VQuery<TgDownloadTemplateId>) -> impl IntoResponse {

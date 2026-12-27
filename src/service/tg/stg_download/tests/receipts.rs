@@ -16,14 +16,14 @@ fn task_list_counts_confirmed_forwarded_records_once() {
     ]
     .into();
     let local = serde_json::to_value(queries::listed_task(task.clone(), || {
-        registry::ReceiptCounts::read(&records, false)
+        registry::ReceiptCounts::read(&records, &task)
     }))
     .unwrap();
     assert_eq!(local["downloaded_count"], 3);
     assert!(local.get("forwarded_count").is_none());
     task.rules.publish_mode = "forward".into();
-    let forward = serde_json::to_value(queries::listed_task(task, || {
-        registry::ReceiptCounts::read(&records, false)
+    let forward = serde_json::to_value(queries::listed_task(task.clone(), || {
+        registry::ReceiptCounts::read(&records, &task)
     }))
     .unwrap();
     assert_eq!(forward["forwarded_count"], 1);
@@ -220,7 +220,7 @@ fn contradictory_receipts_stop_recovery_resume_and_cursor_commit() {
                 &state.records[0]
             ));
             assert_eq!(
-                registry::ReceiptCounts::read(&state.records, false).confirmed,
+                registry::ReceiptCounts::read(&state.records, &state.task).confirmed,
                 0
             );
             let snapshot = state.snapshot();

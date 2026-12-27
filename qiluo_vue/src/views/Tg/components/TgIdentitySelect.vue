@@ -31,7 +31,7 @@ function lookup(key: string, id: string, group?: TgChatItem) {
 import { computed, onBeforeUnmount, ref, shallowReactive, watch } from 'vue'
 import type { ObjectDirective } from 'vue'
 import { ElAvatar, ElOption, ElSelect } from 'element-plus'
-import { accountTitle } from '../selection-pages'
+import { accountTitle } from '@/api/tgaccount/names'
 
 const props = defineProps<{
   modelValue?: string | null

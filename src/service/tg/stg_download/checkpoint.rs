@@ -11,6 +11,7 @@ use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersist
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Write {
     Create,
+    Template,
     Control,
     Freeze,
     Progress,
@@ -68,7 +69,14 @@ impl<S: SnapshotStore> Checkpoints<S> {
     pub(super) async fn control(&self, id: i64, pause: bool) -> Result<TgDownloadTask> {
         let writer = lock_task(id).await?;
         let archived = writer
-            .update(|s| Ok(s.archived.map(|a| (a, s.task_view()))))
+            .update(|s| {
+                if !pause {
+                    if let Some(reason) = &s.template_error {
+                        return Err(Error::bad_request(reason.clone()));
+                    }
+                }
+                Ok(s.archived.map(|a| (a, s.task_view())))
+            })
             .await?;
         if let Some((summary, task)) = archived {
             if pause && task.status == "paused" {
@@ -238,6 +246,8 @@ impl<S: SnapshotStore> Checkpoints<S> {
         saved
     }
 }
+
+mod template;
 
 #[cfg(test)]
 mod tests;

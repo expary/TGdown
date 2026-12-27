@@ -68,7 +68,7 @@ pub(super) fn summarize(snapshot: &DownloadSnapshot) -> Option<Summary> {
     }
     Some(Summary {
         record_count: snapshot.records.len(),
-        receipts: ReceiptCounts::read(&snapshot.records, task.rules.publish_mode == "cover_reply"),
+        receipts: ReceiptCounts::read(&snapshot.records, task),
         fingerprint: snapshot.fingerprint().ok()?,
     })
 }

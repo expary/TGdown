@@ -1,4 +1,5 @@
 import type { TgAccountType } from '@/api/tgaccount'
+import { accountTitle } from '@/api/tgaccount/names'
 import type { TgChatItem } from '@/api/tglogin'
 import { GetTgProfile } from '@/api/tglogin'
 import type { TgBotChatType } from '@/api/tgbotchat'
@@ -31,12 +32,11 @@ export function peerIdentity(peer: Peer, details?: Details) {
     }
   }
   const bot = peer.account_type === 'bot'
-  const alias = /^新TG账号\s*\d+$/.test(peer.name) ? '' : peer.name
   const handle = details?.username ? '@' + details.username.replace(/^@/, '') : ''
-  const name = details?.name || peer.display_name || alias || '账号 ' + peer.id.slice(-4)
+  const name = accountTitle(peer, details?.name)
   return {
     name,
-    alias: [handle, alias]
+    alias: [handle, bot ? details?.name : undefined]
       .filter((item, i, all) => item && item !== name && all.indexOf(item) === i)
       .join(' · '),
     avatar: details?.avatar,

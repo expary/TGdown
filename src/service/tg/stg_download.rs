@@ -16,6 +16,8 @@ mod runner;
 mod scanning;
 mod source;
 mod state;
+mod template_sync;
+pub(super) use template_sync::{save_library, save_template};
 mod video_cover;
 
 pub use http::{

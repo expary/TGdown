@@ -19,6 +19,25 @@ pub(super) use download_page::download_page;
 
 const PAGE_SIZE: usize = 5;
 
+// Load names only after the registry guard is released. Account metadata is
+// optional: a failed lookup must not turn a successful command into a retry.
+async fn account_names(ids: Vec<i64>) -> HashMap<i64, String> {
+    crate::model::tg::model::mtg_account::TgAccountModel::task_names(ids)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!("账号显示名读取失败: {error}");
+            HashMap::new()
+        })
+}
+
+pub(super) async fn with_name(result: Result<TgDownloadTask>) -> Result<TgDownloadTask> {
+    let mut task = result?;
+    task.account_name = account_names(vec![task.account_id])
+        .await
+        .remove(&task.account_id);
+    Ok(task)
+}
+
 pub(super) async fn resource_overview(
     arg: resources::ResourceQuery,
 ) -> Result<resources::GroupOverview> {
@@ -29,7 +48,8 @@ pub(super) async fn resource_overview(
 }
 
 struct Receipts {
-    cover_reply: bool,
+    current: TgDeliveryWindow,
+    history: Vec<TgDeliveryWindow>,
     records: Arc<RecordHistory>,
     counts: Arc<OnceLock<ReceiptCounts>>,
 }
@@ -38,7 +58,8 @@ impl Receipts {
     fn capture(state: &DownloadTaskState) -> Self {
         Self {
             records: state.records.clone(),
-            cover_reply: state.task.rules.publish_mode == "cover_reply",
+            current: TgDeliveryWindow::new(&state.task.rules, i32::MAX),
+            history: state.task.template_history.clone(),
             counts: state.record_version.counts.clone(),
         }
     }
@@ -46,7 +67,7 @@ impl Receipts {
     fn read(&self) -> ReceiptCounts {
         *self
             .counts
-            .get_or_init(|| ReceiptCounts::read(&self.records, self.cover_reply))
+            .get_or_init(|| ReceiptCounts::by_window(&self.records, &self.current, &self.history))
     }
 }
 
@@ -64,7 +85,10 @@ pub(super) fn listed_task(
 #[derive(Serialize)]
 struct SummaryRow {
     task_id: String,
-    account_id: String,
+    #[serde(with = "crate::common::ser::i64_to_string")]
+    account_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_name: Option<String>,
     peer_id: String,
     status: String,
     created_at: String,
@@ -95,7 +119,8 @@ impl SummaryRow {
         let rules = &task.rules;
         Self {
             task_id: task.task_id.to_string(),
-            account_id: task.account_id.to_string(),
+            account_id: task.account_id,
+            account_name: None,
             peer_id: task.peer_id.to_string(),
             status: task.status.clone(),
             created_at: task.created_at.clone(),
@@ -172,7 +197,7 @@ impl Selection {
         let mut counts = HashMap::<&str, usize>::new();
         let mut selected = Vec::new();
         for state in tasks.values() {
-            let status = state.task.status.as_str();
+            let status = state.summary_status();
             *counts.entry(status).or_default() += 1;
             if query.view == TaskView::Workplace || status != "completed" {
                 selected.push(state);
@@ -199,7 +224,10 @@ impl Selection {
             .map(|s| {
                 (
                     s.task.task_id,
-                    SummaryRow::new(&s.task),
+                    SummaryRow {
+                        status: s.summary_status().to_owned(),
+                        ..SummaryRow::new(&s.task)
+                    },
                     Receipts::capture(s),
                 )
             })
@@ -252,12 +280,20 @@ pub(super) async fn detail(task_id: i64) -> Result<TgDownloadTaskDetail> {
     task.transfer_progress = (task.status == "running")
         .then(|| transfer::progress(task_id))
         .flatten();
-    Ok(TgDownloadTaskDetail { task, records })
+    Ok(TgDownloadTaskDetail {
+        task: with_name(Ok(task)).await?,
+        records,
+    })
 }
 
 pub(super) async fn summary(query: TgTaskListQuery) -> Summary {
     let selection = registry::read_all(|tasks| Selection::capture(tasks, query)).await;
-    selection.finish()
+    let mut summary = selection.finish();
+    let names = account_names(summary.list.iter().map(|r| r.account_id).collect()).await;
+    for row in &mut summary.list {
+        row.account_name = names.get(&row.account_id).cloned();
+    }
+    summary
 }
 
 pub(super) async fn list_tasks() -> TgDownloadTaskList {
@@ -270,9 +306,11 @@ pub(super) async fn list_tasks() -> TgDownloadTaskList {
             .collect::<Vec<_>>()
     })
     .await;
+    let names = account_names(snapshots.iter().map(|(t, _)| t.account_id).collect()).await;
     let list = snapshots
         .into_iter()
         .map(|(mut task, receipts)| {
+            task.account_name = names.get(&task.account_id).cloned();
             if task.status == "running" {
                 task.transfer_progress = transfer::progress(task.task_id);
             }

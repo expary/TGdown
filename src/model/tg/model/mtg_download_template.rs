@@ -162,20 +162,40 @@ impl TgDownloadTemplateModel {
     }
 
     pub async fn confirmed(id: i64, revision: Option<&str>) -> Result<TgDownloadTemplate> {
-        Self::ensure_table().await?;
-        let db = DB_WRITE().await;
-        TgKeywordLibraryModel::ensure_table_on(db).await?;
-        Self::confirmed_on(db, id, revision).await
+        Self::confirmed_on(Self::ensure_bindings().await?, id, revision).await
     }
     async fn confirmed_on(
         db: &DatabaseConnection,
         id: i64,
         revision: Option<&str>,
     ) -> Result<TgDownloadTemplate> {
-        let model = tg_download_template::Entity::find_by_id(id)
-            .one(db)
+        let template = Self::current_on(db, id)
             .await?
             .ok_or_else(|| Error::not_found("任务模板不存在，请重新选择"))?;
+        if revision != Some(template.revision.as_str()) {
+            return Err(Error::conflict(
+                "模板版本缺失或已变更，任务未创建。请重新查看模板用途、目标、清理设置和词库后确认",
+            ));
+        }
+        Ok(template)
+    }
+
+    /// For reconciling existing bindings at startup. A deleted template leaves
+    /// the last applied task snapshot intact. Creation still requires confirmed().
+    pub(crate) async fn ensure_bindings() -> Result<&'static DatabaseConnection> {
+        Self::ensure_table().await?;
+        let db = DB_WRITE().await;
+        TgKeywordLibraryModel::ensure_table_on(db).await?;
+        Ok(db)
+    }
+
+    pub(crate) async fn current_on(
+        db: &DatabaseConnection,
+        id: i64,
+    ) -> Result<Option<TgDownloadTemplate>> {
+        let Some(model) = tg_download_template::Entity::find_by_id(id).one(db).await? else {
+            return Ok(None);
+        };
         let mut template = Self::to_dto(model)?;
         let keywords = match template.rules.keyword_library_id {
             Some(id) => TgKeywordLibraryModel::read_on(db, id, false)
@@ -184,21 +204,20 @@ impl TgDownloadTemplateModel {
             None => Vec::new(),
         };
         Self::stamp(&mut template, &keywords)?;
-        if revision != Some(template.revision.as_str()) {
-            return Err(Error::conflict(
-                "模板版本缺失或已变更，任务未创建。请重新查看模板用途、目标、清理设置和词库后确认",
-            ));
-        }
         template
             .rules
             .validate_rules()
             .map_err(Error::bad_request)?;
+        Ok(Some(Self::effective(template, keywords)))
+    }
+
+    fn effective(mut template: TgDownloadTemplate, keywords: Vec<String>) -> TgDownloadTemplate {
         for keyword in keywords {
             if !template.rules.exclude_keywords.contains(&keyword) {
                 template.rules.exclude_keywords.push(keyword);
             }
         }
-        Ok(template)
+        template
     }
 
     pub async fn get_model(id: i64) -> Result<Option<tg_download_template::Model>> {
@@ -207,18 +226,32 @@ impl TgDownloadTemplateModel {
         Ok(tg_download_template::Entity::find_by_id(id).one(db).await?)
     }
 
-    pub async fn save(arg: TgDownloadTemplateSave) -> Result<TgDownloadTemplate> {
+    /// Return both the editable DTO and the task rules from the same transaction.
+    pub async fn save(
+        arg: TgDownloadTemplateSave,
+    ) -> Result<(TgDownloadTemplate, TgDownloadTemplate)> {
         Self::ensure_table().await?;
         let db = DB_WRITE().await;
         if arg.rules.keyword_library_id.is_some() {
             TgKeywordLibraryModel::ensure_table_on(db).await?;
         }
-        Self::save_on(db, arg).await
+        Self::save_with_rules_on(db, arg).await
     }
+
+    #[cfg(test)]
     async fn save_on(
         db: &DatabaseConnection,
         arg: TgDownloadTemplateSave,
     ) -> Result<TgDownloadTemplate> {
+        Self::save_with_rules_on(db, arg)
+            .await
+            .map(|(editable, _)| editable)
+    }
+
+    async fn save_with_rules_on(
+        db: &DatabaseConnection,
+        arg: TgDownloadTemplateSave,
+    ) -> Result<(TgDownloadTemplate, TgDownloadTemplate)> {
         arg.validate()
             .map_err(|error| Error::bad_request(format!("模板校验失败: {error}")))?;
         if !matches!(arg.order.as_str(), "asc" | "desc") {
@@ -298,7 +331,8 @@ impl TgDownloadTemplateModel {
         let mut template = Self::to_dto(model)?;
         Self::stamp(&mut template, &keywords)?;
         tx.commit().await?;
-        Ok(template)
+        let effective = Self::effective(template.clone(), keywords);
+        Ok((template, effective))
     }
 
     pub async fn delete(id: i64) -> Result<()> {

@@ -38,7 +38,9 @@ const rows = computed(() =>
     const progress = taskProgress(task, props.unavailable)
     const { done, skipped, total } = progress
     const path = [task.peer_id, task.destination].filter(Boolean).join(' → ')
-    const source = [props.accountName(task.account_id), path].filter(Boolean).join(' · ')
+    const source = [task.account_name || props.accountName(task.account_id), path]
+      .filter(Boolean)
+      .join(' · ')
     const title = task.template_name || t('analysis.task') + ' ' + task.task_id
     const created = dashboardDate(task.created_at, t('workplace.unknownZone'))
     const description = [

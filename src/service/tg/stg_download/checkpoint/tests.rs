@@ -657,3 +657,5 @@ async fn only_successfully_saved_idle_pauses_and_monitor_errors_release_history(
         remove(id).await;
     }
 }
+
+mod template_sync;

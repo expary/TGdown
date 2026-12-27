@@ -106,7 +106,8 @@ pub(crate) async fn ensure_schema_on(db: &DatabaseConnection) -> Result<()> {
     ] {
         ensure_mysql_datetime_columns(db, table).await?;
     }
-    bot_chats::upgrade(db).await
+    bot_chats::upgrade(db).await?;
+    super::model::mtg_account::TgAccountModel::remove_legacy_names(db).await
 }
 
 pub(crate) fn datetime_schema_sql(backend: DbBackend, sql: &str) -> String {

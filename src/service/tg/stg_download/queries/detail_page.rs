@@ -75,7 +75,7 @@ pub(in crate::service::tg::stg_download) fn detail_page(
                 .is_none_or(|id| r.message_id == id || r.reply_to_message_id == Some(id))
     };
     let mut delivery = Delivery {
-        receipts: ReceiptCounts::read(&history, task.rules.publish_mode == "cover_reply"),
+        receipts: ReceiptCounts::read(&history, &task),
         failed: 0,
         uncertain: 0,
         upload: Upload::default(),

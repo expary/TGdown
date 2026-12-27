@@ -51,7 +51,8 @@ pub(super) fn restore_status(
     let sending = task.rules.publish_mode != "none" || task.rules.preview_enabled;
     let pending = records.iter().any(|record| {
         record.publish_in_progress
-            || (matches!(record.status.as_str(), "downloaded" | "skipped")
+            || (!task.settled(record.message_id)
+                && matches!(record.status.as_str(), "downloaded" | "skipped")
                 && (needs_primary(record, &task.rules) || needs_preview(record, &task.rules)))
     });
     if sending && (interrupted || pending) {
@@ -116,7 +117,9 @@ pub(super) fn normalize_snapshot(snapshot: DownloadSnapshot) -> DownloadSnapshot
     }
     task.rules.upload_mode = task.upload_mode.clone();
     let mut records = Arc::unwrap_or_clone(snapshot.records);
-    if task.rules.group_mode != "message" {
+    // Only legacy snapshots need cover inference. A template boundary is
+    // written after normalization, so a new cover mode cannot alter old rows.
+    if task.template_history.is_empty() && task.rules.group_mode != "message" {
         reconcile_cover_reply_records(&task.rules, &mut records);
     }
     for record in records.iter_mut() {
@@ -200,6 +203,7 @@ pub async fn restore_tasks() -> Result<()> {
     if loaded == 0 {
         return Ok(());
     }
+    super::template_sync::restore().await;
     runner::ensure_task_worker();
     runner::schedule_ready().await;
     Ok(())

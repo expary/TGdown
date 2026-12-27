@@ -14,6 +14,50 @@ const groupPhoto =
   )
 
 module.exports = async function taskFlows({ test, accounts, group, delay }) {
+  await test('the task list follows profile and template changes on the next poll', async ({
+    page,
+    open,
+    calls
+  }) => {
+    let updated = false
+    const card = (account_id, peer_id) => ({
+      task_id: account_id,
+      account_id,
+      peer_id,
+      account_name: account_id === 'C' ? '青山' : updated ? '小林' : undefined,
+      status: updated ? 'monitoring' : 'completed',
+      monitor: updated,
+      template_name: updated ? '持续发布' : '历史发布',
+      order: updated ? 'desc' : 'asc',
+      target_count: 5,
+      downloaded_count: 5,
+      rules: { publish_mode: 'album', preview_enabled: true }
+    })
+    await page.setViewportSize({ width: 1258, height: 960 })
+    await open('download', async (url) => {
+      if (url.pathname.endsWith('/account/list')) {
+        return { data: { list: [{ ...accounts[0], name: '新TG账号 1700000000001', display_name: '山林', session_path: 'local' }] } }
+      }
+      if (url.pathname.endsWith('/tasks')) {
+        return { data: { list: [card('A', '-123'), card('C', '-456')], total: 2, page: 1 } }
+      }
+    })
+    const rows = page.locator('.tg-download__task-main')
+    await rows.first().getByText('山林 · -123', { exact: true }).waitFor()
+    await rows.nth(1).getByText('青山 · -456', { exact: true }).waitFor()
+    assert.doesNotMatch(await page.locator('body').innerText(), /新TG账号|1700000000001/)
+    updated = true
+    await rows.first().getByText('小林 · -123', { exact: true }).waitFor()
+    await rows.first().getByText('持续监听', { exact: true }).waitFor()
+    assert.match(await rows.first().innerText(), /持续发布/)
+    assert.doesNotMatch(await rows.first().innerText(), /山林|历史发布|仅历史消息/)
+    assert.equal(await page.getByRole('button', { name: /更新模[版板]|同步模[版板]/ }).count(), 0)
+    assert.equal(calls.filter((entry) => entry.method !== 'GET').length, 0)
+    if (process.env.TG_QA_OUTPUT) {
+      await page.evaluate(() => document.documentElement.classList.add('dark'))
+      await page.screenshot({ animations: 'disabled', path: path.join(process.env.TG_QA_OUTPUT, 'template-follow.png') })
+    }
+  })
   await test('preview sender and group display the Telegram identity in both select states', async ({
     page,
     open
@@ -435,5 +479,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     await detail.locator('.tg-file-progress').first().getByText('100%').waitFor()
     assert.equal(await bar.getAttribute('aria-valuenow'), '100')
     await detail.getByText(/刷新资源只更新统计/).waitFor()
+    await detail.getByText(/在关联模板中开启监听并保存/).waitFor()
+    assert.equal(await page.getByRole('button', { name: /更新模板|同步模板/ }).count(), 0)
   })
 }

@@ -57,6 +57,7 @@ function mount(relative, overrides = {}, names = []) {
     )
   )
   const env = {
+    ...require('./tg-template-modules.cjs').loadModule('../../api/tgaccount/names.ts'),
     ref: vue.ref,
     reactive: vue.reactive,
     watch: vue.watch,
@@ -126,6 +127,25 @@ async function test(name, run) {
   console.log('PASS ' + name)
 }
 ;(async () => {
+  await test('new personal accounts use no timestamp and labels follow the Telegram profile', async () => {
+    let payload
+    const h = mount('TgUser/TgUser.vue', {
+      AddTgAccount: async (data) => {
+        payload = data
+        return { data: 'Successfully added record with id: 7539461212472251392' }
+      }
+    }, ['addAction', 'loginRef', 'profiles', 'displayName'])
+    let title
+    h.state.loginRef.value = { open: (_, value) => { title = value } }
+    await h.state.addAction()
+    assert.deepEqual(payload, { account_type: 'tg' })
+    assert.equal(title, '待登录 · 251392')
+    const row = { account_type: 'tg', id: '1', name: '新TG账号 1700000000001', display_name: '小林' }
+    assert.equal(h.state.displayName(row), '小林')
+    h.state.profiles.value['1'] = { display_name: '秋月' }
+    assert.equal(h.state.displayName(row), '秋月')
+    h.destroy()
+  })
   for (const page of ['TgBot/TgBot.vue', 'Account/Account.vue']) {
     await test(page + ' prevents duplicate save and reports mutation failure', async () => {
       const validation = deferred()

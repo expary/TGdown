@@ -1,4 +1,5 @@
 import { GetTgAccountList, type AccountType } from '@/api/tgaccount'
+import { accountTitle } from '@/api/tgaccount/names'
 import { GetTgTaskSummary, GetTgDownloadTemplates, type DashboardView } from '@/api/tgdownload'
 
 function requireList<T>(list: T[]) {
@@ -15,7 +16,7 @@ export async function getDashboardAccounts(account_type: AccountType) {
     list: requireList(data.list).map(
       ({ id, name, display_name, status, last_login_at, session_path }) => ({
         id,
-        name: display_name || name,
+        name: accountTitle({ id, name, display_name, account_type, last_login_at }),
         hasLogin: Boolean(last_login_at || session_path),
         account_type,
         status,
@@ -36,6 +37,7 @@ export async function getDashboardTasks(view: DashboardView = 'analysis', reques
     return {
       task_id: task.task_id,
       account_id: task.account_id,
+      account_name: task.account_name,
       peer_id: task.peer_id,
       destination:
         task.destination ??

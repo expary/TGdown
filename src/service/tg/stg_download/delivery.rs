@@ -49,13 +49,16 @@ fn selected_plans(
     } else {
         records
             .iter()
-            .filter(|r| r.grouped_id.is_some() && select(r))
+            .filter(|r| r.grouped_id.is_some() && !task.settled(r.message_id) && select(r))
             .filter_map(|r| r.grouped_id)
             .collect()
     };
     let mut batches = Vec::<BatchPlan>::new();
     let mut grouped = HashMap::new();
     for (position, record) in records.iter().enumerate() {
+        if task.settled(record.message_id) {
+            continue;
+        }
         let download = pending_forward_download(task, record);
         if !download && !matches!(record.status.as_str(), "downloaded" | "skipped") {
             continue;

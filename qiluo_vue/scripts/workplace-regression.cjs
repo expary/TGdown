@@ -24,6 +24,7 @@ test('legacy responses use stable chronological paging without losing rows', asy
   let rows = tasks
   const api = load('api/dashboard/tg', {
     '@/api/tgaccount': {},
+    '@/api/tgaccount/names': load('api/tgaccount/names'),
     '@/api/tgdownload': { GetTgTaskSummary: async () => ({ data: { list: rows } }) }
   })
   const pages = await Promise.all([1, 2, 3].map(page => api.getDashboardTasks('workplace', page)))
@@ -119,6 +120,7 @@ test('separates current byte transfers from counts and never carries stale speed
 test('maps the destination without exposing private task rules or local names for forwarding', async () => {
   const api = load('api/dashboard/tg', {
     '@/api/tgaccount': {},
+    '@/api/tgaccount/names': load('api/tgaccount/names'),
     '@/api/tgdownload': {
       GetTgTaskSummary: async () => ({
         data: {

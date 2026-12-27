@@ -76,8 +76,17 @@ pub struct TgDownloadTaskId {
     pub task_id: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TgTemplateUpdate {
+    pub blocked: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgDownloadTask {
+    /// A current profile projection, never a persisted task setting.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
     #[serde(with = "i64_to_string")]
     pub task_id: i64,
     #[serde(with = "i64_to_string")]
@@ -91,6 +100,12 @@ pub struct TgDownloadTask {
     #[serde(with = "option_string_or_i64")]
     pub template_id: Option<i64>,
     pub template_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_history: Vec<TgDeliveryWindow>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub template_update: Option<TgTemplateUpdate>,
     pub rules: TgTemplateRules,
     #[serde(with = "option_string_or_i64")]
     pub bot_id: Option<i64>,
@@ -115,6 +130,43 @@ pub struct TgDownloadTask {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub record_version: Option<String>,
     pub created_at: String,
+}
+
+/// Only delivery settings that affect interpretation of committed receipts.
+/// Each window ends at a committed scan cursor, in strictly increasing order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TgDeliveryWindow {
+    pub through: i32,
+    pub publish_mode: String,
+    pub preview_enabled: bool,
+    pub preview_target_chat_id: Option<String>,
+}
+
+impl TgDeliveryWindow {
+    pub fn new(rules: &TgTemplateRules, through: i32) -> Self {
+        Self {
+            through,
+            publish_mode: rules.publish_mode.clone(),
+            preview_enabled: rules.preview_enabled,
+            preview_target_chat_id: rules.preview_target_chat_id.clone(),
+        }
+    }
+
+    pub fn find(windows: &[Self], id: i32) -> Option<&Self> {
+        windows.get(windows.partition_point(|window| window.through < id))
+    }
+}
+
+impl TgDownloadTask {
+    pub fn settled(&self, id: i32) -> bool {
+        self.template_history
+            .last()
+            .is_some_and(|window| id <= window.through)
+    }
+
+    pub fn delivery_window(&self, id: i32) -> Option<&TgDeliveryWindow> {
+        TgDeliveryWindow::find(&self.template_history, id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +241,7 @@ pub struct TgTaskListQuery {
     pub page: Option<usize>,
     #[validate(length(max = 256))]
     pub keyword: Option<String>,
-    // Account names are held by the client. Only pass IDs matching the search.
+    // Older clients also pass matching account IDs for local aliases.
     pub account_ids: Option<String>,
     pub selected_task_id: Option<i64>,
 }

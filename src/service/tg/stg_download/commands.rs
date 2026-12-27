@@ -1,4 +1,4 @@
-//! Resolve and freeze the task settings at creation. Resuming keeps those settings.
+//! Create tasks from a confirmed template and validate the selected delivery bindings.
 use super::{
     checkpoint::CHECKPOINTS,
     runner::{ensure_task_worker, schedule_task},
@@ -29,46 +29,9 @@ fn sender(
         .then(|| rules.preview_account_id.or(chosen).unwrap_or(source))
 }
 
-pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
-    arg.validate()
-        .map_err(|e| Error::bad_request(format!("参数校验失败: {e}")))?;
-    let template = match arg.template_id {
-        Some(id) => {
-            Some(TgDownloadTemplateModel::confirmed(id, arg.template_revision.as_deref()).await?)
-        }
-        None => None,
-    };
-    TgAccountModel::get_login_config(arg.account_id).await?;
-    let media_types = template
-        .as_ref()
-        .map(|item| item.media_types.clone())
-        .unwrap_or_default();
-    let caption_keywords = template
-        .as_ref()
-        .map(|item| item.caption_keywords.clone())
-        .unwrap_or_default();
-    let mut rules = template
-        .as_ref()
-        .map(|item| item.rules.clone())
-        .unwrap_or_default();
-    // Older clients sent a form default even when a template was selected.
-    // Keep explicit limits for non-template API clients only.
-    let initial_limit = template
-        .as_ref()
-        .map(|item| item.initial_limit)
-        .or(arg.limit)
-        .unwrap_or(50);
-    let order = task_order(
-        arg.order.as_deref(),
-        arg.reverse,
-        template.as_ref().map(|item| item.order.as_str()),
-    )?;
-    peer_ref(arg.peer_id, &arg.chat_type)?;
-    let upload_mode = template
-        .as_ref()
-        .map(|item| item.rules.upload_mode.as_str())
-        .or(arg.upload_mode.as_deref())
-        .unwrap_or("account");
+pub(super) async fn validate_delivery(task: &TgDownloadTask) -> Result<()> {
+    let upload_mode = task.upload_mode.as_str();
+    let rules = &task.rules;
     if !matches!(upload_mode, "account" | "bot") {
         return Err(Error::bad_request(
             "上传方式无效，请选择已登录账号或 Bot API",
@@ -80,13 +43,13 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         ));
     }
     if rules.publish_mode != "none" {
-        if arg
+        if task
             .target_chat_id
             .as_deref()
             .unwrap_or("")
             .trim()
             .is_empty()
-            || arg
+            || task
                 .target_chat_type
                 .as_deref()
                 .unwrap_or("")
@@ -95,30 +58,30 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         {
             return Err(Error::bad_request("启用发布时必须选择发布目标群组或频道"));
         }
-        let target_chat_type = arg.target_chat_type.as_deref().unwrap_or_default();
+        let target_chat_type = task.target_chat_type.as_deref().unwrap_or_default();
         peer_ref(
-            arg.target_chat_id
+            task.target_chat_id
                 .as_deref()
                 .unwrap_or_default()
                 .parse::<i64>()
                 .map_err(|_| Error::bad_request("发布目标群组编号无效"))?,
             target_chat_type,
         )?;
-        if upload_mode == "bot" && arg.bot_id.is_none() {
+        if upload_mode == "bot" && task.bot_id.is_none() {
             return Err(Error::bad_request("Bot API 上传模式下必须选择上传机器人"));
         }
     }
-    if rules.preview_enabled && upload_mode == "bot" && arg.bot_id.is_none() {
+    if rules.preview_enabled && upload_mode == "bot" && task.bot_id.is_none() {
         return Err(Error::bad_request("预览使用 Bot API 时必须选择上传机器人"));
     }
     if upload_mode == "bot" && (rules.publish_mode != "none" || rules.preview_enabled) {
-        let bot_id = arg
+        let bot_id = task
             .bot_id
             .ok_or_else(|| Error::bad_request("请选择机器人"))?;
         TgAccountModel::get_bot_token(bot_id).await?;
         for id in [
             (rules.publish_mode != "none")
-                .then_some(arg.target_chat_id.as_deref())
+                .then_some(task.target_chat_id.as_deref())
                 .flatten(),
             rules
                 .preview_enabled
@@ -162,13 +125,66 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
             preview_type,
         )?;
     }
+    if upload_mode == "account" && (rules.publish_mode != "none" || rules.preview_enabled) {
+        let account = sender(upload_mode, rules, task.upload_account_id, task.account_id);
+        if let Some(account) = account {
+            TgAccountModel::ensure_logged_in_personal(account).await?;
+        }
+    }
+    check_monitor_destinations(task)
+}
+
+pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> {
+    arg.validate()
+        .map_err(|e| Error::bad_request(format!("参数校验失败: {e}")))?;
+    // A save may only publish its subscriber list after a concurrent create
+    // has either registered its verified snapshot or failed.
+    let _binding = if arg.template_id.is_some() {
+        Some(super::template_sync::BINDINGS.read().await)
+    } else {
+        None
+    };
+    let template = match arg.template_id {
+        Some(id) => {
+            Some(TgDownloadTemplateModel::confirmed(id, arg.template_revision.as_deref()).await?)
+        }
+        None => None,
+    };
+    TgAccountModel::get_login_config(arg.account_id).await?;
+    let media_types = template
+        .as_ref()
+        .map(|item| item.media_types.clone())
+        .unwrap_or_default();
+    let caption_keywords = template
+        .as_ref()
+        .map(|item| item.caption_keywords.clone())
+        .unwrap_or_default();
+    let mut rules = template
+        .as_ref()
+        .map(|item| item.rules.clone())
+        .unwrap_or_default();
+    // Older clients sent a form default even when a template was selected.
+    // Keep explicit limits for non-template API clients only.
+    let initial_limit = template
+        .as_ref()
+        .map(|item| item.initial_limit)
+        .or(arg.limit)
+        .unwrap_or(50);
+    let order = task_order(
+        arg.order.as_deref(),
+        arg.reverse,
+        template.as_ref().map(|item| item.order.as_str()),
+    )?;
+    peer_ref(arg.peer_id, &arg.chat_type)?;
+    let upload_mode = template
+        .as_ref()
+        .map(|item| item.rules.upload_mode.as_str())
+        .or(arg.upload_mode.as_deref())
+        .unwrap_or("account");
     if upload_mode == "account" && arg.bot_id.is_some() {
         tracing::debug!("忽略账号上传任务传入的 bot_id");
     }
     let upload_account_id = sender(upload_mode, &rules, arg.upload_account_id, arg.account_id);
-    if let Some(upload_account_id) = upload_account_id {
-        TgAccountModel::ensure_logged_in_personal(upload_account_id).await?;
-    }
     rules.upload_mode = upload_mode.to_string();
     let task = TgDownloadTask {
         task_id: crate::db::GID().await,
@@ -183,6 +199,10 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
             .map(|item| item.rules.download_mode != "history")
             .unwrap_or_else(|| arg.monitor),
         template_id: template.as_ref().map(|item| item.id),
+        account_name: None,
+        template_revision: template.as_ref().map(|item| item.revision.clone()),
+        template_history: Vec::new(),
+        template_update: None,
         template_name: template.as_ref().map(|item| item.name.clone()),
         rules,
         bot_id: if upload_mode == "bot" {
@@ -206,7 +226,7 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         record_version: None,
         created_at: chrono::Local::now().to_rfc3339(),
     };
-    check_monitor_destinations(&task)?;
+    validate_delivery(&task).await?;
     let task_id = task.task_id;
     CHECKPOINTS.create(&task).await?;
     ensure_task_worker();

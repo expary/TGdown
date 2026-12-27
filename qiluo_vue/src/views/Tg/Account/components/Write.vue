@@ -176,7 +176,7 @@ watch(
     currentType.value = currentRow.account_type || 'tg'
     setValues({
       account_type: currentType.value,
-      name: currentRow.name || '',
+      name: currentRow.local_name || currentRow.name || '',
       phone: currentRow.phone || '',
       api_id: currentRow.api_id || 0,
       api_hash: props.actionType === 'edit' ? '' : currentRow.api_hash || '',

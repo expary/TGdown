@@ -5,6 +5,8 @@ pub use crate::model::tg::entity::tg_account::{self, ActiveModel, Model as TgAcc
 use crate::model::tg::{entity::tg_account_profile as profile, group_cache};
 use chrono::{Local, TimeZone};
 
+mod names;
+
 // The existing schema stores wall time written by Local::now(). Use the offset
 // at that date, not today's offset. Keep ambiguous DST values explicitly naive.
 fn account_time(value: DateTime) -> String {
@@ -129,21 +131,37 @@ impl TgAccountModel {
             .fetch_page(page_num - 1)
             .await?
             .into_iter()
-            .map(|(m, profile)| TgAccountResp {
-                display_name: profile.map(|p| p.display_name),
-                id: m.id,
-                account_type: m.account_type,
-                name: m.name,
-                api_id: m.api_id,
-                api_hash: mask(&m.api_hash),
-                bot_token: mask(&m.bot_token),
-                phone: m.phone,
-                session_path: m.session_path,
-                status: m.status,
-                remark: m.remark,
-                last_login_at: m.last_login_at.map(account_time),
-                created_at: m.created_at.map(account_time),
-                updated_at: m.updated_at.map(account_time),
+            .map(|(m, profile)| {
+                let display_name = profile
+                    .filter(|_| m.account_type == "tg")
+                    .map(|p| p.display_name.trim().to_owned())
+                    .filter(|name| !name.is_empty());
+                let alias = names::local_name(&m.account_type, &m.name);
+                let name = names::resolve(
+                    m.id,
+                    &m.account_type,
+                    alias,
+                    display_name.as_deref(),
+                    m.last_login_at.is_some(),
+                );
+                TgAccountResp {
+                    display_name,
+                    local_name: (m.account_type == "tg" && !alias.is_empty())
+                        .then(|| alias.to_owned()),
+                    id: m.id,
+                    account_type: m.account_type,
+                    name,
+                    api_id: m.api_id,
+                    api_hash: mask(&m.api_hash),
+                    bot_token: mask(&m.bot_token),
+                    phone: m.phone,
+                    session_path: m.session_path,
+                    status: m.status,
+                    remark: m.remark,
+                    last_login_at: m.last_login_at.map(account_time),
+                    created_at: m.created_at.map(account_time),
+                    updated_at: m.updated_at.map(account_time),
+                }
             })
             .collect();
 
@@ -161,8 +179,10 @@ impl TgAccountModel {
         let id = GID().await;
         let now = Local::now().naive_local();
         let account_type = arg.account_type.trim().to_string();
-        let name = arg.name.trim().to_string();
-        Self::ensure_unique_name(db, &account_type, &name, None).await?;
+        let name = names::local_name(&account_type, &arg.name).to_owned();
+        if account_type != "tg" || !name.is_empty() {
+            Self::ensure_unique_name(db, &account_type, &name, None).await?;
+        }
         let model = tg_account::ActiveModel {
             id: Set(id),
             account_type: Set(account_type),
@@ -189,8 +209,10 @@ impl TgAccountModel {
     pub async fn edit(arg: TgAccountEdit) -> Result<String> {
         let db = DB_WRITE().await;
         if let Some(model) = tg_account::Entity::find_by_id(arg.id).one(db).await? {
-            let name = arg.name.trim().to_string();
-            Self::ensure_unique_name(db, &model.account_type, &name, Some(arg.id)).await?;
+            let name = names::local_name(&model.account_type, &arg.name).to_owned();
+            if model.account_type != "tg" || !name.is_empty() {
+                Self::ensure_unique_name(db, &model.account_type, &name, Some(arg.id)).await?;
+            }
             let masked_api_hash = mask(&model.api_hash);
             let masked_bot_token = mask(&model.bot_token);
             let mut active_model: tg_account::ActiveModel = model.into();

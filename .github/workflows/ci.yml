@@ -55,6 +55,7 @@ jobs:
             sqlite_pause_interrupts_stalled_ffmpeg_and_releases_only_slot \
             sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten \
             sqlite_idle_monitor_details_and_resume_use_the_same_durable_version \
+            sqlite_template_sync_and_live_account_names_survive_restart \
             overview_uses_the_correct_account_and_keeps_task_state; do
             cargo test --locked --lib "$scenario" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/$scenario.log"
             grep -F '1 passed; 0 failed' "$RUNNER_TEMP/$scenario.log"

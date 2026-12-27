@@ -135,6 +135,14 @@ pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result
     snapshot.task.status = match (pause, state.running) {
         (true, true) => "pausing",
         (true, false) => "paused",
+        (false, _)
+            if !state.task.monitor
+                && state.last_scanned_message_id.is_some()
+                && !state.batch_in_progress()
+                && state.task.template_revision.is_some() =>
+        {
+            "completed"
+        }
         (false, _) => "pending",
     }
     .into();
@@ -164,6 +172,8 @@ pub(super) fn can_start(state: &DownloadTaskState) -> bool {
     !state.running
         && state.archived.is_none()
         && !state.pause_requested
+        && state.template_error.is_none()
+        && (state.pending_template.is_none() || state.batch_in_progress())
         && should_schedule_task(&state.task.status, state.task.monitor)
 }
 
@@ -222,6 +232,9 @@ pub(super) fn apply_completion(
     state.running = false;
     match saved {
         Ok(()) => {
+            if matches!(snapshot.task.status.as_str(), "completed" | "monitoring") {
+                state.legacy_batch = false;
+            }
             state.task = snapshot.task;
             state.last_scanned_message_id = snapshot.last_scanned_message_id;
             state.pending_scan_through = snapshot.pending_scan_through;

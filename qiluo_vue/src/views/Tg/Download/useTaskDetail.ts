@@ -195,6 +195,7 @@ export function useTaskDetail() {
       base.rules && summary.rules
         ? { ...base.rules, ...summary.rules }
         : (summary.rules ?? base.rules),
+    template_update: summary.template_update ?? null,
     error: summary.error ?? null,
     current_file_name: summary.current_file_name ?? null,
     transfer_progress:
