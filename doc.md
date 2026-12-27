@@ -4,6 +4,7 @@
 
 | 要做的事 | 阅读入口 |
 | --- | --- |
+| 复核 #21 拆分、SQLite 分段和 #29 上传缺块 | [复现记录、已知问题与关闭条件](docs/TG_DOWNLOAD_ISSUE_REVIEW.md) |
 | 调整下载任务的模块边界、状态、快照或回执 | [下载任务架构与职责拆分](docs/TG_DOWNLOAD_ARCHITECTURE.md) · [迁移、故障测试与回滚](docs/TG_DOWNLOAD_MIGRATION.md) |
 | 排查传输、恢复、清理和进度 | [传输约定](docs/TELEGRAM_TRANSFERS.md) · [链路审计与人工恢复](docs/TG_FULL_AUDIT.md) |
 | 评估单核、小内存服务器 | [低配部署](docs/TG_LOWMEM.md) · [运行性能与复测记录](docs/TG_RUNTIME_AUDIT.md) |
@@ -16,7 +17,7 @@
 2. 从 [下载服务](src/service/tg/stg_download.rs) 区分手动操作与后台任务。后台任务的并发由 [调度器](src/service/tg/download_scheduler.rs) 控制，文件读写由 [传输模块](src/service/tg/transfer.rs) 限流。
 3. 对照 [媒体流水线](src/service/tg/media_pipeline.rs) 的发送步骤和 [任务快照](src/model/tg/download_persistence.rs)。查重启问题时从 [启动入口](src/app.rs) 反向核对。
 
-[#21](https://github.com/expary/TGdown/issues/21) 已在本分支拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，七类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。排障时以实际部署的提交、配置和已保存的回执为准。不要在生产库执行故障注入测试。
+[#21](https://github.com/expary/TGdown/issues/21) 的模块已拆分。状态转换见 [state](src/service/tg/stg_download/state.rs)，七类保存及删除见 [checkpoint](src/service/tg/stg_download/checkpoint.rs)，启动恢复见 [recovery](src/service/tg/stg_download/recovery.rs)。遇到控制请求报错，先核对数据库和调度状态，再决定是否重试。数据库提交成功后响应丢失，可能导致两者不一致。详见[故障复现与验收](docs/TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
 
 ## 本地开发与构建
 

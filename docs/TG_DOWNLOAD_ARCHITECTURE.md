@@ -1,6 +1,6 @@
 # TG 下载任务架构与职责拆分
 
-[开发文档](../doc.md) · [分阶段迁移与验收](TG_DOWNLOAD_MIGRATION.md) · [跟踪 #21](https://github.com/expary/TGdown/issues/21)
+[开发文档](../doc.md) · [分阶段迁移与验收](TG_DOWNLOAD_MIGRATION.md) · [拆分复核与已知问题](TG_DOWNLOAD_ISSUE_REVIEW.md) · [跟踪 #21](https://github.com/expary/TGdown/issues/21)
 
 **本分支已完成 #21 的模块拆分。** [faecaab](https://github.com/expary/TGdown/tree/faecaabdb4498947a649b75a273b150f2a3c2db0) 用于追溯原有写入位置。当前实现以[下载入口](../src/service/tg/stg_download.rs)、[模块目录](../src/service/tg/stg_download/)和[回归测试](../src/service/tg/stg_download/tests/)为准。
 
@@ -44,6 +44,9 @@ src/service/tg/
 │   ├── http.rs               Axum 参数、响应与错误映射
 │   ├── commands.rs           创建、暂停、继续、删除
 │   ├── queries.rs            列表、详情及只读投影
+│   ├── queries/
+│   │   ├── download_page.rs  任务卡片分页、跨页选中与筛选
+│   │   └── detail_page.rs    消息、相册、回复分页与全任务统计
 │   ├── resources.rs          会话统计、缓存和不可用状态
 │   ├── state.rs              启动、暂停、继续、收尾与游标候选值
 │   ├── archive.rs            判断停止状态能否释放历史，核对恢复时的快照指纹
@@ -160,9 +163,9 @@ flowchart TD
 
 ### 已完成历史
 
-一次性任务在终态保存成功或重启确认已完成后，保留任务、记录数和真实回执计数，释放明细及消息位置索引。监听中、暂停、有待处理文件或未决发送、还有冻结窗口或回溯页的任务保留明细。保存失败时也必须保留内存中的记录。`writable_snapshot` 拒绝把摘要覆盖到持久化历史。
+已完成的一次性任务，以及通过 [stopped_monitor](../src/service/tg/stg_download/archive.rs) 检查的暂停或失败监听任务，可以释放明细和消息位置索引。仍在监听、存在冻结窗口、回溯页、待下载项或未决发送的任务保留明细。保存失败时也必须保留内存中的记录。`writable_snapshot` 拒绝把摘要覆盖到持久化历史。
 
-列表、分析页和工作台只使用已保留的统计。详情经过任务写锁，在注册表锁外按 ID 读库，重新执行旧格式兼容、核对任务实例与摘要，再返回有序记录。读取异常返回错误，不能把坏行展示成空记录。关闭详情后无需在任务表中保留另一份历史。
+列表、分析页和工作台可以直接使用摘要。查询已释放的明细时，先取任务写锁，复查版本和摘要，再在注册表锁外按 ID 读库，校验原始快照后做格式兼容。读取异常时返回错误。常驻明细通过共享快照读取。两条路径都在读取后按需分页，已归档任务仍需读回并校验整份历史。
 
 ## 并发与锁顺序
 
@@ -180,6 +183,8 @@ flowchart TD
 ## 七处保存与失败处理
 
 下表按操作发生顺序列出基线的七处 `TgDownloadPersistence::save_state` 调用。引用固定版本，后续移动文件不会改变原始证据。这里的“写库失败”包括未收到成功确认，不能据此断言存储端一定没有提交。
+
+**控制请求的已知限制**　表中创建和继续失败后的调度约束描述当前进程。数据库已提交、调用方未收到结果时，启动恢复可能读到 `pending`。暂停或删除也可能让内存与数据库出现分歧。发生这种情况时，先核对两个状态，参见 [#21 的四种复现](TG_DOWNLOAD_ISSUE_REVIEW.md#控制请求丢失提交结果)。
 
 | 原调用位置 | 保存前后必须保持的次序 | 写入未确认时 |
 | --- | --- | --- |
@@ -299,9 +304,9 @@ Telegram 发送和本地数据库无法在同一个事务内原子提交。这�
 | --- | --- | --- |
 | `POST /scan` | `scan` | 只扫描，保留顺序参数与旧别名 |
 | `POST /download` | `download` | 手动下载允许单独命名，不能混入任务清理范围 |
-| `GET /tasks` | `task_list` | 默认保留 `list` 包装、规则和可选运行时进度。`view=analysis` 和 `view=workplace` 返回摘要 |
+| `GET /tasks` | `task_list` | 默认保留 `list`、规则和可选运行时进度。`view=analysis` 和 `view=workplace` 返回摘要。`view=download` 按每页 20 张卡片返回，可附带页外选中任务 |
 | `GET /tasks/resources` | `task_resources` | 查询参数 `task_id` 和可选 `refresh`。会话统计失败时保留未知值，不能替换成零 |
-| `GET /tasks/detail` | `task_detail` | 查询参数 `task_id`，响应含同一视图下的 `task` 与 `records` |
+| `GET /tasks/detail` | `task_detail` | 仅传 `task_id` 返回完整明细。传 `page`、`album_page`、`reply_page` 或筛选条件时按页返回，每页 10 条。相册和回复筛选互斥 |
 | `POST /tasks/create` | `create_task` | JSON 请求。指定模板时一并传入 `template_revision`，通过校验后再合并参数 |
 | `DELETE /tasks/delete` | `delete_task` | 查询参数 `task_id`，运行中任务拒绝删除 |
 | `POST /tasks/pause` | `pause_task` | JSON 请求，区分暂停中与已暂停 |
