@@ -13,7 +13,7 @@ use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_proxy::TgProxyModel;
 use crate::service::tg::account_publish::{self as account_publish, AccountUploadItem};
-use crate::service::tg::receipts;
+use crate::service::tg::receipts::{self, Publication};
 use crate::service::tg::transfer::{self, Phase};
 use image::{imageops::FilterType, ImageDecoder, ImageFormat, ImageReader};
 use reqwest::multipart::{Form, Part};
@@ -28,6 +28,7 @@ mod bot_upload;
 use bot_upload::BotUpload;
 mod captions;
 mod cover_replies;
+mod previews;
 #[cfg(test)]
 use captions::process_hashtags;
 use captions::{render_caption, rendered_file_name};
@@ -1073,7 +1074,7 @@ async fn send_album(
     caption: Option<&Caption>,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
-) -> SendResult<Vec<i32>> {
+) -> SendResult<Publication> {
     let mut form = Form::new().text("chat_id", chat_id.to_string());
     if let Some(reply_to) = reply_to {
         form = form.text("reply_to_message_id", reply_to.to_string());
@@ -1132,7 +1133,13 @@ async fn send_album(
     for (i, (item, message)) in items.iter().zip(messages).enumerate() {
         check_bot_receipt(item, i + 1, message);
     }
-    Ok(ids)
+    Ok(Publication::album(
+        ids,
+        messages
+            .iter()
+            .map(|m| m["media_group_id"].as_str().map(str::to_owned)),
+        reply_to,
+    ))
 }
 
 enum Publisher {
@@ -1255,7 +1262,7 @@ async fn publish_album(
     caption: Option<&Caption>,
     reply_to: Option<i32>,
     rules: &crate::model::tg::args::atg_download_template::TgTemplateRules,
-) -> SendResult<Vec<i32>> {
+) -> SendResult<Publication> {
     match publisher {
         Publisher::Account => {
             let upload_items = items
@@ -1549,6 +1556,12 @@ fn preview_timestamps(
     }
 }
 
+// Both screenshot sets use one budget per album. Earlier videos receive
+// the remainder, and a small budget can leave later videos with no frames.
+fn frame_share(total: usize, videos: usize, position: usize) -> usize {
+    total / videos + usize::from(position < total % videos)
+}
+
 async fn extract_preview_frames(
     video: &Path,
     message_id: i32,
@@ -1633,7 +1646,7 @@ impl Destination<'_> {
         items: &[PreparedMedia],
         caption: Option<&Caption>,
         reply_to: Option<i32>,
-    ) -> SendResult<Vec<i32>> {
+    ) -> SendResult<Publication> {
         local::admitted(Box::pin(self.send_admitted(items, caption, reply_to))).await
     }
 
@@ -1642,7 +1655,7 @@ impl Destination<'_> {
         items: &[PreparedMedia],
         caption: Option<&Caption>,
         reply_to: Option<i32>,
-    ) -> SendResult<Vec<i32>> {
+    ) -> SendResult<Publication> {
         let Self {
             publisher,
             account,
@@ -1650,14 +1663,16 @@ impl Destination<'_> {
             chat_type,
             rules,
         } = self;
-        let ids = match items {
+        let result = match items {
             [] => {
                 let title = caption
                     .filter(|s| !s.text.trim().is_empty())
                     .ok_or_else(|| pipeline_error("不能发送空标题"))?;
-                vec![publish_text(publisher, *account, chat_id, chat_type, title, reply_to).await?]
+                Publication::single(
+                    publish_text(publisher, *account, chat_id, chat_type, title, reply_to).await?,
+                )
             }
-            [item] => vec![
+            [item] => Publication::single(
                 publish_one(
                     publisher,
                     *account,
@@ -1669,7 +1684,7 @@ impl Destination<'_> {
                     rules,
                 )
                 .await?,
-            ],
+            ),
             _ => {
                 publish_album(
                     publisher, *account, chat_id, chat_type, items, caption, reply_to, rules,
@@ -1677,8 +1692,12 @@ impl Destination<'_> {
                 .await?
             }
         };
-        account_publish::checked_receipts(items.len().max(1), ids.into_iter().map(Some))
-            .map_err(SendFailure::submitted)
+        if result.ids.len() != items.len().max(1) || !receipts::confirmed(&result.ids) {
+            return Err(SendFailure::submitted(pipeline_error(
+                "Telegram 消息回执缺失或不匹配，请核对目标群组后再继续",
+            )));
+        }
+        Ok(result)
     }
 }
 
@@ -1769,9 +1788,10 @@ async fn publish_primary(
         {
             return Ok(false);
         }
-        let ids = transfer::primary_upload(target.send(chunk, caption, root))
-            .await
-            .map_err(|e| e.for_sources("媒体发布", &sources))?;
+        let Publication { ids, album_id } =
+            transfer::primary_upload(target.send(chunk, caption, root))
+                .await
+                .map_err(|e| e.for_sources("媒体发布", &sources))?;
         receipts::check_new(batch, &ids, false, scope)
             .map_err(|e| SendFailure::submitted(e).for_sources("媒体发布", &sources))?;
         if root.is_none() && matches!(mode, "album" | "individual") {
@@ -1782,6 +1802,7 @@ async fn publish_primary(
         }
         for ((&index, item), id) in indices[range].iter().zip(chunk).zip(ids) {
             record_upload(&mut batch[index], item, rules, id);
+            batch[index].published_album_id.clone_from(&album_id);
         }
         journal.confirm_delivery(batch, &sources).await?;
     }
@@ -1798,130 +1819,6 @@ async fn remove_generated(paths: Vec<PathBuf>) {
             }
         }
     }
-}
-
-async fn publish_previews(
-    target: &Destination<'_>,
-    scope: receipts::Scope,
-    batch: &mut [TgDownloadRecord],
-    media: &[PreparedMedia],
-    journal: &impl Journal,
-) -> DeliveryResult<bool> {
-    let rules = target.rules;
-    for index in 0..batch.len() {
-        if !needs_preview(&batch[index], rules) {
-            continue;
-        }
-        let sources = [batch[index].message_id];
-        let preparing = |e| DeliveryFailure::preparing(sources[0], e);
-        let item = prepared_for(media, &batch[index]).map_err(preparing)?;
-        let sent = batch[index].preview_frames_sent;
-        let clip = preview_video_path(&item.processed_path, item.message_id);
-        let root = match batch[index].preview_root_message_id {
-            Some(root) if root > 0 => root,
-            None if sent == 0 => {
-                create_preview_video(
-                    item.message_id,
-                    &item.processed_path,
-                    &clip,
-                    rules.preview_duration_secs,
-                )
-                .await
-                .map_err(preparing)?;
-                let caption = captions::preview_caption(rules, &batch[index], &item.caption, batch);
-                let mut preview = PreparedMedia {
-                    processed_size: None,
-                    processed_path: clip.clone(),
-                    source_cover: None,
-                    video: None,
-                    file_name: format!("preview-{}.mp4", item.message_id),
-                    checksum: None,
-                    checksum_algorithm: None,
-                    ..item.clone()
-                };
-                target.preflight(&mut preview).await.map_err(preparing)?;
-                if !journal
-                    .begin(batch, &sources, rules.preview_send_interval_secs)
-                    .await?
-                {
-                    return Ok(false);
-                }
-                let root = target
-                    .send(&[preview], Some(&caption), None)
-                    .await
-                    .map_err(|e| e.for_sources("预览视频发送", &sources))?[0];
-                receipts::check_new(batch, &[root], true, scope)
-                    .map_err(|e| SendFailure::submitted(e).for_sources("预览视频发送", &sources))?;
-                batch[index].preview_root_message_id = Some(root);
-                batch[index].preview_published = rules.preview_frame_count == 0;
-                journal.confirm_delivery(batch, &sources).await?;
-                root
-            }
-            _ => return Err(pipeline_error("预览回执异常，请核对预览目标群组").into()),
-        };
-        // Store the clip receipt before extracting frames. A failed ffmpeg run
-        // or a later album failure must never cause a second clip to be sent.
-        remove_generated(vec![clip]).await;
-        let frames = extract_preview_frames(&item.processed_path, item.message_id, rules, sent)
-            .await
-            .map_err(preparing)?;
-        let total = sent + frames.len();
-        remove_generated(
-            (0..sent)
-                .map(|i| preview_frame_path(&item.processed_path, item.message_id, i))
-                .collect(),
-        )
-        .await;
-        let mut remaining = frames
-            .into_iter()
-            .enumerate()
-            .map(|(i, path)| PreparedMedia {
-                message_id: item.message_id,
-                processed_size: None,
-                processed_path: path,
-                source_cover: None,
-                video: None,
-                file_name: format!("preview-{}-frame-{}.jpg", item.message_id, sent + i + 1),
-                media_type: "image".into(),
-                caption: Caption::default(),
-                checksum: None,
-                checksum_algorithm: None,
-            })
-            .collect::<Vec<_>>();
-        for frame in &mut remaining {
-            target.preflight(frame).await.map_err(preparing)?;
-        }
-        let groups = account_publish::compatible_album_ranges(&remaining, |m| {
-            account_publish::album_class(&m.media_type, media_send_mode(m, rules), &m.file_name)
-        });
-        for range in groups {
-            let chunk = &remaining[range];
-            if !journal
-                .begin(batch, &sources, rules.preview_send_interval_secs)
-                .await?
-            {
-                return Ok(false);
-            }
-            let ids = target
-                .send(chunk, Some(Caption::empty()), Some(root))
-                .await
-                .map_err(|e| e.for_sources("预览帧发送", &sources))?;
-            receipts::check_new(batch, &ids, true, scope)
-                .map_err(|e| SendFailure::submitted(e).for_sources("预览帧发送", &sources))?;
-            batch[index]
-                .preview_frame_message_ids
-                .extend_from_slice(&ids);
-            batch[index].preview_frames_sent += ids.len();
-            batch[index].preview_published = batch[index].preview_frames_sent == total;
-            journal.confirm_delivery(batch, &sources).await?;
-            remove_generated(chunk.iter().map(|m| m.processed_path.clone()).collect()).await;
-        }
-        if !batch[index].preview_published {
-            batch[index].preview_published = true;
-            journal.confirm(batch).await?;
-        }
-    }
-    Ok(true)
 }
 
 // The temporary source has already been verified by the downloader. Keep the
@@ -2088,6 +1985,11 @@ async fn publish_prepared(
     receipts::validate(task, batch.iter())?;
     record_prepared(batch, media, rules)?;
     if rules.preview_enabled && rules.preview_caption_mode == "original" {
+        if previews::grouped(batch, rules) && batch.iter().any(|r| needs_preview(r, rules)) {
+            if let Some((id, title)) = captions::reply_title(batch, media, rules) {
+                captions::check_length(id, &title.text, false)?;
+            }
+        }
         for record in batch
             .iter()
             .filter(|row| needs_preview(row, rules) && row.preview_root_message_id.is_none())
@@ -2128,7 +2030,7 @@ async fn publish_prepared(
                 .unwrap_or_default(),
             rules: &preview_rules,
         };
-        return publish_previews(
+        return previews::publish(
             &target,
             receipts::Scope::for_task(task),
             batch,
@@ -2241,6 +2143,7 @@ mod delivery_tests {
     include!("media_pipeline/delivery_cases.rs");
     include!("media_pipeline/tests/attachments.rs");
     include!("media_pipeline/tests/cover_replies.rs");
+    include!("media_pipeline/tests/preview_albums.rs");
     include!("media_pipeline/tests/playback.rs");
     include!("media_pipeline/bot_upload_cases.rs");
     include!("media_pipeline/caption_cases.rs");

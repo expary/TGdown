@@ -79,6 +79,8 @@ src/service/tg/
 ├── media_pipeline/captions.rs    模板展开、标题选择和文案过滤
 ├── media_pipeline/captions/edits.rs  替换和删除后重算 UTF-16 范围
 ├── media_pipeline.rs         媒体准备、分组发布、预览与回执协议
+├── media_pipeline/cover_replies.rs  主封面、视频与保留原图的回复分组
+├── media_pipeline/previews.rs   预览相册、截图分配和断点恢复
 ├── media_pipeline/integrity.rs  上传前检查文件结构、摘要、音视频解码结果
 ├── account_publish.rs        已有的账号上传与转发
 └── bot_api.rs                已有的机器人发送接口
@@ -247,10 +249,19 @@ flowchart TD
 文案按原文和 `caption_entities` 一起冻结。偏移量和长度使用 UTF-16 代码单元，跳过越界和切断代理对的实体。模板每插入一次原文就复制并平移对应实体。替换和过滤按 UTF-8 字节位置匹配，再映射实体边界。账号使用 MTProto 实体，机器人使用 `entities` 或 `caption_entities`。两者都不启用 Markdown 解析。后台只渲染文本节点，代码复制直接取原文范围。
 
 - `cover_source` 沿用 `auto`、`original`、`video`、`none`，新增 `video_reply`。取帧策略 `video` 和 `video_reply` 都不使用同组照片做封面。`cover_count` 控制每组封面数量。只有 `video_reply` 读取 `cover_reply_image_limit`，缺省时保留全部原图。两个数量显式指定时均为 1–12。
-- 两种回复模式在附件预检后通过 `reply_ranges` 规划发送。只有同一非空 `grouped_id` 的视频才能合并，按单条消息处理时不合并。用来源记录区分视频和原图回复，再由实际上传类型与单批上限划分兼容区间。视频按来源顺序回复，原图另行回复。已确认视频不参与重试。
-- 每个回复相册共用一次发送意图，保存前核对整组回执的数量、唯一性和目标会话。按来源索引逐项写回消息 ID。账号与 Bot 发送时都保留各段视频的补充说明，已在根消息出现的相同标题会被清空。预览继续逐段处理。
+- 两种回复模式都在预检后用 `reply_ranges` 规划发送。只有同一非空 `grouped_id` 且按相册处理的记录可以合并。生成新封面时，`video` 仅提交视频，`video_reply` 将入选原图和视频放入同一个回复相册。以来源消息 ID 排列相册内的媒体，原图数量上限也按该顺序选取。任务的历史下载顺序保持不变。
+- 依据实际发送类型分组，相容的图片和视频共用可视媒体相册。作为文件发送的附件另组，贴纸等单发，每批最多 10 项。每个相册共用一次发送意图。保存前核对整组回执的数量、唯一性和目标会话，按来源索引逐项写回消息 ID。账号与 Bot 均保留图片和视频的补充说明，已在封面出现的相同标题不重复发送。
 - 首次提交根消息前将入选图片标为 `cover_image_reply`。它与图片实际作为封面发出后的 `cover_image_confirmed` 互斥。前者仅标记选择结果，回复必须另有 `published_message_ids`，且不能复用根消息 ID。旧记录没有这个标记，修改模板也不会补发历史原图。
 - `cover_published` 和 `publish_root_message_id` 由整组共享。生成的图片回执保存在对应视频的 `cover_message_ids`。恢复时已确认的视频和选中的原图独立判断，图片回复没有回执时仍待发送。清理需等待整组完成且每份原件都有自己的回执。
+
+#### 预览回执与分组
+
+1. [预览发送](../src/service/tg/media_pipeline/previews.rs)只对同一非空 `grouped_id`、按相册处理且采用 `cover_reply` 的多视频批次启用截图在前的流程。单视频和已有逐条短片回执的旧批次沿用短片在前的恢复顺序。
+2. 预览截图总数按视频顺序均分。按最大 10 项和实际文件类型分批。逐项把截图消息号追加到来源视频的 `preview_frame_message_ids`，更新 `preview_frames_sent`。预览群首张截图的消息号在每个视频上保存为 `preview_reply_to_message_id`。它只表示回复关系，必须在同一组同一预览群内找到对应截图回执，不能当作短片回执或跨群引用主封面。
+3. 恢复时跳过已确认的截图。全部截图确认后顺序编码短片，每批最多 10 个。取帧数量为零时直接提交预览相册。按来源顺序保存每个短片独立的 `preview_root_message_id` 并标记完成。未确认的请求走现有人工核对流程。截图已经确认但视频未发出时仍需保留原件。
+4. [回执模块](../src/service/tg/receipts.rs)只在整批响应给出一致的相册编号时设置 `published_album_id` 或 `preview_album_id`。账号读取 `grouped_id`，机器人读取 `media_group_id`，对前端一律返回字符串，避免 64 位编号丢失精度。缺少分组信息会记录告警并保留已确认的逐项回执。
+
+本地回归见[多视频预览测试](../src/service/tg/media_pipeline/tests/preview_albums.rs)，覆盖保留原图、双目标、相册内文案、无截图、单帧、超过 10 帧、暂停恢复和无效回执。
 
 ### 文件所有权
 

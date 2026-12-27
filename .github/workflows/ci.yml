@@ -72,7 +72,8 @@ jobs:
             real_legacy_hash_rewrite_preserves_audio_text_and_compressed_attachments \
             real_mixed_album_can_replace_the_photo_with_a_video_frame \
             real_video_covers_and_original_replies_resume_independently \
-            real_video_album_replies_keep_videos_together_and_photos_separate \
+            real_video_album_replies_keep_selected_originals_with_all_three_videos \
+            real_retained_photos_and_two_videos_reply_in_albums_in_both_chats \
             real_playable_video_retains_original_bytes_and_codec_for_both_routes \
             real_mp4_index_container_and_audio_repairs_never_reencode_video_packets \
             real_telegram_video_hint_differs_from_mime_and_respects_explicit_modes \

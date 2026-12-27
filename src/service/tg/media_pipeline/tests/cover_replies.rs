@@ -50,9 +50,9 @@ async fn real_video_covers_and_original_replies_resume_independently() {
         batch[3].caption = "同组文案".into();
         let media = prepare_media(&task, &batch).await.unwrap();
         let (publisher, requests, handle) =
-            mock_publisher(vec![album(51..53), reply(53), album(54..54 + n)]).await;
+            mock_publisher(vec![album(51..53), album(54..54 + n)]).await;
         let journal = Checkpoints {
-            pause_after: Some(2),
+            pause_after: Some(1),
             ..Default::default()
         };
         assert!(
@@ -63,7 +63,11 @@ async fn real_video_covers_and_original_replies_resume_independently() {
         let saved = serde_json::to_vec(journal.saved.lock().unwrap().last().unwrap()).unwrap();
         let mut restored: Vec<TgDownloadRecord> = serde_json::from_slice(&saved).unwrap();
         assert_eq!(restored[1].cover_message_ids, [51, 52]);
-        assert_eq!(restored[1].published_message_ids, [53]);
+        // A previous release could send the video separately before a pause.
+        // Preserve that receipt and send only the unconfirmed originals.
+        assert!(restored.iter().all(|r| r.published_message_ids.is_empty()));
+        restored[1].published_message_ids = vec![53];
+        receipts::validate(&task, &restored).unwrap();
         assert!(restored.iter().all(|r| r.cover_published
             && !r.cover_image_confirmed
             && r.publish_root_message_id == Some(51)));
@@ -102,7 +106,7 @@ async fn real_video_covers_and_original_replies_resume_independently() {
         let log = requests.lock().unwrap();
         assert_eq!(
             log.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
-            ["sendMediaGroup", "sendVideo", "sendMediaGroup"]
+            ["sendMediaGroup", "sendMediaGroup"]
         );
         assert!(log[0].1.contains("同组文案"));
         assert!(!log[0].1.contains("reply_to_message_id"));
@@ -113,13 +117,12 @@ async fn real_video_covers_and_original_replies_resume_independently() {
         let original = std::fs::read(&media[0].processed_path).unwrap();
         let image = String::from_utf8_lossy(&original);
         assert!(!log[0].1.contains(image.as_ref()));
-        assert_eq!(log[2].1.matches(image.as_ref()).count(), n as usize);
-        for entry in &log[1..] {
-            assert!(entry
-                .1
-                .contains("name=\"reply_to_message_id\"\r\n\r\n51\r\n"));
-            assert!(!entry.1.contains("同组文案"));
-        }
+        assert_eq!(log[1].1.matches(image.as_ref()).count(), n as usize);
+        assert!(log[1]
+            .1
+            .contains("name=\"reply_to_message_id\"\r\n\r\n51\r\n"));
+        assert!(!log[1].1.contains("同组文案"));
+        assert!(!log[1].1.contains(r#""type":"video""#));
         handle.abort();
     }
 }
@@ -170,17 +173,25 @@ async fn original_photo_replies_without_video_require_a_title_and_keep_distinct_
 
 #[tokio::test]
 #[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
-async fn real_video_album_replies_keep_videos_together_and_photos_separate() {
+async fn real_video_album_replies_keep_selected_originals_with_all_three_videos() {
     let dir = TempDir::new();
     let first = fixture_video(&dir, "first.mp4", "color=c=red:s=160x96:r=12:d=2", &[]).await;
     let second = fixture_video(&dir, "second.mp4", "color=c=blue:s=160x96:r=12:d=2", &[]).await;
-    for source in ["video", "video_reply", "original", "auto"] {
+    let third = fixture_video(&dir, "third.mp4", "color=c=green:s=160x96:r=12:d=2", &[]).await;
+    for (source, limit, kept) in [
+        ("video", None, vec![2, 4, 5]),
+        ("video_reply", None, vec![1, 2, 3, 4, 5]),
+        ("video_reply", Some(1), vec![1, 2, 4, 5]),
+        ("original", None, vec![2, 4, 5]),
+        ("auto", None, vec![2, 4, 5]),
+    ] {
         let mut task = filter_task();
         task.rules.publish_mode = "cover_reply".into();
         task.rules.group_mode = "album".into();
         task.rules.cover_source = source.into();
         task.rules.cover_layout = "original".into();
-        task.rules.cover_count = 2;
+        task.rules.cover_count = 6;
+        task.rules.cover_reply_image_limit = limit;
         task.rules.upload_mode = "bot".into();
         task.rules.validate_rules().unwrap();
         let mut batch = vec![
@@ -188,13 +199,20 @@ async fn real_video_album_replies_keep_videos_together_and_photos_separate() {
             video_row(&dir, 2, &first, true),
             file_record(&dir, 3, "image"),
             video_row(&dir, 4, &second, true),
+            video_row(&dir, 5, &third, true),
         ];
         batch[0].caption = "相册标题".into();
         batch[1].caption = "第一段说明".into();
+        batch[2].caption = "第二张图的说明".into();
         batch[3].caption = "第二段说明".into();
         let media = prepare_media(&task, &batch).await.unwrap();
-        let (publisher, requests, handle) =
-            mock_publisher(vec![album(51..53), album(53..55), album(55..57)]).await;
+        let generated = matches!(source, "video" | "video_reply");
+        let count = if generated { 6 } else { 2 };
+        let (publisher, requests, handle) = mock_publisher(vec![
+            album_response(-123, 51..51 + count, "covers"),
+            album_response(-123, 61..61 + kept.len() as i32, "replies"),
+        ])
+        .await;
         let journal = Checkpoints::default();
         assert!(
             publish_prepared(&task, &publisher, &mut batch, &media, &journal)
@@ -202,30 +220,83 @@ async fn real_video_album_replies_keep_videos_together_and_photos_separate() {
                 .unwrap()
         );
         let log = requests.lock().unwrap();
-        assert_eq!(log.len(), if source == "video_reply" { 3 } else { 2 });
+        assert_eq!(log.len(), 2);
         assert!(log.iter().all(|(method, _)| method == "sendMediaGroup"));
         assert!(log[0].1.contains("相册标题"));
-        assert_eq!(log[0].1.matches(r#""type":"photo""#).count(), 2);
-        assert_eq!(log[1].1.matches(r#""type":"video""#).count(), 2);
+        assert_eq!(
+            log[0].1.matches(r#""type":"photo""#).count(),
+            count as usize
+        );
+        assert_eq!(log[1].1.matches(r#""type":"video""#).count(), 3);
+        assert_eq!(
+            log[1].1.matches(r#""type":"photo""#).count(),
+            kept.len() - 3
+        );
         assert_eq!(log[1].1.matches("第一段说明").count(), 1);
         assert_eq!(log[1].1.matches("第二段说明").count(), 1);
-        for entry in &log[1..] {
-            assert!(entry
-                .1
-                .contains("name=\"reply_to_message_id\"\r\n\r\n51\r\n"));
-            assert!(!entry.1.contains("相册标题"));
+        assert_eq!(log[1].1.contains("第二张图的说明"), kept.contains(&3));
+        assert!(log[1]
+            .1
+            .contains("name=\"reply_to_message_id\"\r\n\r\n51\r\n"));
+        assert!(!log[1].1.contains("相册标题"));
+        if generated {
+            assert_eq!(batch[1].cover_message_ids, [51, 52]);
+            assert_eq!(batch[3].cover_message_ids, [53, 54]);
+            assert_eq!(batch[4].cover_message_ids, [55, 56]);
         }
-        assert_eq!(batch[1].published_message_ids, [53]);
-        assert_eq!(batch[3].published_message_ids, [54]);
-        if source == "video_reply" {
-            assert_eq!(log[2].1.matches(r#""type":"photo""#).count(), 2);
-            assert_eq!(batch[0].published_message_ids, [55]);
-            assert_eq!(batch[2].published_message_ids, [56]);
+        for row in &batch {
+            assert_eq!(row.publish_root_message_id, Some(51));
+            if let Some(pos) = kept.iter().position(|id| *id == row.message_id) {
+                assert_eq!(row.published_message_ids, [61 + pos as i32]);
+                assert_eq!(row.published_album_id.as_deref(), Some("replies"));
+            } else if generated {
+                assert!(row.published_message_ids.is_empty() && !row.cover_image_reply);
+                assert!(row.published_album_id.is_none());
+            } else {
+                assert!(row.cover_image_confirmed);
+                assert_eq!(row.published_album_id.as_deref(), Some("covers"));
+            }
         }
         receipts::validate(&task, &batch).unwrap();
         assert!(batch.iter().all(|r| !needs_primary(r, &task.rules)));
         handle.abort();
     }
+}
+
+#[test]
+fn mixed_replies_preserve_source_order_limits_and_media_compatibility() {
+    let mut rules = filter_task().rules;
+    rules.publish_mode = "cover_reply".into();
+    rules.cover_source = "video_reply".into();
+    rules.cover_reply_image_limit = Some(1);
+    let mut batch = ["video", "image", "video", "image", "video"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| download_record(5 - i as i32, Some(7), kind, vec![]))
+        .collect::<Vec<_>>();
+    batch[3].caption = "图片说明".into();
+    cover_replies::select_image_replies(&mut batch, &rules);
+    assert!(batch[3].cover_image_reply && !batch[1].cover_image_reply);
+    let mut pending = batch
+        .iter()
+        .map(upload_item)
+        .enumerate()
+        .filter(|(i, m)| m.media_type == "video" || batch[*i].cover_image_reply)
+        .collect::<Vec<_>>();
+    let ids = |items: &[(usize, PreparedMedia)]| {
+        items.iter().map(|(_, m)| m.message_id).collect::<Vec<_>>()
+    };
+    let mixed = cover_replies::reply_ranges(&mut pending, &batch, &rules);
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(ids(&pending[mixed[0].clone()]), [1, 2, 3, 5]);
+    rules.image_send_mode = "document".into();
+    let split = cover_replies::reply_ranges(&mut pending, &batch, &rules);
+    assert_eq!(split, [0..3, 3..4]);
+    assert_eq!(ids(&pending), [1, 3, 5, 2]);
+    rules.group_mode = "message".into();
+    assert!(cover_replies::reply_ranges(&mut pending, &batch, &rules)
+        .iter()
+        .all(|r| r.len() == 1));
 }
 
 #[test]

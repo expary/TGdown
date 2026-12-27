@@ -12,7 +12,7 @@ import {
 } from 'element-plus'
 import type { TgTemplateRules } from '@/api/tgdownload'
 import { BaseButton } from '@/components/Button'
-import { coverSummary } from '../rules'
+import { canMixReplies, coverSummary } from '../rules'
 
 const rules = defineModel<TgTemplateRules>({ required: true })
 const visible = ref(false)
@@ -28,12 +28,12 @@ const choices = [
   {
     value: 'video',
     title: '生成新封面，不发原图',
-    hint: '从视频取帧，原图不发到目标群，来源消息不变。'
+    hint: '从同组视频取帧，只将视频整组回复到新封面。'
   },
   {
     value: 'video_reply',
-    title: '生成新封面，原图作为回复',
-    hint: '从视频取帧，视频和原图分别回复到新封面。'
+    title: '生成新封面，视频和原图同组回复',
+    hint: '从同组视频取帧，视频和保留的原图按原顺序组成一个相册。'
   }
 ]
 const validCount = (value: number) => Number.isInteger(value) && value >= 1 && value <= 12
@@ -136,10 +136,17 @@ defineExpose({ open })
         </ElSelect>
       </div>
       <ElCheckbox v-if="choice === 'original'" v-model="fallback">没有原图时从视频取帧</ElCheckbox>
-      <p v-else class="cover-hint">每组单独计数，不影响视频预览。纯图片组没有文案时会停止发布。</p>
+      <p v-else class="cover-hint"
+        >每组共用封面张数，来源消息不变。纯图片组没有文案时会停止发布。</p
+      >
       <p v-if="!valid" class="cover-hint cover-warning" role="alert">请填写 1 到 12 之间的整数。</p>
       <p v-if="rules.group_mode === 'message'" class="cover-hint cover-warning"
         >当前按单条消息处理。要让原图和视频同组，请在「消息范围」选择「按 Telegram 相册」。</p
+      >
+      <p
+        v-else-if="choice === 'video_reply' && !canMixReplies(rules)"
+        class="cover-hint cover-warning"
+        >当前视频和图片会分开发送。要同组回复，请将视频设为「视频」，图片设为「照片」。</p
       >
     </template>
     <p v-else class="cover-hint">不使用图片封面，也不发送原图。有文案时先发文案，视频作为回复。</p>

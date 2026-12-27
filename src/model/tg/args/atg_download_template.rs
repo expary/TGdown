@@ -45,7 +45,7 @@ pub struct TgTemplateRules {
     pub publish_mode: String,
     pub video_send_mode: String,
     pub image_send_mode: String,
-    /// Generate a short preview video and a reply album of sampled frames.
+    /// Generate preview clips and optional sampled frames in the preview chat.
     pub preview_enabled: bool,
     pub preview_duration_secs: u16,
     pub preview_frame_count: u8,

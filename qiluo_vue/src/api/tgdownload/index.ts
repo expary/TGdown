@@ -157,6 +157,7 @@ export interface TgDownloadRecord {
   processed_path?: string | null
   publish_status?: string | null
   published_message_ids?: number[]
+  published_album_id?: string
   sent_as_document?: boolean
   publish_root_message_id?: number | null
   publish_in_progress?: boolean
@@ -166,6 +167,8 @@ export interface TgDownloadRecord {
   cover_frames_sent?: number
   preview_published?: boolean
   preview_root_message_id?: number | null
+  preview_album_id?: string
+  preview_reply_to_message_id?: number
   preview_frames_sent?: number
 }
 

@@ -103,6 +103,12 @@ pub(super) fn merge_batch(
             || (current.sent_as_document && !record.sent_as_document)
             || current.media_type != record.media_type
             || current.grouped_id != record.grouped_id
+            || current.published_album_id.is_some()
+                && current.published_album_id != record.published_album_id
+            || current.preview_album_id.is_some()
+                && current.preview_album_id != record.preview_album_id
+            || current.preview_reply_to_message_id.is_some()
+                && current.preview_reply_to_message_id != record.preview_reply_to_message_id
             || !record
                 .published_message_ids
                 .starts_with(&current.published_message_ids)
@@ -261,6 +267,7 @@ pub(super) fn stage_page_at(
                 checksum: None,
                 checksum_algorithm: None,
                 published_message_ids: Vec::new(),
+                published_album_id: None,
                 sent_as_document: false,
                 cover_message_ids: Vec::new(),
                 preview_frame_message_ids: Vec::new(),
@@ -273,6 +280,8 @@ pub(super) fn stage_page_at(
                 publish_in_progress: false,
                 preview_published: false,
                 preview_root_message_id: None,
+                preview_reply_to_message_id: None,
+                preview_album_id: None,
                 preview_frames_sent: 0,
                 media_type: item.media_type,
                 caption: item.caption,

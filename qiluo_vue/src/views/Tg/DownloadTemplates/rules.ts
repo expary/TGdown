@@ -88,6 +88,10 @@ export const normalizeRules = (value?: TgTemplateRules | null): TgTemplateRules 
   caption_replacements: value?.caption_replacements?.map((item) => ({ ...item })) || []
 })
 
+export const canMixReplies = (rules: TgTemplateRules) =>
+  rules.group_mode !== 'message' &&
+  (rules.video_send_mode === 'document') === (rules.image_send_mode === 'document')
+
 export const coverSummary = (rules: TgTemplateRules) => {
   const count = rules.cover_count
   switch (rules.cover_source) {
@@ -97,15 +101,17 @@ export const coverSummary = (rules: TgTemplateRules) => {
       return '仅用原图 · 最多 ' + count + ' 张'
     case 'video':
       return '生成 ' + count + ' 张新封面 · 不发原图'
-    case 'video_reply':
+    case 'video_reply': {
+      const photos = rules.cover_reply_image_limit
+        ? '前 ' + rules.cover_reply_image_limit + ' 张原图'
+        : '全部原图'
       return (
         '生成 ' +
         count +
         ' 张新封面 · ' +
-        (rules.cover_reply_image_limit
-          ? '回复前 ' + rules.cover_reply_image_limit + ' 张原图'
-          : '回复全部原图')
+        (canMixReplies(rules) ? '视频与' + photos + '同组回复' : '保留' + photos)
       )
+    }
     default:
       return '优先原图 · 最多 ' + count + ' 张 · 无图时从视频取帧'
   }

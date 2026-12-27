@@ -352,13 +352,16 @@ const passed = []
   assert.equal(s.rules.value.include_album_siblings, false)
   passed.push('switching modes keeps monitoring, filters and independent draft settings')
   const covers = {
-    ...s.rules.value, cover_count: 2, cover_source: 'video_reply', cover_reply_image_limit: 3
+    ...s.rules.value, group_mode: 'album', cover_count: 2, cover_source: 'video_reply', cover_reply_image_limit: 3
   }
   assert.equal(rules.rulesForSave(covers).cover_reply_image_limit, 3)
   assert.equal(rules.rulesForSave({ ...covers, cover_source: 'video' }).cover_reply_image_limit, undefined)
   assert.equal(rules.rulesForSave({ ...covers, publish_mode: 'album' }).cover_reply_image_limit, undefined)
   assert.equal(covers.cover_reply_image_limit, 3)
-  assert.match(rules.coverSummary(covers), /生成 2 张新封面 · 回复前 3 张原图/)
+  assert.match(rules.coverSummary(covers), /生成 2 张新封面 · 视频与前 3 张原图同组回复/)
+  assert.match(rules.coverSummary({ ...covers, cover_reply_image_limit: null }), /视频与全部原图同组回复/)
+  assert.doesNotMatch(rules.coverSummary({ ...covers, group_mode: 'message' }), /同组回复/)
+  assert.doesNotMatch(rules.coverSummary({ ...covers, image_send_mode: 'document' }), /同组回复/)
   passed.push('cover counts and original reply limits are independent and never leak to other modes')
   for (const publish_mode of ['none', 'forward', 'album']) {
     const draft = { ...s.rules.value, publish_mode, preview_enabled: false }

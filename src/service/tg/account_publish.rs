@@ -6,6 +6,7 @@
 use super::delivery_error::{SendFailure, SendResult};
 use super::formatted_text::Caption;
 use super::media_pipeline::video::Video;
+use super::receipts::Publication;
 use crate::common::error::{Error, Result};
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::service::tg::transfer::{
@@ -25,7 +26,7 @@ use tokio::fs::File;
 mod album;
 mod upload;
 
-const ALBUM_LIMIT: usize = 10;
+pub(super) const ALBUM_LIMIT: usize = 10;
 // Match grammers 0.12 for small files, including any later album repair.
 const PART_BYTES: u64 = 512 * 1024;
 const BIG_FILE_SIZE: usize = 10 * 1024 * 1024;
@@ -334,9 +335,9 @@ pub(super) async fn send_account_album(
     caption: Option<&Caption>,
     reply_to: Option<i32>,
     send_mode: &str,
-) -> SendResult<Vec<i32>> {
+) -> SendResult<Publication> {
     if items.is_empty() {
-        return Ok(Vec::new());
+        return Err(Error::bad_request("不能发送空相册").into());
     }
     if items.len() > ALBUM_LIMIT {
         return Err(Error::bad_request("单次 Telegram 相册最多发送 10 个媒体").into());
@@ -406,7 +407,12 @@ pub(super) async fn send_account_album(
             check_account_receipt(item, i + 1, message);
         }
     }
-    Ok(ids)
+    Ok(Publication::album(
+        ids,
+        sent.iter()
+            .map(|entry| entry.as_ref()?.grouped_id().map(|id| id.to_string())),
+        reply_to,
+    ))
 }
 
 /// A missing position must never shift later Telegram IDs to a different source.

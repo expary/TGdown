@@ -29,18 +29,19 @@ pub(super) fn select_image_replies(batch: &mut [TgDownloadRecord], rules: &TgTem
     let limit = rules
         .cover_reply_image_limit
         .map_or(usize::MAX, usize::from);
-    for record in batch
+    let mut photos: Vec<_> = batch
         .iter_mut()
         .filter(|r| r.media_type == "image")
-        .take(limit)
-    {
+        .collect();
+    // Download order can be newest first. Apply the limit in album order.
+    photos.sort_unstable_by_key(|r| r.message_id);
+    for record in photos.into_iter().take(limit) {
         record.cover_image_reply = true;
     }
 }
 
-/// Preserve each source album and attach every video in it to the same root.
-/// A video and a photo can both be Visual after preflight, but a photo chosen
-/// as an original reply must never become part of the video album.
+/// A generated cover is the parent, never a member of the reply album.
+/// Keep retained photos interleaved with their videos, including captions.
 pub(super) fn reply_ranges(
     pending: &mut [(usize, PreparedMedia)],
     batch: &[TgDownloadRecord],
@@ -54,30 +55,41 @@ pub(super) fn reply_ranges(
             && batch[*a].grouped_id.is_some()
             && batch[*a].grouped_id == batch[*b].grouped_id
     }) {
-        // Video replies come before any retained photos. For text replies,
-        // keep the first video's position and bring its siblings alongside it.
-        let start = if rules.reply_with_images() {
-            0
-        } else {
-            album.iter().position(is_video).unwrap_or(album.len())
+        let with_videos = rules.reply_with_images() && album.iter().any(is_video);
+        let class = |row @ (i, item): &(usize, PreparedMedia)| {
+            let photo =
+                batch[*i].cover_image_reply && (with_videos || item.caption.text.trim().is_empty());
+            if !is_video(row) && !photo {
+                return account_publish::AlbumClass::Standalone;
+            }
+            account_publish::album_class(
+                &item.media_type,
+                media_send_mode(item, rules),
+                &item.file_name,
+            )
         };
-        album[start..].sort_by_key(|item| !is_video(item));
-        for part in album.chunk_by(|a, b| is_video(a) == is_video(b)) {
-            let groups = account_publish::compatible_album_ranges(part, |row @ (i, item)| {
-                let group_photo =
-                    batch[*i].cover_image_reply && item.caption.text.trim().is_empty();
-                if !is_video(row) && !group_photo {
-                    return account_publish::AlbumClass::Standalone;
-                }
-                account_publish::album_class(
-                    &item.media_type,
-                    media_send_mode(item, rules),
-                    &item.file_name,
+        if rules.publish_mode == "cover_reply"
+            && matches!(rules.cover_source.as_str(), "video" | "video_reply")
+        {
+            // A photo sent as a document must not split two playable videos.
+            // Source IDs restore order even for newest-first history scans.
+            album.sort_by_key(|item| {
+                (
+                    match class(item) {
+                        account_publish::AlbumClass::Visual => 0,
+                        account_publish::AlbumClass::Document => 1,
+                        account_publish::AlbumClass::Standalone => 2,
+                    },
+                    item.1.message_id,
                 )
             });
-            ranges.extend(groups.into_iter().map(|r| offset + r.start..offset + r.end));
-            offset += part.len();
+        } else if let Some(start) = album.iter().position(is_video) {
+            // Text replies keep the first video's position and group its siblings.
+            album[start..].sort_by_key(|item| !is_video(item));
         }
+        let groups = account_publish::compatible_album_ranges(album, class);
+        ranges.extend(groups.into_iter().map(|r| offset + r.start..offset + r.end));
+        offset += album.len();
     }
     ranges
 }
@@ -116,7 +128,7 @@ pub(super) async fn prepare_covers(
         let total = rules.cover_count as usize;
         let video_count = videos.len();
         for (index, video) in videos.into_iter().take(total).enumerate() {
-            let count = total / video_count + usize::from(index < total % video_count);
+            let count = super::frame_share(total, video_count, index);
             let frames = extract_video_covers(
                 &video.processed_path,
                 video.message_id,
@@ -196,7 +208,8 @@ pub(super) async fn publish_root(
         let id = target
             .send(&[], Some(title), None)
             .await
-            .map_err(|e| e.for_sources("标题发送", &sources))?[0];
+            .map_err(|e| e.for_sources("标题发送", &sources))?
+            .ids[0];
         receipts::check_new(batch, &[id], false, scope)
             .map_err(|e| SendFailure::submitted(e).for_sources("标题发送", &sources))?;
         if let Some(owner) = batch.iter_mut().find(|r| r.message_id == sources[0]) {
@@ -236,7 +249,7 @@ pub(super) async fn publish_root(
         {
             return Ok(false);
         }
-        let ids = target
+        let super::Publication { ids, album_id } = target
             .send(
                 chunk,
                 Some(if done == 0 { title } else { Caption::empty() }),
@@ -254,6 +267,7 @@ pub(super) async fn publish_root(
                 .find(|r| r.media_type == "image" && r.message_id == cover.message_id)
             {
                 record_upload(record, cover, rules, receipt);
+                record.published_album_id.clone_from(&album_id);
                 record.cover_image_confirmed = true;
             } else if let Some(owner) = batch.iter_mut().find(|r| r.message_id == cover.message_id)
             {

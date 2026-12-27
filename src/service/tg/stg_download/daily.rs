@@ -88,6 +88,7 @@ pub(super) fn validate(
                 && (record.publish_in_progress
                     || !record.published_message_ids.is_empty()
                     || record.preview_published
+                    || record.preview_reply_to_message_id.is_some()
                     || record.message_id > cursor(task).unwrap_or_default())
         {
             return Err(invalid());

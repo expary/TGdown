@@ -178,7 +178,7 @@ async fn bot_upload_waits_for_single_and_album_receipts_then_releases_every_scop
                         &rules,
                     )
                     .await
-                    .map(|id| vec![id])
+                    .map(Publication::single)
                 } else {
                     send_album(
                         &client, &base, "fixture", "-123", &items, None, None, &rules,

@@ -89,7 +89,7 @@ async fn bot_album_uses_one_unique_file_part_per_photo() {
         .send(&media, Some(&Caption::plain("album")), None)
         .await
         .unwrap();
-    assert_eq!(ids, vec![701, 702]);
+    assert_eq!(ids.ids, vec![701, 702]);
     let log = requests.lock().unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].0, "sendMediaGroup");

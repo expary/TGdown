@@ -128,7 +128,17 @@ onBeforeUnmount(() => {
     </span>
     <span v-else class="tg-template__hint"
       >例如 9 分钟视频取 9 帧，会按时间均匀分段抽取。设为 0 则仅发预览视频。</span
-    > </div
+    >
+    <span
+      v-if="rules.publish_mode === 'cover_reply' && rules.group_mode !== 'message'"
+      class="tg-template__hint"
+    >
+      {{
+        rules.preview_frame_count
+          ? '同一相册有多段视频时，整组共用取帧数量。预览群先发截图，再用一个视频相册回复首张截图。'
+          : '同一相册的多段预览视频合并发送。'
+      }}
+    </span> </div
   ><div class="tg-template__field"
     ><span>{{ rules.upload_mode === 'bot' ? '查询群组的账号' : '发送账号' }}</span
     ><TgIdentitySelect

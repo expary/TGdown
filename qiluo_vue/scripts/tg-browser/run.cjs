@@ -319,24 +319,32 @@ async function run(origin) {
       assert.equal(await count.inputValue(), '4')
       await change(count, '')
       assert.equal(await popup.getByRole('button', { name: '应用设置' }).isDisabled(), true)
-      await change(count, '2')
-      await popup.getByText('生成新封面，原图作为回复').click()
+      await change(count, '6')
+      await popup.getByText('生成新封面，视频和原图同组回复').click()
+      await popup.getByText(/视频和保留的原图按原顺序组成一个相册/).waitFor()
       assert.equal(await limit.count(), 0)
+      await page.setViewportSize({ width: 803, height: 780 })
+      await select(popup, '封面比例', '保持原始比例')
+      assert.ok(await popup.evaluate((el) => el.scrollWidth <= el.clientWidth))
+      if (process.env.TG_QA_OUTPUT) {
+        await page.screenshot({ animations: 'disabled', path: path.join(process.env.TG_QA_OUTPUT, 'mixed-reply.png') })
+      }
+      await page.setViewportSize({ width: 1258, height: 960 })
+      await change(count, '2')
       await popup.getByText('全部原图').click()
       await change(limit, '3')
-      await select(popup, '封面比例', '保持原始比例')
       if (process.env.TG_QA_OUTPUT) {
         await page.screenshot({ animations: 'disabled', path: path.join(process.env.TG_QA_OUTPUT, 'cover-mode.png') })
       }
       await finish()
       assert.equal(saved, undefined)
       await tab('文案与封面')
-      await dialog.locator('#pane-caption').getByText('生成 2 张新封面 · 回复前 3 张原图').waitFor()
+      await dialog.locator('#pane-caption').getByText('生成 2 张新封面 · 视频与前 3 张原图同组回复').waitFor()
       await configure()
       await change(count, '7')
       await finish('取消')
       await save()
-      await page.getByRole('article', { name: saved.name }).getByText('生成 2 张新封面 · 回复前 3 张原图').waitFor()
+      await page.getByRole('article', { name: saved.name }).getByText('生成 2 张新封面 · 视频与前 3 张原图同组回复').waitFor()
       assert.equal(saved.rules.publish_mode, 'cover_reply')
       assert.equal(saved.rules.cover_source, 'video_reply')
       assert.equal(saved.rules.cover_count, 2)
@@ -348,6 +356,8 @@ async function run(origin) {
       assert.equal(await count.inputValue(), '2')
       assert.equal(await limit.inputValue(), '3')
       await popup.getByText('生成新封面，不发原图').click()
+      await popup.getByText(/只将视频整组回复到新封面/).waitFor()
+      assert.equal(await limit.count(), 0)
       await change(count, '12')
       await finish()
       await save()
@@ -602,6 +612,45 @@ async function run(origin) {
       const bounds=await preview.boundingBox()
       assert.ok(bounds.x>=0 && bounds.x+bounds.width<=375)
       if(process.env.TG_QA_OUTPUT)await page.screenshot({animations:'disabled',path:path.join(process.env.TG_QA_OUTPUT,'source-caption.png')})
+    })
+    await test('album receipts distinguish source, destination and preview parents', async ({ page, open }) => {
+      await page.setViewportSize({ width: 1258, height: 960 })
+      const task = {
+        task_id: '752', account_id: 'A', peer_id: '-123', target_chat_id: '-456',
+        monitor: false, order: 'asc', downloaded_count: 3, target_count: 3, status: 'completed',
+        rules: { publish_mode: 'cover_reply', preview_enabled: true, group_mode: 'album' }
+      }
+      const base = {
+        status: 'downloaded', cover_published: true, publish_root_message_id: 448,
+        grouped_id: '9007199254740993'
+      }
+      const records = [
+        ...[0, 1].map((i) => ({
+          ...base, message_id: 17 + i, file_name: 'video-' + i + '.mp4', media_type: 'video',
+          published_message_ids: [454 + i], published_album_id: '9007199254740995',
+          preview_album_id: '9007199254740997', preview_reply_to_message_id: 460,
+          preview_published: true, preview_frames_sent: 5 - i, preview_root_message_id: 469 + i
+        })),
+        { ...base, message_id: 19, file_name: 'photo.jpg', media_type: 'image',
+          cover_image_reply: true, published_message_ids: [456], published_album_id: '9007199254740995' }
+      ]
+      await open('download', async (url) => {
+        if (url.pathname.endsWith('/tasks')) return { data: { list: [task] } }
+        if (url.pathname.endsWith('/tasks/detail')) return { data: { task, records } }
+      })
+      await page.getByRole('button', { name: '下载记录', exact: true }).click()
+      await page.getByText('原图回复 456', { exact: true }).waitFor()
+      for (const [label, id, parent, count] of [
+        ['目标', '9007199254740995', 448, 3], ['预览', '9007199254740997', 460, 2]
+      ]) {
+        const receipts = page.getByTitle(label + '相册 ID ' + id, { exact: true })
+        assert.equal(await receipts.count(), count)
+        assert.ok((await receipts.allTextContents()).every((s) => s.includes('回复 #' + parent)))
+      }
+      assert.equal(await page.locator('.tg-download__album-receipt').count(), 5)
+      if (process.env.TG_QA_OUTPUT) {
+        await page.screenshot({ animations: 'disabled', path: path.join(process.env.TG_QA_OUTPUT, 'grouped-preview.png') })
+      }
     })
     await test('preview receipts and cancel resume', async ({ page, open, calls }) => {
       const task = {

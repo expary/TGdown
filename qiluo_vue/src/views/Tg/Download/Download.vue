@@ -1555,7 +1555,7 @@ onUnmounted(() => {
               :stale="!!tasksError || !!detailError"
               :error="row.error"
             /> </template></ElTableColumn
-        ><ElTableColumn v-if="!detailIsForward" label="文件名" min-width="180" show-overflow-tooltip
+        ><ElTableColumn v-if="!detailIsForward" label="文件名" min-width="168" show-overflow-tooltip
           ><template #default="{ row }">{{
             displayFileName(row.file_name)
           }}</template></ElTableColumn
@@ -1563,7 +1563,7 @@ onUnmounted(() => {
           ><template #default="{ row }">{{
             recordMediaTypeLabel(row.media_type)
           }}</template></ElTableColumn
-        ><ElTableColumn label="消息文字" min-width="116" show-overflow-tooltip
+        ><ElTableColumn label="消息文字" min-width="104" show-overflow-tooltip
           ><template #default="{ row }">
             <SourceCaption
               v-if="row.caption && row.caption_entities?.length"
@@ -1606,10 +1606,23 @@ onUnmounted(() => {
         ><ElTableColumn
           v-if="detailTask?.rules?.publish_mode && detailTask.rules.publish_mode !== 'none'"
           :label="detailIsForward ? '转发回执' : '发布回执'"
-          min-width="100"
+          min-width="124"
           show-overflow-tooltip
           ><template #default="{ row }">
             <span>{{ publishReceiptLabel(row) }}</span>
+            <small
+              v-if="row.published_album_id"
+              class="tg-download__album-receipt"
+              :title="'目标相册 ID ' + row.published_album_id"
+              >相册<template
+                v-if="
+                  row.publish_root_message_id &&
+                  (row.cover_image_reply || (row.cover_published && row.media_type === 'video'))
+                "
+              >
+                · 回复 #{{ row.publish_root_message_id }}</template
+              ></small
+            >
             <div v-if="row.sent_as_document && row.published_message_ids?.length">按文件发送</div>
           </template></ElTableColumn
         ><ElTableColumn
@@ -1623,7 +1636,19 @@ onUnmounted(() => {
               {{ row.preview_published ? '完成' : '未完成' }} · 消息
               {{ row.preview_root_message_id }} · 已发 {{ row.preview_frames_sent ?? 0 }} 帧
             </span>
+            <span v-else-if="row.preview_reply_to_message_id">
+              截图 #{{ row.preview_reply_to_message_id }} ·
+              {{ row.publish_in_progress ? '待核对' : '待发视频' }}
+            </span>
             <span v-else>{{ row.publish_in_progress ? '待核对' : '未确认' }}</span>
+            <small
+              v-if="row.preview_album_id"
+              class="tg-download__album-receipt"
+              :title="'预览相册 ID ' + row.preview_album_id"
+              >相册<template v-if="row.preview_reply_to_message_id">
+                · 回复 #{{ row.preview_reply_to_message_id }}</template
+              ></small
+            >
           </template></ElTableColumn
         ><ElTableColumn v-if="!detailIsForward" label="去重" width="60"
           ><template #default="{ row }">{{
@@ -1806,6 +1831,12 @@ onUnmounted(() => {
 .tg-download__records .cell {
   padding: 0 8px;
   font-size: 13px;
+}
+.tg-download__album-receipt {
+  display: block;
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 18px;
 }
 .tg-download__records .el-table__empty-block {
   min-height: 92px;

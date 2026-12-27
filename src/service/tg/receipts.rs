@@ -6,6 +6,45 @@ use crate::model::tg::args::atg_download::{TgDownloadRecord as Record, TgDownloa
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use std::collections::{HashMap, HashSet};
 
+/// One Telegram response. Only a common ID returned for every member proves
+/// an album. Missing metadata must never cause a delivered request to retry.
+#[derive(Debug)]
+pub(super) struct Publication {
+    pub ids: Vec<i32>,
+    pub album_id: Option<String>,
+}
+
+impl Publication {
+    pub fn single(id: i32) -> Self {
+        Self {
+            ids: vec![id],
+            album_id: None,
+        }
+    }
+
+    pub fn album(
+        ids: Vec<i32>,
+        groups: impl ExactSizeIterator<Item = Option<String>>,
+        reply_to: Option<i32>,
+    ) -> Self {
+        let mut groups = groups;
+        let album_id = (ids.len() >= 2 && groups.len() == ids.len())
+            .then(|| groups.next().flatten())
+            .flatten()
+            .filter(|id| !id.trim().is_empty() && groups.all(|g| g.as_ref() == Some(id)));
+        if let Some(album) = &album_id {
+            tracing::info!(%album, count=ids.len(), first=ids[0], ?reply_to, "Telegram 已确认整组相册");
+        } else {
+            tracing::warn!(
+                count = ids.len(),
+                ?reply_to,
+                "Telegram 消息已确认，未返回一致的相册编号，保留回执且不重发"
+            );
+        }
+        Self { ids, album_id }
+    }
+}
+
 pub(super) fn confirmed(ids: &[i32]) -> bool {
     match ids {
         [] => false,
@@ -104,8 +143,19 @@ fn check_record(r: &Record, preview: bool) -> Result<()> {
         || r.publish_root_message_id.is_some_and(|id| id <= 0)
         || r.preview_root_message_id.is_some_and(|id| id <= 0)
         || (preview
-            && (r.preview_published || r.preview_frames_sent > 0)
+            && (r.preview_published
+                || (r.preview_frames_sent > 0 && r.preview_reply_to_message_id.is_none()))
             && r.preview_root_message_id.is_none())
+        || (r.published_album_id.is_some() && r.published_message_ids.is_empty())
+        || (r.preview_album_id.is_some() && r.preview_root_message_id.is_none())
+        || r.preview_reply_to_message_id.is_some_and(|root| {
+            !preview
+                || r.media_type != "video"
+                || r.grouped_id.is_none()
+                || root <= 0
+                || r.preview_frames_sent != r.preview_frame_message_ids.len()
+                || r.preview_published != r.preview_root_message_id.is_some()
+        })
         || r.preview_frame_message_ids.len() > r.preview_frames_sent
     {
         return Err(conflict(r.message_id));
@@ -123,6 +173,9 @@ impl Index {
     ) -> Result<Self> {
         let mut index = Self::default();
         let current = Scope::for_task(task);
+        // A daily limit can divide one source album across multiple days.
+        // Each delivery must refer to its own real frame in the preview chat.
+        let mut parents = HashMap::new();
         for r in records {
             let (scope, preview) = match task.delivery_window(r.message_id) {
                 Some(window) => (
@@ -136,11 +189,24 @@ impl Index {
                 None => (current, task.rules.preview_enabled),
             };
             check_record(r, preview)?;
+            if let Some(root) = r.preview_reply_to_message_id {
+                let delivery = (
+                    scope.preview_chat,
+                    r.grouped_id,
+                    r.publish_root_message_id,
+                    root,
+                );
+                let (_, found) = parents.entry(delivery).or_insert((r.message_id, false));
+                *found |= r.preview_frame_message_ids.first() == Some(&root);
+            }
             for key in keys(r, scope) {
                 if key.1 <= 0 || index.0.insert(key, r.message_id).is_some() {
                     return Err(conflict(r.message_id));
                 }
             }
+        }
+        if let Some((source, _)) = parents.values().find(|(_, found)| !*found) {
+            return Err(conflict(*source));
         }
         Ok(index)
     }

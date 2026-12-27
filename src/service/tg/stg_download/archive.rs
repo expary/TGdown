@@ -42,7 +42,9 @@ fn stopped_monitor(snapshot: &DownloadSnapshot) -> bool {
             || r.error.is_some()
             || needs_batch(task, r)
             || (!r.preview_published
-                && (r.preview_frames_sent > 0 || r.preview_root_message_id.is_some()))
+                && (r.preview_frames_sent > 0
+                    || r.preview_root_message_id.is_some()
+                    || r.preview_reply_to_message_id.is_some()))
             || (!r.cover_published && r.cover_frames_sent > 0)
         {
             return false;

@@ -320,6 +320,9 @@ pub struct TgDownloadRecord {
     pub checksum: Option<String>,
     pub checksum_algorithm: Option<String>,
     pub published_message_ids: Vec<i32>,
+    /// Confirmed destination album, independent of the source grouped_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_album_id: Option<String>,
     /// An image or video was submitted as a document and received a receipt.
     /// Legacy receipts do not establish which upload mode was used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -353,6 +356,12 @@ pub struct TgDownloadRecord {
     pub preview_published: bool,
     #[serde(default)]
     pub preview_root_message_id: Option<i32>,
+    /// A grouped preview still has its own video message ID. Its optional
+    /// parent is the first screenshot in the preview chat, never a delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_reply_to_message_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_album_id: Option<String>,
     #[serde(default)]
     pub preview_frames_sent: usize,
     pub media_type: String,
