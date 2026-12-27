@@ -59,34 +59,74 @@ pub(super) async fn cache(
     task: i64,
     message: i32,
     account: i64,
-) {
-    let Media::Document(doc) = media else { return };
+) -> bool {
+    let Media::Document(doc) = media else {
+        return false;
+    };
     let destination = video_cover_path(path, task, message);
-    // An edited post may keep the video ID but replace or remove its cover.
-    if let Err(e) = tokio::fs::remove_file(&destination).await {
+    refresh(&destination, || async {
+        let raw @ RawPhoto::Photo(_) = doc.raw.video_cover.as_ref()? else {
+            return None;
+        };
+        let photo = Photo::from_raw(raw.clone());
+        let size = photo.size().filter(|s| (1..=LIMIT).contains(s))?;
+        let _permit = crate::service::tg::transfer::acquire(account).await.ok()?;
+        // Only the network operation may time out. Let writes settle atomically.
+        match tokio::time::timeout(Duration::from_secs(20), download(client, photo, size)).await {
+            Ok(Ok(data)) => Some(data),
+            _ => {
+                tracing::warn!("未取得原视频的独立封面，上传时将从该视频取帧");
+                None
+            }
+        }
+    })
+    .await
+}
+
+// Existence alone is never authority to use the old file. Only a successful
+// replacement for this fetch is carried to the durable download record.
+async fn refresh<F>(destination: &Path, fetch: impl FnOnce() -> F) -> bool
+where
+    F: std::future::Future<Output = Option<Vec<u8>>>,
+{
+    if let Err(e) = tokio::fs::remove_file(destination).await {
         if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!("无法更新视频附带的本地封面");
-            return;
+            tracing::warn!("无法更新视频附带的本地封面，将从视频取帧");
+            return false;
         }
     }
-    let Some(raw @ RawPhoto::Photo(_)) = doc.raw.video_cover.as_ref() else {
-        return;
+    let Some(data) = fetch().await else {
+        return false;
     };
-    let photo = Photo::from_raw(raw.clone());
-    let Some(size) = photo.size().filter(|s| (1..=LIMIT).contains(s)) else {
-        return;
-    };
-    let Ok(_permit) = crate::service::tg::transfer::acquire(account).await else {
-        return;
-    };
-    // Put the timeout around network I/O only. Cancelling a write after
-    // create_new could leave a partial cover behind on disk.
-    let result = tokio::time::timeout(Duration::from_secs(20), download(client, photo, size)).await;
-    drop(_permit);
-    if let Ok(Ok(data)) = result {
-        if store(data, &destination).await.is_ok() {
-            return;
-        }
+    if store(data, destination).await.is_err() {
+        tracing::warn!("原视频封面写入失败，将从视频取帧");
+        return false;
     }
-    tracing::warn!("未取得原视频的独立封面，上传时将从该视频取帧");
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn removed_or_unreplaceable_cover_is_not_authorized_for_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.jpg");
+        std::fs::write(&path, b"old").unwrap();
+        assert!(!refresh(&path, || async { None }).await);
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            !refresh(&path, || async {
+                panic!("an invalid destination cannot be refreshed")
+            })
+            .await
+        );
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(refresh(&path, || async { Some(b"first".to_vec()) }).await);
+        assert!(refresh(&path, || async { Some(b"second".to_vec()) }).await);
+        assert_eq!(std::fs::read(path).unwrap(), b"second");
+    }
 }

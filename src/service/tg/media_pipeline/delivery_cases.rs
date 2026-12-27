@@ -1031,3 +1031,38 @@ fn profile_large_rgba_to_jpeg() {
         hex::encode(Sha256::digest(std::fs::read(output).unwrap()))
     );
 }
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn stale_external_cover_is_ignored_for_both_jpegs_after_restart() {
+    use crate::model::tg::args::atg_download::TgMediaIdentity;
+    let dir = TempDir::new();
+    let clip = fixture_video(&dir, "blue.mp4", "color=blue:s=96x64:r=10:d=1", &[]).await;
+    let video = Video::probe(&clip).await.unwrap();
+    let mut record = download_record(71, None, "video", vec![]);
+    record.source_media = Some(TgMediaIdentity::Document(77));
+    record.local_path = Some(clip.display().to_string());
+    let sidecar = media_files::video_cover_path(&clip, 9, 71);
+    // Model a failed eviction by leaving a complete old JPEG at the normal path.
+    for (authorized, color, channel) in [
+        (false, [255u8, 0, 0], 2),
+        (true, [255, 0, 0], 0),
+        (false, [255, 0, 0], 2),
+        (true, [0, 255, 0], 1),
+    ] {
+        image::RgbImage::from_pixel(96, 64, image::Rgb(color))
+            .save(&sidecar)
+            .unwrap();
+        record.source_cover_cached = authorized;
+        let saved = serde_json::to_vec(&record).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        let selected = source_cover(9, &restored);
+        assert_eq!(selected.is_some(), authorized);
+        let pair = video.posters(&clip, selected.as_deref()).await.unwrap();
+        for bytes in [pair.cover, pair.thumbnail] {
+            let image = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            let pixel = image.get_pixel(image.width() / 2, image.height() / 2).0;
+            assert!(pixel[channel] > 220, "{pixel:?}");
+        }
+    }
+}

@@ -538,6 +538,7 @@ fn exercise_overlapping_history(n: usize) {
         records::DownloadOutcome::Failed("interrupted".into()),
         records::DownloadOutcome::Paused,
         records::DownloadOutcome::Downloaded {
+            source_cover_cached: false,
             item: &item,
             size: Some(80),
         },

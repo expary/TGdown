@@ -662,7 +662,7 @@ fn rewrite_checksum_marker(path: &Path, message_id: i32) -> Result<()> {
 
 fn source_cover(task_id: i64, record: &TgDownloadRecord) -> Option<PathBuf> {
     let path = Path::new(record.local_path.as_deref()?);
-    (record.media_type == "video" && record.source_media.is_some())
+    (record.source_cover_cached && record.media_type == "video" && record.source_media.is_some())
         .then(|| media_files::video_cover_path(path, task_id, record.message_id))
         .filter(|path| {
             path.symlink_metadata()

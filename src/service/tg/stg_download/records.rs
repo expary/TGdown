@@ -94,6 +94,7 @@ pub(super) fn merge_batch(
             || current.message_id != record.message_id
             || current.forward_via_upload != record.forward_via_upload
             || current.source_media != record.source_media
+            || current.source_cover_cached != record.source_cover_cached
             || current.media_type != record.media_type
             || current.grouped_id != record.grouped_id
             || !record
@@ -242,6 +243,7 @@ pub(super) fn stage_page_at(
                     && item.media_type != "message",
                 message_id: item.message_id,
                 source_media: item.source_media,
+                source_cover_cached: false,
                 file_name: item.file_name.clone(),
                 original_file_name: item.file_name,
                 local_path: None,
@@ -360,6 +362,7 @@ pub(super) enum DownloadOutcome<'a> {
     },
     Downloaded {
         item: &'a TgMediaItem,
+        source_cover_cached: bool,
         size: Option<u64>,
     },
     Paused,
@@ -380,13 +383,19 @@ pub(super) fn end_download(
         .ok_or_else(|| Error::Message("下载结果与冻结记录不匹配".into()))?;
     match outcome {
         DownloadOutcome::Cached { path, size } => {
+            record.source_cover_cached = false;
             record.status = "skipped".into();
             record.deduplicated = true;
             record.size = Some(size);
             record.local_path = Some(path);
             state.task.deduplicated_count += 1;
         }
-        DownloadOutcome::Downloaded { item, size } => {
+        DownloadOutcome::Downloaded {
+            item,
+            size,
+            source_cover_cached,
+        } => {
+            record.source_cover_cached = source_cover_cached;
             record.status = "downloaded".into();
             record.source_media = item.source_media;
             record.local_path = Some(item.file_name.clone());

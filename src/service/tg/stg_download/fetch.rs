@@ -177,11 +177,16 @@ pub(super) async fn commit_download(
     Ok(true)
 }
 
+pub(super) struct FetchedMedia {
+    pub(super) item: TgMediaItem,
+    source_cover_cached: bool,
+}
+
 pub(super) async fn download_impl(
     arg: TgMediaDownload,
     scheduled: Option<(&TgDownloadTask, &TgDownloadRecord)>,
     cancel: CancellationToken,
-) -> Result<Option<TgMediaItem>> {
+) -> Result<Option<FetchedMedia>> {
     arg.validate()
         .map_err(|e| Error::bad_request(format!("参数校验失败: {e}")))?;
     normalized_order(arg.order.as_deref(), arg.reverse)?;
@@ -306,6 +311,7 @@ pub(super) async fn download_impl(
             return Ok(None);
         }
     }
+    let mut source_cover_cached = false;
     if let Some((task, record)) = scheduled {
         if media_type == "video"
             && record.source_media.is_some()
@@ -313,7 +319,7 @@ pub(super) async fn download_impl(
             && task.rules.video_send_mode == "video"
             && is_running(task.task_id).await
         {
-            video_cover::cache(
+            source_cover_cached = video_cover::cache(
                 &client,
                 &media,
                 &path,
@@ -324,18 +330,21 @@ pub(super) async fn download_impl(
             .await;
         }
     }
-    Ok(Some(TgMediaItem {
-        direct_forward_restricted: false,
-        message_id: message.id(),
-        source_media: Some(identity),
-        file_name: path.to_string_lossy().into(),
-        media_type,
-        size,
-        grouped_id: message.grouped_id(),
-        reply_to_message_id: message.reply_to_message_id(),
-        caption: message.text().to_string(),
-        date: message.date().to_string(),
-        downloaded: true,
+    Ok(Some(FetchedMedia {
+        source_cover_cached,
+        item: TgMediaItem {
+            direct_forward_restricted: false,
+            message_id: message.id(),
+            source_media: Some(identity),
+            file_name: path.to_string_lossy().into(),
+            media_type,
+            size,
+            grouped_id: message.grouped_id(),
+            reply_to_message_id: message.reply_to_message_id(),
+            caption: message.text().to_string(),
+            date: message.date().to_string(),
+            downloaded: true,
+        },
     }))
 }
 
@@ -453,16 +462,17 @@ async fn download_task_item(
     )
     .await;
     let actual_size = match &download_result {
-        Ok(Some(result)) => tokio::fs::metadata(&result.file_name)
+        Ok(Some(result)) => tokio::fs::metadata(&result.item.file_name)
             .await
             .ok()
             .map(|m| m.len())
-            .or(result.size),
+            .or(result.item.size),
         _ => None,
     };
     let outcome = match &download_result {
-        Ok(Some(item)) => DownloadOutcome::Downloaded {
-            item,
+        Ok(Some(result)) => DownloadOutcome::Downloaded {
+            item: &result.item,
+            source_cover_cached: result.source_cover_cached,
             size: actual_size,
         },
         Ok(None) => DownloadOutcome::Paused,

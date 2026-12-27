@@ -14,7 +14,10 @@ pub async fn download(VJson(arg): VJson<TgMediaDownload>) -> impl IntoResponse {
     ApiResponse::from_result(
         download_impl(arg, None, CancellationToken::new())
             .await
-            .and_then(|item| item.ok_or_else(|| Error::Message("下载已暂停".into()))),
+            .and_then(|item| {
+                item.map(|fetched| fetched.item)
+                    .ok_or_else(|| Error::Message("下载已暂停".into()))
+            }),
     )
 }
 

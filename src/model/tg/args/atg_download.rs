@@ -175,6 +175,10 @@ pub struct TgDownloadRecord {
     pub message_id: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_media: Option<TgMediaIdentity>,
+    /// Only an atomic write during this attachment fetch may authorize the
+    /// sidecar. Legacy files and a failed eviction do not prove ownership.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_cover_cached: bool,
     pub file_name: String,
     pub original_file_name: String,
     pub local_path: Option<String>,

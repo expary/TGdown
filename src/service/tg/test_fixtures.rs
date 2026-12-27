@@ -12,6 +12,7 @@ pub(super) fn download_record(
         forward_via_upload: false,
         message_id,
         source_media: None,
+        source_cover_cached: false,
         file_name: format!("{message_id}.bin"),
         original_file_name: format!("{message_id}.bin"),
         local_path: Some(format!("/tmp/{message_id}.bin")),
