@@ -104,7 +104,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::tg::transfer::{progress, TransferDirection, TransferScope};
+    use crate::service::tg::transfer::{progress, Phase, TransferScope};
     use std::{cell::RefCell, future::ready};
     use tokio::sync::oneshot;
 
@@ -150,7 +150,7 @@ mod tests {
             part.fill(i as u8);
         }
         let mut reader = data.as_slice();
-        let scope = TransferScope::new(-1201, TransferDirection::Upload, Some(size as u64));
+        let scope = TransferScope::new(-1201, 1, Phase::Uploading, Some(size as u64));
         scope.start();
         let requests = RefCell::new(Vec::new());
         let mut upload = Box::pin(save_parts(
@@ -201,7 +201,7 @@ mod tests {
     async fn rejected_part_stops_queued_work_and_drops_other_waiters() {
         let size = 12 * PART;
         let mut reader = tokio::io::repeat(7).take(size as u64);
-        let scope = TransferScope::new(-1202, TransferDirection::Upload, Some(size as u64));
+        let scope = TransferScope::new(-1202, 1, Phase::Uploading, Some(size as u64));
         scope.start();
         let waiting = RefCell::new(Vec::new());
         let mut upload = Box::pin(save_parts(

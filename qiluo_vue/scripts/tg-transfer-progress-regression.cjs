@@ -48,6 +48,8 @@ const progress = (overrides = {}) => ({
 assert.equal(transfer(), null, 'legacy tasks have no byte progress')
 props.progress = progress({ phase: 'idle' })
 assert.equal(transfer(), null, 'idle transfers are hidden')
+props.progress = progress({ phase: 'processing' })
+assert.equal(transfer(), null, 'local media work never displays a stale network speed')
 
 props.progress = progress()
 assert.equal(transfer().label, '下载中')

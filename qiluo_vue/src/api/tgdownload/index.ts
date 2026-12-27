@@ -41,8 +41,26 @@ export interface TgMediaQuery {
   reverse?: boolean
 }
 
+export interface TgFileProgress {
+  message_id: number
+  phase:
+    | 'queued'
+    | 'downloading'
+    | 'uploading'
+    | 'transcoding'
+    | 'remuxing'
+    | 'probing'
+    | 'cover'
+    | 'preview'
+    | 'preview_frames'
+    | 'converting'
+    | 'preparing'
+  percent?: number | null
+}
+
 export interface TgTransferProgress {
-  phase: 'queued' | 'downloading' | 'uploading' | 'idle'
+  phase: 'queued' | 'downloading' | 'uploading' | 'processing' | 'idle'
+  files?: TgFileProgress[]
   active_files: number
   transferred_bytes: number
   total_bytes?: number | null

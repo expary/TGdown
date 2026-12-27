@@ -211,10 +211,12 @@ async fn real_video_display_rotation_survives_preview_transcode_and_bot_album() 
     task.rules.video_width = 180;
     let output = dir.0.join("transcode.mp4");
     let preview = dir.0.join("preview.mp4");
-    process_video(&rotated, &output, &task, Some(8))
+    process_video(1, &rotated, &output, &task, Some(8))
         .await
         .unwrap();
-    create_preview_video(&rotated, &preview, 1).await.unwrap();
+    create_preview_video(1, &rotated, &preview, 1)
+        .await
+        .unwrap();
     for (file, dims) in [(&output, (180, 240)), (&preview, (300, 400))] {
         let video = Video::probe(file).await.unwrap();
         assert_eq!(
@@ -375,7 +377,7 @@ async fn real_portrait_sar_dark_intros_and_external_cover_selection() {
     let pair = info.posters(&sar, None).await.unwrap();
     check_poster_jpeg(&pair, (1024, 576), (320, 180));
     let preview = dir.0.join("square-pixels.mp4");
-    create_preview_video(&sar, &preview, 1).await.unwrap();
+    create_preview_video(1, &sar, &preview, 1).await.unwrap();
     let normalized = Video::probe(&preview).await.unwrap();
     assert_eq!(
         (normalized.width, normalized.height, normalized.streaming),
@@ -651,7 +653,7 @@ async fn real_embedded_artwork_never_becomes_a_video_track_and_survives_transcod
     task.rules.video_mode = "transcode".into();
     task.rules.video_width = 160;
     let target = dir.0.join("transcoded.mp4");
-    process_video(&muxed, &target, &task, Some(8))
+    process_video(1, &muxed, &target, &task, Some(8))
         .await
         .unwrap();
     for (file, w, h) in [(&muxed, 320, 240), (&target, 160, 120)] {

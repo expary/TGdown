@@ -1,7 +1,8 @@
 //! Transfer budgets, byte progress and recoverable file downloads.
 
 use crate::common::error::{Error, Result};
-use crate::model::tg::args::atg_download::TgTransferProgress;
+pub(super) use crate::model::tg::args::atg_download::TgFilePhase as Phase;
+use crate::model::tg::args::atg_download::{TgFileProgress, TgTransferProgress};
 use futures::{stream, StreamExt};
 use grammers_client::{media::Downloadable, Client};
 use grammers_mtsender::InvocationError;
@@ -26,12 +27,6 @@ const CHUNK_SIZE: usize = 512 * 1024;
 const DEFAULT_CHUNK_WORKERS: usize = 8;
 const MAX_CHUNK_WORKERS: usize = 16;
 const CHECKPOINT_INTERVAL: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferDirection {
-    Download,
-    Upload,
-}
 
 fn configured_limit(key: &str, default: usize, maximum: usize) -> usize {
     std::env::var(key)
@@ -151,7 +146,8 @@ pub async fn in_task<F: Future>(task_id: i64, future: F) -> F::Output {
 
 struct Operation {
     task_id: i64,
-    direction: TransferDirection,
+    message_id: i32,
+    phase: Phase,
     total: Option<u64>,
     meter: Mutex<ByteMeter>,
 }
@@ -161,6 +157,7 @@ const BUCKET: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct ByteMeter {
+    media_percent: Option<u8>,
     bytes: u64,
     start: Option<Instant>,
     recent: VecDeque<(Instant, u64)>,
@@ -219,11 +216,12 @@ pub struct ProgressHandle {
 }
 
 impl TransferScope {
-    pub fn new(task_id: i64, direction: TransferDirection, total: Option<u64>) -> Self {
+    pub(super) fn new(task_id: i64, message_id: i32, phase: Phase, total: Option<u64>) -> Self {
         let id = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
         let operation = Arc::new(Operation {
             task_id,
-            direction,
+            message_id,
+            phase,
             total,
             meter: Mutex::default(),
         });
@@ -232,6 +230,15 @@ impl TransferScope {
             .unwrap_or_else(|error| error.into_inner())
             .insert(id, Arc::downgrade(&operation));
         Self { id, operation }
+    }
+
+    // FFmpeg progress is an output timestamp, never network traffic. Reserve
+    // completion for the validated result, including the final file rename.
+    pub(super) fn media_time(&self, position_us: u64, duration: Duration) {
+        if let Some(percent) = (u128::from(position_us) * 100).checked_div(duration.as_micros()) {
+            let mut meter = self.operation.meter();
+            meter.media_percent = meter.media_percent.max(Some(percent.min(99) as u8));
+        }
     }
 
     pub fn start(&self) {
@@ -271,10 +278,20 @@ impl ProgressHandle {
     }
 }
 
-pub fn current_scope(direction: TransferDirection, total: Option<u64>) -> Option<TransferScope> {
+pub(super) fn current_scope(
+    message_id: i32,
+    phase: Phase,
+    total: Option<u64>,
+) -> Option<TransferScope> {
     TASK_ID
-        .try_with(|task_id| TransferScope::new(*task_id, direction, total))
+        .try_with(|task_id| TransferScope::new(*task_id, message_id, phase, total))
         .ok()
+}
+
+pub(super) fn processing(message_id: i32, phase: Phase) -> Option<TransferScope> {
+    let scope = current_scope(message_id, phase, None)?;
+    scope.start();
+    Some(scope)
 }
 
 pub fn progress(task_id: i64) -> Option<TgTransferProgress> {
@@ -299,13 +316,40 @@ fn progress_at(task_id: i64, now: Instant) -> Option<TgTransferProgress> {
     let mut span = Duration::from_millis(100);
     let mut active_files = 0;
     let mut uploading = false;
+    let mut files = Vec::with_capacity(active.len());
+    let mut has_transfer = false;
     for operation in &active {
         let meter = operation.meter();
+        let network = matches!(operation.phase, Phase::Downloading | Phase::Uploading);
+        let phase = if meter.start.is_none() {
+            Phase::Queued
+        } else {
+            operation.phase
+        };
+        let percent = if phase == Phase::Queued {
+            None
+        } else if network {
+            operation
+                .total
+                .filter(|&size| size > 0)
+                .map(|size| ((u128::from(meter.bytes) * 100 / u128::from(size)).min(100)) as u8)
+        } else {
+            meter.media_percent
+        };
+        files.push(TgFileProgress {
+            message_id: operation.message_id,
+            phase,
+            percent,
+        });
+        if !network {
+            continue;
+        }
+        has_transfer = true;
         bytes = bytes.saturating_add(meter.bytes);
         total = total.zip(operation.total).map(|(a, b)| a.saturating_add(b));
         if let Some(start) = meter.start {
             active_files += 1;
-            uploading |= operation.direction == TransferDirection::Upload;
+            uploading |= operation.phase == Phase::Uploading;
             // Keep a finished album member in the byte counters until its
             // receipt arrives, without adding its old rate to the next file.
             if operation.total.is_some_and(|total| meter.bytes >= total) {
@@ -315,9 +359,27 @@ fn progress_at(task_id: i64, now: Instant) -> Option<TgTransferProgress> {
             recent = recent.saturating_add(meter.recent_bytes(now));
         }
     }
+    // A group of generated frames can belong to one source message. Do not
+    // present the fraction of an arbitrary frame as progress for the group.
+    files.sort_by_key(|file| (file.message_id, file.phase == Phase::Uploading));
+    files.dedup_by(|next, first| {
+        if next.message_id != first.message_id {
+            return false;
+        }
+        if first.phase == next.phase {
+            first.percent = None;
+        }
+        true
+    });
+    if !has_transfer {
+        total = None;
+    }
     let bytes_per_second = (recent as f64 / span.as_secs_f64()) as u64;
     Some(TgTransferProgress {
-        phase: if active_files == 0 {
+        files,
+        phase: if !has_transfer {
+            "processing"
+        } else if active_files == 0 {
             "queued"
         } else if uploading {
             "uploading"
@@ -849,15 +911,23 @@ mod tests {
     async fn retries_reset_only_the_affected_download_in_memory() {
         let id = -1004;
         in_task(id, async {
-            let first = current_scope(TransferDirection::Download, Some(12)).unwrap();
-            let second = current_scope(TransferDirection::Download, Some(8)).unwrap();
+            let first = current_scope(11, Phase::Downloading, Some(12)).unwrap();
+            let second = current_scope(12, Phase::Downloading, Some(8)).unwrap();
             assert_eq!(progress(id).unwrap().phase, "queued");
             first.start();
             second.start();
             first.handle().add(5);
             second.handle().add(4);
+            let live = progress(id).unwrap();
+            assert_eq!(live.files.len(), 2);
+            assert_eq!(live.files[0].message_id, 11);
+            assert_eq!(live.files[0].percent, Some(41));
+            assert_eq!(live.files[1].message_id, 12);
+            assert_eq!(live.files[1].percent, Some(50));
             first.handle().reset();
             let status = progress(id).unwrap();
+            assert_eq!(status.files[0].percent, Some(0));
+            assert_eq!(status.files[1].percent, Some(50));
             assert_eq!(status.active_files, 2);
             assert_eq!(status.transferred_bytes, 4);
             assert_eq!(status.total_bytes, Some(20));
@@ -868,10 +938,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_phases_are_scoped_to_one_task_and_do_not_change_network_totals() {
+        let id = -13139;
+        in_task(id, async {
+            let scope = processing(8, Phase::Transcoding).unwrap();
+            let processing = progress(id).unwrap();
+            assert_eq!(processing.phase, "processing");
+            assert_eq!(processing.files[0].phase, Phase::Transcoding);
+            assert_eq!(processing.files[0].percent, None);
+            assert_eq!(processing.total_bytes, None);
+            assert_eq!(processing.active_files, 0);
+            scope.media_time(1_000_000, Duration::from_secs(4));
+            scope.media_time(0, Duration::from_secs(4));
+            let other = TransferScope::new(id + 1, 8, Phase::Downloading, Some(2));
+            other.start();
+            assert_eq!(progress(id + 1).unwrap().files[0].percent, Some(0));
+            let download = current_scope(9, Phase::Downloading, Some(24)).unwrap();
+            assert_eq!(progress(id).unwrap().files[1].phase, Phase::Queued);
+            download.start();
+            download.handle().resume(12);
+            let mixed = progress(id).unwrap();
+            assert_eq!(mixed.phase, "downloading");
+            assert_eq!(mixed.files[0].percent, Some(25));
+            assert_eq!(mixed.files[1].percent, Some(50));
+            assert_eq!(mixed.total_bytes, Some(24));
+            assert_eq!(mixed.transferred_bytes, 12);
+            assert_eq!(mixed.bytes_per_second, 0);
+            scope.media_time(5_000_000, Duration::from_secs(4));
+            assert_eq!(progress(id).unwrap().files[0].percent, Some(99));
+            drop(scope);
+            assert_eq!(progress(id).unwrap().files.len(), 1);
+            drop(download);
+            let unknown = current_scope(8, Phase::Downloading, None).unwrap();
+            unknown.start();
+            unknown.handle().add(1024);
+            assert_eq!(progress(id).unwrap().files[0].percent, None);
+        })
+        .await;
+        assert!(progress(id).is_none());
+        assert!(processing(8, Phase::Preview).is_none());
+    }
+
+    #[tokio::test]
     async fn reader_reports_bytes_and_scope_is_removed_after_completion() {
         let task_id = -1001;
         in_task(task_id, async {
-            let scope = current_scope(TransferDirection::Upload, Some(12)).unwrap();
+            let scope = current_scope(12, Phase::Uploading, Some(12)).unwrap();
             scope.start();
             let mut reader = ProgressReader::new(&b"upload bytes"[..], Some(scope.handle()));
             assert_eq!(progress(task_id).unwrap().phase, "uploading");
@@ -895,7 +1007,7 @@ mod tests {
             let mut scopes = Vec::new();
             for content in [b"first".as_slice(), b"second".as_slice()] {
                 let scope =
-                    current_scope(TransferDirection::Upload, Some(content.len() as u64)).unwrap();
+                    current_scope(12, Phase::Uploading, Some(content.len() as u64)).unwrap();
                 scope.start();
                 let mut reader = ProgressReader::new(content, Some(scope.handle()));
                 let mut bytes = Vec::new();
@@ -975,9 +1087,9 @@ mod tests {
         let id = -15688;
         let now = Instant::now();
         let mb = 1024 * 1024;
-        let first = TransferScope::new(id, TransferDirection::Download, Some(30 * mb));
+        let first = TransferScope::new(id, 1, Phase::Downloading, Some(30 * mb));
         first.handle().resume(10 * mb);
-        let second = TransferScope::new(id, TransferDirection::Download, Some(25 * mb));
+        let second = TransferScope::new(id, 1, Phase::Downloading, Some(25 * mb));
         for scope in [&first, &second] {
             let mut meter = scope.operation.meter();
             meter.start = Some(now - Duration::from_secs(10));
@@ -998,10 +1110,10 @@ mod tests {
     #[test]
     fn uploaded_album_members_do_not_inflate_the_next_files_speed() {
         let task_id = -1006;
-        let done = TransferScope::new(task_id, TransferDirection::Upload, Some(10_000));
+        let done = TransferScope::new(task_id, 1, Phase::Uploading, Some(10_000));
         done.start();
         done.handle().add(10_000);
-        let next = TransferScope::new(task_id, TransferDirection::Upload, Some(200));
+        let next = TransferScope::new(task_id, 1, Phase::Uploading, Some(200));
         next.start();
         let waiting = progress(task_id).unwrap();
         assert_eq!(waiting.transferred_bytes, 10_000);
@@ -1057,7 +1169,7 @@ mod tests {
         let order = Mutex::new(Vec::new());
         let first_batch = tokio::sync::Barrier::new(window);
         let released = tokio::sync::Notify::new();
-        let scope = TransferScope::new(-1010, TransferDirection::Download, Some(size));
+        let scope = TransferScope::new(-1010, 1, Phase::Downloading, Some(size));
         scope.start();
         let cancel = CancellationToken::new();
         let fetch = |index: usize| {
@@ -1137,7 +1249,7 @@ mod tests {
                 .unwrap();
         assert_eq!(state.completed, vec![true, false, false]);
         let requested = Arc::new(Mutex::new(Vec::new()));
-        let scope = TransferScope::new(-1002, TransferDirection::Download, Some(size));
+        let scope = TransferScope::new(-1002, 1, Phase::Downloading, Some(size));
         scope.start();
         download_chunks(
             &path,

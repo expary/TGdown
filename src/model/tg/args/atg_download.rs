@@ -117,8 +117,34 @@ pub struct TgDownloadTask {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TgFilePhase {
+    Queued,
+    Downloading,
+    Uploading,
+    Transcoding,
+    Remuxing,
+    Probing,
+    Cover,
+    Preview,
+    PreviewFrames,
+    Converting,
+    Preparing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TgFileProgress {
+    pub message_id: i32,
+    pub phase: TgFilePhase,
+    /// Only available when the active operation has a known denominator.
+    pub percent: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TgTransferProgress {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<TgFileProgress>,
     pub phase: String,
     pub active_files: usize,
     pub transferred_bytes: u64,

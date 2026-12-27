@@ -1,9 +1,11 @@
 //! Pause only local preparation. Once the journal admits a send, wait for the
 //! remote result and its checkpoint even if the task is paused in the meantime.
-use super::{pipeline_error, DeliveryResult, Result};
+use super::{pipeline_error, transfer, DeliveryResult, Result};
 use std::cell::Cell;
 use std::future::Future;
 use std::process::Output;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -60,9 +62,55 @@ pub(super) fn check() -> Result<()> {
 }
 
 pub(super) async fn output(command: &mut Command) -> std::io::Result<Output> {
+    until_paused(async { command.kill_on_drop(true).output().await }).await
+}
+
+// File-producing encoders leave stdout available for FFmpeg's machine-readable
+// clock. Image pipes and ffprobe must keep their original stdout untouched.
+pub(super) async fn encode(
+    command: &mut Command,
+    scope: Option<&transfer::TransferScope>,
+    duration: Option<Duration>,
+) -> std::io::Result<Output> {
+    let Some((scope, duration)) = scope.zip(duration.filter(|d| !d.is_zero())) else {
+        return output(command).await;
+    };
+    until_paused(async {
+        let mut child = command
+            .args(["-nostats", "-progress", "pipe:1"])
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("FFmpeg 进度管道不可用"))?;
+        let read_progress = async {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(line) = lines.next_line().await? {
+                if let Some(time) = line
+                    .strip_prefix("out_time_us=")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    scope.media_time(time, duration);
+                }
+            }
+            Ok(())
+        };
+        // Drain stderr while consuming progress. A pause drops both futures,
+        // including the kill-on-drop child owned by wait_with_output.
+        let (result, ()) = tokio::try_join!(child.wait_with_output(), read_progress)?;
+        Ok(result)
+    })
+    .await
+}
+
+async fn until_paused(
+    run: impl Future<Output = std::io::Result<Output>>,
+) -> std::io::Result<Output> {
     // Spawn inside the polled future. A previously committed pause wins even
     // if both futures are immediately ready. Dropping output kills the child.
-    let run = async { command.kill_on_drop(true).output().await };
     let Some(pause) = token() else {
         return run.await;
     };
@@ -76,6 +124,48 @@ pub(super) async fn output(command: &mut Command) -> std::io::Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires local ffmpeg; no Telegram account needed"]
+    async fn ffmpeg_machine_clock_drives_only_the_matching_message() {
+        let id = -16988;
+        transfer::in_task(id, async {
+            let scope = transfer::processing(567, transfer::Phase::Preview).unwrap();
+            let mut command = Command::new("ffmpeg");
+            command.args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=16x16:rate=10:duration=1",
+                "-f",
+                "null",
+                "-",
+            ]);
+            let output = encode(&mut command, Some(&scope), Some(Duration::from_secs(2)))
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let snapshot = transfer::progress(id).unwrap();
+            assert_eq!(snapshot.files[0].message_id, 567);
+            // FFmpeg versions report either the start of the last 10 fps
+            // frame (0.9 s) or its end (1.0 s) for the null muxer.
+            assert!(matches!(snapshot.files[0].percent, Some(45 | 50)));
+            assert_eq!(snapshot.transferred_bytes, 0);
+            assert_eq!(
+                serde_json::to_value(snapshot).unwrap()["files"][0]["phase"],
+                "preview"
+            );
+        })
+        .await;
+        assert!(transfer::progress(id).is_none());
+    }
 
     #[tokio::test]
     async fn committed_pause_blocks_new_local_work_but_awaits_an_admitted_send() {

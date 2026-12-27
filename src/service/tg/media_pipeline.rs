@@ -13,7 +13,7 @@ use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_proxy::TgProxyModel;
 use crate::service::tg::account_publish::{self as account_publish, AccountUploadItem};
 use crate::service::tg::receipts;
-use crate::service::tg::transfer;
+use crate::service::tg::transfer::{self, Phase};
 use image::{imageops::FilterType, ImageDecoder, ImageFormat, ImageReader};
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
@@ -545,6 +545,7 @@ fn main_video_rate_control(command: &mut Command, crf: u8, lookahead: Option<u8>
 }
 
 async fn process_video(
+    message_id: i32,
     source: &Path,
     destination: &Path,
     task: &TgDownloadTask,
@@ -558,11 +559,21 @@ async fn process_video(
     if !matches!(mode, "remux" | "transcode") {
         return Err(pipeline_error("视频处理方式不受支持"));
     }
+    let scope = transfer::processing(
+        message_id,
+        if mode == "remux" {
+            Phase::Remuxing
+        } else {
+            Phase::Transcoding
+        },
+    );
+    let mut duration = None;
     let mut command = ffmpeg(source);
     if mode == "remux" {
         command.args(["-map", "0", "-c", "copy"]);
     } else {
         let info = Video::probe(source).await?;
+        duration = Some(info.duration);
         command.args([
             "-map",
             &info.mapping(),
@@ -599,7 +610,7 @@ async fn process_video(
     {
         command.args(["-movflags", "+faststart"]);
     }
-    let output = local::output(command.arg(destination))
+    let output = local::encode(command.arg(destination), scope.as_ref(), duration)
         .await
         .map_err(|error| pipeline_error(format!("无法启动 ffmpeg，视频原件已保留: {error}")))?;
     if !output.status.success() {
@@ -762,6 +773,7 @@ async fn prepare_item(
         let temporary = PendingCopy::new(&destination, video)?;
         if video {
             process_video(
+                message_id,
                 &source,
                 &temporary.0,
                 task,
@@ -769,12 +781,21 @@ async fn prepare_item(
             )
             .await?;
             if rules.video_mode == "transcode" {
+                let _stage = transfer::processing(message_id, Phase::Probing);
                 let actual = Video::probe(&temporary.0).await?;
                 if actual.extension != "mp4" || actual.codec != Some("h264") {
                     return Err(pipeline_error("转码输出不是 H.264 MP4，已保留原副本"));
                 }
             }
         }
+        let _stage = transfer::processing(
+            message_id,
+            if convert {
+                Phase::Converting
+            } else {
+                Phase::Preparing
+            },
+        );
         media_io(move || {
             let path = &temporary.0;
             if let Some((width, format, quality)) = image {
@@ -971,6 +992,7 @@ async fn preflight(item: &mut PreparedMedia, rules: &TgTemplateRules, bot: bool)
     match (item.media_type.as_str(), media_send_mode(item, rules)) {
         ("image", "photo") => photo::classify(item).await?,
         ("video", "video") => {
+            let _stage = transfer::processing(item.message_id, Phase::Probing);
             let info = Video::probe(&item.processed_path).await?;
             item.file_name = photo::with_extension(&item.file_name, info.extension);
             if bot && info.mime != "video/mp4" {
@@ -994,9 +1016,11 @@ async fn video_fields(
         .video
         .as_ref()
         .ok_or_else(|| pipeline_error("上传视频缺少显示尺寸"))?;
-    let posters = info
-        .posters(&item.processed_path, item.source_cover.as_deref())
-        .await?;
+    let posters = {
+        let _stage = transfer::processing(item.message_id, Phase::Cover);
+        info.posters(&item.processed_path, item.source_cover.as_deref())
+            .await?
+    };
     let mut metadata = json!({"width":info.width,"height":info.height,
         "duration":info.duration.as_secs_f64().round().max(1.) as i32,
         "supports_streaming":info.streaming});
@@ -1178,6 +1202,7 @@ fn account_upload_item(
 ) -> AccountUploadItem {
     let send_mode = media_send_mode(item, rules);
     AccountUploadItem {
+        message_id: item.message_id,
         path: item.processed_path.to_string_lossy().into_owned(),
         source_cover: item.source_cover.clone(),
         video: item.video.clone(),
@@ -1455,13 +1480,19 @@ async fn finish_generated_file(temporary: &Path, destination: &Path) -> Result<(
     Ok(())
 }
 
-async fn create_preview_video(source: &Path, destination: &Path, duration_secs: u16) -> Result<()> {
+async fn create_preview_video(
+    message_id: i32,
+    source: &Path,
+    destination: &Path,
+    duration_secs: u16,
+) -> Result<()> {
+    let scope = transfer::processing(message_id, Phase::Preview);
     // Old files may have been interrupted partway through encoding. Only use
     // the output of this successful invocation, in the per-message directory.
     let temp = PendingCopy(destination.with_extension("part.mp4"));
     let temporary = &temp.0;
     let info = Video::probe(source).await?;
-    let output = local::output(
+    let output = local::encode(
         ffmpeg(source)
             .args([
                 "-t",
@@ -1484,6 +1515,11 @@ async fn create_preview_video(source: &Path, destination: &Path, duration_secs: 
                 "+faststart",
             ])
             .arg(temporary),
+        scope.as_ref(),
+        Some(
+            info.duration
+                .min(Duration::from_secs(u64::from(duration_secs))),
+        ),
     )
     .await
     .map_err(|error| pipeline_error(format!("无法启动 ffmpeg 生成预览视频: {error}")))?;
@@ -1616,6 +1652,7 @@ async fn prepare_covers(
         let video_count = videos.len();
         for (index, video) in videos.into_iter().take(total).enumerate() {
             let count = total / video_count + usize::from(index < total % video_count);
+            let _stage = transfer::processing(video.message_id, Phase::Cover);
             let frames = extract_video_covers(
                 &video.processed_path,
                 video.message_id,
@@ -1955,9 +1992,14 @@ async fn publish_previews(
         let root = match batch[index].preview_root_message_id {
             Some(root) if root > 0 => root,
             None if sent == 0 => {
-                create_preview_video(&item.processed_path, &clip, rules.preview_duration_secs)
-                    .await
-                    .map_err(preparing)?;
+                create_preview_video(
+                    item.message_id,
+                    &item.processed_path,
+                    &clip,
+                    rules.preview_duration_secs,
+                )
+                .await
+                .map_err(preparing)?;
                 let caption = if rules.preview_caption_mode == "original" {
                     item.caption.as_str()
                 } else {
@@ -1994,9 +2036,12 @@ async fn publish_previews(
         // Store the clip receipt before extracting frames. A failed ffmpeg run
         // or a later album failure must never cause a second clip to be sent.
         remove_generated(vec![clip]).await;
-        let frames = extract_preview_frames(&item.processed_path, item.message_id, rules, sent)
-            .await
-            .map_err(preparing)?;
+        let frames = {
+            let _stage = transfer::processing(item.message_id, Phase::PreviewFrames);
+            extract_preview_frames(&item.processed_path, item.message_id, rules, sent)
+                .await
+                .map_err(preparing)?
+        };
         let total = sent + frames.len();
         remove_generated(
             (0..sent)

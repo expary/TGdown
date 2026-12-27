@@ -8,8 +8,7 @@ use super::media_pipeline::video::Video;
 use crate::common::error::{Error, Result};
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::service::tg::transfer::{
-    acquire, current_scope, upload_chunk_concurrency, ProgressReader, TransferDirection,
-    TransferScope,
+    acquire, current_scope, upload_chunk_concurrency, Phase, ProgressReader, TransferScope,
 };
 use crate::service::tg::{
     login_pool,
@@ -69,6 +68,7 @@ pub(super) fn compatible_album_ranges<T>(
 
 #[derive(Debug, Clone)]
 pub struct AccountUploadItem {
+    pub message_id: i32,
     pub path: String,
     pub(crate) source_cover: Option<std::path::PathBuf>,
     pub(crate) video: Option<Video>,
@@ -177,7 +177,7 @@ async fn upload_item_file(
     let mut file = File::open(path).await.map_err(account_error)?;
     let metadata = file.metadata().await.map_err(account_error)?;
     let size = usize::try_from(metadata.len()).map_err(account_error)?;
-    let scope = current_scope(TransferDirection::Upload, Some(size as u64));
+    let scope = current_scope(item.message_id, Phase::Uploading, Some(size as u64));
     if let Some(scope) = &scope {
         scope.start();
     }

@@ -29,6 +29,7 @@ import {
 } from 'element-plus'
 import { ContentWrap } from '@/components/ContentWrap'
 import TaskBoard from './components/TaskBoard.vue'
+import FileProgress from './components/FileProgress.vue'
 import ProgressMeter from './components/ProgressMeter.vue'
 import TransferProgress from './components/TransferProgress.vue'
 import { useTaskDetail } from './useTaskDetail'
@@ -801,6 +802,13 @@ const toggleTaskPause = async (task: TgDownloadTask) => {
     taskActionId.value = null
   }
 }
+// Only live operations are present. A task-wide percentage cannot describe a
+// particular file, especially when transfers resume or run concurrently.
+const fileProgress = computed(() => {
+  const task = detailTask.value
+  const files = task?.status === 'running' ? task.transfer_progress?.files : undefined
+  return new Map(files?.map((file) => [file.message_id, file]))
+})
 const recordStatusLabel = (status: string) =>
   ({
     pending: '等待中',
@@ -1517,12 +1525,23 @@ onUnmounted(() => {
         </template>
         <ElTableColumn prop="message_id" label="消息 ID" width="96" /><ElTableColumn
           label="状态"
-          width="100"
-          ><template #default="{ row }"
-            ><ElTag :type="recordStatusType(recordStatus(row))">{{
-              recordStatusLabel(recordStatus(row))
-            }}</ElTag></template
-          ></ElTableColumn
+          class-name="tg-download__file-status"
+          width="134"
+          ><template #default="{ row }">
+            <ElTag
+              v-if="detailIsForward && !row.forward_via_upload"
+              :type="recordStatusType(recordStatus(row))"
+              >{{ recordStatusLabel(recordStatus(row)) }}</ElTag
+            >
+            <FileProgress
+              v-else
+              :file="fileProgress.get(row.message_id)"
+              :status="recordStatus(row)"
+              :label="recordStatusLabel(recordStatus(row))"
+              :task-status="detailTask?.status"
+              :stale="!!tasksError || !!detailError"
+              :error="row.error"
+            /> </template></ElTableColumn
         ><ElTableColumn v-if="!detailIsForward" label="文件名" min-width="220" show-overflow-tooltip
           ><template #default="{ row }">{{
             displayFileName(row.file_name)
@@ -1750,6 +1769,9 @@ onUnmounted(() => {
 .tg-download__records {
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
+}
+.tg-download__records .el-table__cell.tg-download__file-status {
+  padding-block: 4px;
 }
 .tg-download__records .el-table__empty-block {
   min-height: 92px;

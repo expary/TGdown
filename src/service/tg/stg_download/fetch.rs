@@ -15,7 +15,7 @@ use crate::service::tg::media_files::{
     cleanup_enabled, complete_metadata, download_temporary_path, file_complete, media_directory,
     record_path, source_directory, source_file_name,
 };
-use crate::service::tg::transfer::{TransferDirection, TransferScope};
+use crate::service::tg::transfer::{Phase, TransferScope};
 use crate::service::tg::{login_pool, task_chat, transfer};
 use futures::{stream::FuturesUnordered, StreamExt};
 use grammers_client::media::Media;
@@ -270,7 +270,7 @@ pub(super) async fn download_impl(
         return Ok(None);
     };
     if !file_complete(&path, size) {
-        let scope = transfer::current_scope(TransferDirection::Download, size);
+        let scope = transfer::current_scope(arg.message_id, Phase::Downloading, size);
         let Some(permit) = cancel
             .run_until_cancelled(transfer::acquire(arg.account_id))
             .await

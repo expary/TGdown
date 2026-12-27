@@ -107,7 +107,7 @@ function harness(overrides = {}, query = {}) {
         ElMessage: new Proxy({}, { get: (_, key) => (message) => messages.push([key, message]) }),
         ElMessageBox: { confirm: overrides.confirm || (async () => undefined) }
       }
-    if (id === './components/TaskBoard.vue' || id === './components/ProgressMeter.vue') return {}
+    if (['./components/TaskBoard.vue', './components/ProgressMeter.vue', './components/FileProgress.vue'].includes(id)) return {}
     if (id.startsWith('@/api/')) return api
     if (id.startsWith('@/components/') || id === './components/TransferProgress.vue') return {}
     throw new Error('Unexpected import ' + id)

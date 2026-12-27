@@ -42,6 +42,10 @@ pub(super) async fn prepare(
             .video
             .as_ref()
             .ok_or_else(|| account_error("缺少视频信息，未发送文件"))?;
+        let _stage = crate::service::tg::transfer::processing(
+            item.message_id,
+            crate::service::tg::transfer::Phase::Cover,
+        );
         let posters = info
             .posters(Path::new(&item.path), item.source_cover.as_deref())
             .await?;

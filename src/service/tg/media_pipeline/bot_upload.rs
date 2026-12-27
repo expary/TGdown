@@ -54,12 +54,14 @@ impl BotUpload {
         // Repeat on the actual open file in case the path changed since preflight.
         self.check(item.message_id, size)?;
         let handle =
-            transfer::current_scope(transfer::TransferDirection::Upload, Some(size)).map(|scope| {
-                scope.start();
-                let handle = scope.handle();
-                self.scopes.push(scope);
-                handle
-            });
+            transfer::current_scope(item.message_id, transfer::Phase::Uploading, Some(size)).map(
+                |scope| {
+                    scope.start();
+                    let handle = scope.handle();
+                    self.scopes.push(scope);
+                    handle
+                },
+            );
         let reader = transfer::ProgressReader::new(file, handle);
         Part::stream_with_length(reqwest::Body::wrap_stream(ReaderStream::new(reader)), size)
             .file_name(item.file_name.clone())
