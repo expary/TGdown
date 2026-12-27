@@ -127,12 +127,42 @@ pub struct TgTransferProgress {
     pub eta_seconds: Option<u64>,
 }
 
+/// No page arguments preserves the original full-detail API.
+#[derive(Debug, Default, Deserialize, Validate)]
+pub struct TgTaskDetailQuery {
+    #[serde(with = "i64_to_string")]
+    pub task_id: i64,
+    #[validate(range(min = 1))]
+    pub page: Option<usize>,
+    #[validate(range(min = 1))]
+    pub album_page: Option<usize>,
+    #[validate(range(min = 1))]
+    pub reply_page: Option<usize>,
+    pub grouped_id: Option<i64>,
+    pub reply_to_message_id: Option<i32>,
+}
+
+impl TgTaskDetailQuery {
+    pub fn paged(&self) -> bool {
+        self.page.is_some()
+            || self.album_page.is_some()
+            || self.reply_page.is_some()
+            || self.grouped_id.is_some()
+            || self.reply_to_message_id.is_some()
+    }
+}
+
 #[derive(Default, Debug, Deserialize, Validate)]
 pub struct TgTaskListQuery {
     #[serde(default)]
     pub view: TaskView,
     #[validate(range(min = 1))]
     pub page: Option<usize>,
+    #[validate(length(max = 256))]
+    pub keyword: Option<String>,
+    // Account names are held by the client. Only pass IDs matching the search.
+    pub account_ids: Option<String>,
+    pub selected_task_id: Option<i64>,
 }
 
 #[derive(Default, Debug, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -142,6 +172,7 @@ pub enum TaskView {
     Full,
     Analysis,
     Workplace,
+    Download,
 }
 
 #[derive(Debug, Clone, Serialize)]

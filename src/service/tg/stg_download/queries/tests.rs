@@ -38,6 +38,7 @@ fn chronological_order_precedes_workplace_page_boundaries() {
             TgTaskListQuery {
                 view,
                 page: Some(page),
+                ..Default::default()
             },
         )
         .finish()
@@ -116,7 +117,12 @@ async fn profile_dashboard_queries() {
         tasks.insert(id, sample(id, "2026-01-01T00:00:00Z", "completed"));
     }
     drop(tasks);
-    for view in [TaskView::Full, TaskView::Analysis, TaskView::Workplace] {
+    for view in [
+        TaskView::Full,
+        TaskView::Analysis,
+        TaskView::Workplace,
+        TaskView::Download,
+    ] {
         let mut micros = Vec::new();
         let mut bytes = 0;
         for _ in 0..7 {
@@ -124,6 +130,7 @@ async fn profile_dashboard_queries() {
             let response = task_list(VQuery(TgTaskListQuery {
                 view,
                 page: Some(1),
+                ..Default::default()
             }))
             .await
             .into_response();
@@ -138,6 +145,7 @@ async fn profile_dashboard_queries() {
                 TaskView::Full => assert_eq!(rows.len(), 300),
                 TaskView::Analysis => assert!(rows.is_empty()),
                 TaskView::Workplace => assert_eq!(rows.len(), 5),
+                TaskView::Download => assert_eq!(rows.len(), 20),
             }
         }
         micros.sort_unstable();
@@ -192,6 +200,7 @@ async fn sqlite_completed_history_is_loaded_only_for_detail_and_never_rewritten(
     let workplace = summary(TgTaskListQuery {
         view: TaskView::Workplace,
         page: Some(1),
+        ..Default::default()
     })
     .await;
     assert_eq!(workplace.counts["completed"], 1);
@@ -300,4 +309,226 @@ async fn sqlite_idle_monitor_details_and_resume_use_the_same_durable_version() {
     deletion.await.unwrap();
     assert!(late.await.is_err());
     assert!(list_tasks().await.list.is_empty());
+}
+
+#[test]
+fn details_page_records_and_relations_independently_and_keep_global_receipts() {
+    let mut state = sample(6001, "2026-01-01T00:00:00Z", "running");
+    state.task.rules.publish_mode = "forward".into();
+    let first = i64::MAX - 1000;
+    let records = Arc::new(
+        (1..=5000)
+            .map(|n| {
+                let group = first + i64::from((n - 1) / 5);
+                let mut row = download_record(
+                    n,
+                    Some(group),
+                    "video",
+                    if n <= 4998 { vec![n + 10000] } else { vec![] },
+                );
+                row.size = Some(42);
+                row.reply_to_message_id = (n > 1).then_some(if n == 5000 { 6000 } else { n - 1 });
+                row.forward_via_upload = n >= 4998;
+                row.publish_in_progress = n == 4999;
+                if n == 5000 {
+                    row.error = Some("failed".into());
+                }
+                row
+            })
+            .collect(),
+    );
+    let detail = TgDownloadTaskDetail {
+        task: state.task_view(),
+        records,
+    };
+    let page = |query: TgTaskDetailQuery| {
+        serde_json::to_value(detail_page(detail.clone(), query)).unwrap()
+    };
+    let query = |p| TgTaskDetailQuery {
+        task_id: 6001,
+        page: Some(p),
+        ..Default::default()
+    };
+    let one = page(query(1));
+    let encoded = serde_json::to_vec(&one).unwrap().len();
+    eprintln!(
+        "5000 message response: full={} page={encoded}",
+        serde_json::to_vec(&detail).unwrap().len()
+    );
+    assert!(encoded < 20000);
+    assert_eq!(one["total"], 5000);
+    assert_eq!(one["matched"], 5000);
+    assert_eq!(one["records"].as_array().unwrap().len(), 10);
+    assert_eq!(one["album_total"], 1000);
+    assert_eq!(one["album_items"], 5000);
+    assert_eq!(one["albums"].as_array().unwrap().len(), 10);
+    assert_eq!(one["albums"][0]["group_id"], first.to_string());
+    assert_eq!(one["albums"][0]["total_size"], 210);
+    assert_eq!(one["album_sizes"][first.to_string()], 5);
+    assert_eq!(one["reply_total"], 4999);
+    assert_eq!(one["replies"].as_array().unwrap().len(), 10);
+    assert_eq!(one["delivery"]["confirmed"], 4998);
+    assert_eq!(one["delivery"]["failed"], 1);
+    assert_eq!(one["delivery"]["uncertain"], 1);
+    assert_eq!(one["delivery"]["upload"]["confirmed"], 1);
+    let last = page(TgTaskDetailQuery {
+        album_page: Some(usize::MAX),
+        reply_page: Some(usize::MAX),
+        ..query(usize::MAX)
+    });
+    assert_eq!(last["page"], 500);
+    assert_eq!(last["album_page"], 100);
+    assert_eq!(last["reply_page"], 500);
+    assert_eq!(last["records"][0]["message_id"], 4991);
+    assert_eq!(last["albums"][0]["group_id"], (first + 990).to_string());
+    assert_eq!(last["replies"][8]["target_exists"], false);
+    assert!(last["reply_targets"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(4990)));
+    let filtered = page(TgTaskDetailQuery {
+        grouped_id: Some(first + 150),
+        ..query(300)
+    });
+    assert_eq!(filtered["matched"], 5);
+    assert_eq!(filtered["page"], 1);
+    assert_eq!(filtered["delivery"], one["delivery"]);
+    assert_eq!(filtered["records"][0]["message_id"], 751);
+    let chain = page(TgTaskDetailQuery {
+        reply_to_message_id: Some(2000),
+        ..query(1)
+    });
+    assert_eq!(chain["matched"], 2);
+    assert_eq!(chain["records"][1]["message_id"], 2001);
+    let absent = page(TgTaskDetailQuery {
+        reply_to_message_id: Some(9000),
+        ..query(9)
+    });
+    assert_eq!(absent["page"], 1);
+    assert_eq!(absent["matched"], 0);
+    assert_eq!(absent["records"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn task_cards_limit_response_and_search_all_pages_and_keep_open_detail() {
+    // Use a distinctive query prefix so parallel tests' tasks stay independent.
+    let prefix = "cards84-";
+    let query = |page, keyword: &str| TgTaskListQuery {
+        view: TaskView::Download,
+        page: Some(page),
+        keyword: Some(keyword.to_owned()),
+        selected_task_id: Some(840001),
+        ..Default::default()
+    };
+    let mut next = 1;
+    for total in [20, 100, 500] {
+        {
+            let mut tasks = registry::test_tasks().await;
+            for i in next..=total {
+                let id = 840000 + i;
+                let mut s = sample(id, "2026-01-01T00:00:00Z", "completed");
+                s.task.template_name = Some(format!("{prefix}{i:03}"));
+                s.task.account_id = 840000 + i;
+                s.task.rules.publish_mode = "forward".into();
+                s.task.rules.caption_template = "very long".repeat(100);
+                s.records = Arc::new(vec![download_record(1, None, "video", vec![1])].into());
+                tasks.insert(id, s);
+            }
+        }
+        next = total + 1;
+        let reply = task_list(VQuery(query(1, prefix))).await.into_response();
+        let body = axum::body::to_bytes(reply.into_body(), 20000)
+            .await
+            .unwrap();
+        eprintln!(
+            "{total} tasks, 20 cards and selected header: {} B",
+            body.len()
+        );
+        let value = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        let data = &value["data"];
+        assert_eq!(data["total"], total);
+        assert_eq!(data["list"].as_array().unwrap().len(), 20);
+        let row = &data["list"][0];
+        assert_eq!(row["task_id"], (840000 + total).to_string());
+        assert_eq!(row["forwarded_count"], 1);
+        assert!(row["rules"].get("caption_template").is_none() && row.get("records").is_none());
+        if total > 20 {
+            assert_eq!(data["selected"]["task_id"], "840001");
+        } else {
+            assert!(data.get("selected").is_none());
+        }
+    }
+    let last = serde_json::to_value(download_page(query(999, prefix)).await).unwrap();
+    assert_eq!(last["page"], 25);
+    assert_eq!(last["list"][19]["task_id"], "840001");
+    let found = serde_json::to_value(download_page(query(8, "CARDS84-062")).await).unwrap();
+    assert_eq!(found["page"], 1);
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["list"][0]["task_id"], "840062");
+    let alias = serde_json::to_value(
+        download_page(TgTaskListQuery {
+            account_ids: Some("840499".into()),
+            ..query(1, "某账号")
+        })
+        .await,
+    )
+    .unwrap();
+    assert_eq!(alias["list"][0]["task_id"], "840499");
+    registry::test_tasks()
+        .await
+        .retain(|id, _| !(840001..=840500).contains(id));
+}
+
+#[tokio::test]
+async fn http_pagination_is_opt_in_and_query_ids_are_not_floats() {
+    use axum::extract::Query;
+    use validator::Validate;
+    let id = 603300;
+    let mut s = sample(id, "2026-01-01T00:00:00Z", "paused");
+    s.records = Arc::new(
+        (1..=13)
+            .map(|n| download_record(n, Some(i64::MAX), "video", vec![]))
+            .collect(),
+    );
+    registry::test_tasks().await.insert(id, s);
+    let parse = |suffix: &str| {
+        Query::<TgTaskDetailQuery>::try_from_uri(
+            &format!("/tasks/detail?task_id={id}{suffix}")
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+        .0
+    };
+    let query = parse("&page=2&grouped_id=9223372036854775807");
+    assert_eq!(query.grouped_id, Some(i64::MAX));
+    assert!(parse("&page=0").validate().is_err());
+    for (input, len) in [(parse(""), 13), (query, 3)] {
+        let response = super::super::task_detail(VQuery(input))
+            .await
+            .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 32000)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        let data = &json["data"];
+        assert_eq!(data["records"].as_array().unwrap().len(), len);
+        assert_eq!(data.get("page").is_some(), len == 3);
+        assert_eq!(data["records"][0]["grouped_id"], i64::MAX.to_string());
+    }
+    let conflict = parse("&grouped_id=1&reply_to_message_id=2");
+    let reply = super::super::task_detail(VQuery(conflict))
+        .await
+        .into_response();
+    assert_eq!(reply.status(), axum::http::StatusCode::BAD_REQUEST);
+    let list = Query::<TgTaskListQuery>::try_from_uri(
+        &"/tasks?view=download&page=1&account_ids=1%2C2&selected_task_id=603300"
+            .parse()
+            .unwrap(),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(list.selected_task_id, Some(id));
+    assert_eq!(list.account_ids.as_deref(), Some("1,2"));
+    registry::test_tasks().await.remove(&id);
 }

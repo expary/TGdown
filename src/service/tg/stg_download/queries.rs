@@ -12,6 +12,11 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+mod detail_page;
+mod download_page;
+pub(super) use detail_page::detail_page;
+pub(super) use download_page::download_page;
+
 const PAGE_SIZE: usize = 5;
 
 pub(super) async fn resource_overview(
@@ -244,7 +249,9 @@ pub(super) async fn detail(task_id: i64) -> Result<TgDownloadTaskDetail> {
     } else {
         records
     };
-    task.transfer_progress = transfer::progress(task_id);
+    task.transfer_progress = (task.status == "running")
+        .then(|| transfer::progress(task_id))
+        .flatten();
     Ok(TgDownloadTaskDetail { task, records })
 }
 
