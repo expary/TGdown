@@ -557,17 +557,11 @@ async fn image_limits_and_document_groups_preserve_bytes_order_and_receipts() {
     let converted = prepare_media(&task, &batch).await.unwrap();
     assert_eq!(converted[2].file_name, "3.gif");
     assert_eq!(std::fs::read(&converted[2].processed_path).unwrap(), gif);
-    let mut generated = vec![];
-    let cover = layout_cover(
-        converted[2].processed_path.clone(),
-        "landscape",
-        1,
-        &mut generated,
-    )
-    .await
-    .unwrap();
+    let cover = layout_cover(converted[2].processed_path.clone(), "landscape", 1)
+        .await
+        .unwrap();
+    assert_eq!(cover, converted[2].processed_path);
     assert_eq!(std::fs::read(cover).unwrap(), gif);
-    assert!(generated.is_empty());
     task.rules.image_format = "original".into();
     let media = prepare_media(&task, &batch).await.unwrap();
     assert_eq!(std::fs::read(&media[2].processed_path).unwrap(), gif);
@@ -1063,6 +1057,120 @@ async fn stale_external_cover_is_ignored_for_both_jpegs_after_restart() {
             let image = image::load_from_memory(&bytes).unwrap().into_rgb8();
             let pixel = image.get_pixel(image.width() / 2, image.height() / 2).0;
             assert!(pixel[channel] > 220, "{pixel:?}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn real_video_cover_cleanup_survives_pause_and_failed_send() {
+    use crate::model::tg::args::atg_download::TgMediaIdentity;
+    use crate::service::tg::stg_download::tests::cleanup_batch;
+    let dir = TempDir::new();
+    for (layout, size, fail) in [
+        ("original", "96x64", false),
+        ("landscape", "64x96", true),
+        ("square", "96x64", false),
+    ] {
+        let input = fixture_video(
+            &dir,
+            &format!("{layout}.mp4"),
+            &format!("color=blue:s={size}:r=10:d=1"),
+            &[],
+        )
+        .await;
+        let mut task = filter_task();
+        task.task_id = -5300 - i64::from(std::process::id());
+        task.account_id = task.task_id;
+        task.rules.publish_mode = "cover_reply".into();
+        task.rules.cover_source = "video".into();
+        task.rules.cover_count = 2;
+        task.rules.cover_layout = layout.into();
+        task.rules.cleanup_local_files = true;
+        let mut row = download_record(53, None, "video", vec![]);
+        row.original_file_name = "clip.mp4".into();
+        row.file_name = row.original_file_name.clone();
+        row.source_media = Some(TgMediaIdentity::Document(55));
+        let base = media_files::source_directory(task.account_id, task.peer_id, Some(task.task_id));
+        let source = media_files::record_path(&base, &row);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        row.size = Some(std::fs::copy(&input, &source).unwrap());
+        row.local_path = Some(source.to_string_lossy().into_owned());
+        let mut batch = vec![row];
+        let media = prepare_media(&task, &batch).await.unwrap();
+        let processed = &media[0].processed_path;
+        let responses = if fail {
+            vec![album(71..73), reply(0), reply(73)]
+        } else {
+            vec![album(71..73), reply(73)]
+        };
+        let (publisher, requests, handle) = mock_publisher(responses).await;
+        let journal = Checkpoints {
+            pause_after: (!fail).then_some(1),
+            ..Default::default()
+        };
+        let attempt = publish_prepared(&task, &publisher, &mut batch, &media, &journal).await;
+        if fail {
+            assert!(attempt.is_err());
+        } else {
+            assert!(!attempt.unwrap());
+        }
+        let mut resumed = journal.saved.lock().unwrap().last().unwrap().clone();
+        assert_eq!(resumed[0].cover_message_ids, [71, 72]);
+        let mut generated = vec![];
+        for n in 1..=2 {
+            let center = covers::frame(processed, 53, n, "");
+            if layout == "landscape" {
+                generated.extend([
+                    covers::frame(processed, 53, n, "-left"),
+                    covers::frame(processed, 53, n, "-right"),
+                    covers::collage(processed, 53, n),
+                ]);
+            } else if layout != "original" {
+                generated.push(covers::normalized(&center, layout, n));
+            }
+            generated.push(center);
+        }
+        assert!(generated.iter().all(|path| path.is_file()));
+        let keep = [
+            covers::frame(processed, 54, 1, ""),
+            covers::frame(processed, 53, 3, ""),
+            generated[0].with_file_name("unknown.jpg"),
+        ];
+        for path in &keep {
+            std::fs::write(path, b"other").unwrap();
+        }
+        let journal = Checkpoints::default();
+        let next = prepare_media(&task, &resumed).await.unwrap();
+        assert!(
+            publish_prepared(&task, &publisher, &mut resumed, &next, &journal)
+                .await
+                .unwrap()
+        );
+        assert_eq!(resumed[0].published_message_ids, [73]);
+        let calls = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.0.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(calls[0], "sendMediaGroup");
+        assert_eq!(calls.len(), if fail { 3 } else { 2 });
+        assert!(calls[1..].iter().all(|item| item == "sendVideo"));
+        handle.abort();
+        task.rules.cleanup_local_files = false;
+        cleanup_batch(&task, &mut resumed, &journal).await.unwrap();
+        assert!(generated.iter().all(|path| path.is_file()));
+        task.rules.cleanup_local_files = true;
+        cleanup_batch(&task, &mut resumed, &journal).await.unwrap();
+        assert!(!source.exists() && !processed.exists());
+        assert!(generated.iter().all(|path| !path.exists()));
+        for path in keep {
+            assert_eq!(std::fs::read(path).unwrap(), b"other");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+        for path in base.ancestors().skip(1).take(3) {
+            let _ = std::fs::remove_dir(path);
         }
     }
 }

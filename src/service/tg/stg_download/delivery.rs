@@ -12,7 +12,7 @@ use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::download_persistence::DownloadSnapshot;
 use crate::model::tg::record_history::RecordHistory;
-use crate::service::tg::media_files::{cleanup_enabled, owned_paths, verified_source};
+use crate::service::tg::media_files::{cleanup_enabled, covers, owned_paths, verified_source};
 use crate::service::tg::media_pipeline;
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary, Journal};
 use crate::service::tg::receipts;
@@ -94,6 +94,33 @@ pub(super) fn publish_batches(
         .collect()
 }
 
+// Never follow a symlink into another task or remove an unknown entry.
+// A missing component means a previous cleanup already finished this path.
+fn remove_owned(path: &std::path::Path) -> Result<()> {
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(Error::Message("已发布，清理路径异常，已保留".into()));
+        }
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_symlink() || (current == path && !meta.is_file()) => {
+                return Err(Error::Message(
+                    "已发布，清理路径不是本任务的普通文件，已保留".into(),
+                ));
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::Message(format!("已发布，检查清理路径失败: {e}"))),
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Message(format!("已发布，清理本地文件失败: {e}"))),
+    }
+}
+
 pub(super) async fn cleanup_batch(
     task: &TgDownloadTask,
     records: &mut [TgDownloadRecord],
@@ -126,33 +153,41 @@ pub(super) async fn cleanup_batch(
     // Also re-checkpoint when resuming after a failed save. In-memory receipts
     // may be newer than the last committed snapshot in that case.
     journal.confirm(records).await?;
-    let mut removed = false;
-    for record in records.iter_mut() {
+    // Check all path components off the async executor in a single job. If
+    // removal fails, keep the checkpoint paths so a retry can finish the job.
+    let covers = covers::confirmed(task, records);
+    let mut files = Vec::new();
+    for (index, record) in records.iter().enumerate() {
         if (task.rules.publish_mode == "forward" && !record.forward_via_upload)
             || !has_cleanup_receipt(&task.rules, record)
         {
             continue;
         }
-        for path in owned_paths(task, record) {
-            if let Err(error) = tokio::fs::remove_file(&path).await {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(Error::Message(format!("已发布，清理本地文件失败: {error}")));
-                }
+        files.extend(owned_paths(task, record).map(|path| (index, path)));
+    }
+    if covers.is_empty() && files.is_empty() {
+        return Ok(());
+    }
+    let removed = tokio::task::spawn_blocking(move || {
+        for path in covers.iter().chain(files.iter().map(|(_, path)| path)) {
+            remove_owned(path)?;
+        }
+        Ok::<_, Error>(files)
+    })
+    .await
+    .map_err(|e| Error::Message(format!("已发布，清理任务失败: {e}")))??;
+    for (index, path) in removed {
+        let record = &mut records[index];
+        for field in [&mut record.local_path, &mut record.processed_path] {
+            if field.as_deref().map(std::path::Path::new) == Some(path.as_path()) {
+                *field = None;
             }
-            for field in [&mut record.local_path, &mut record.processed_path] {
-                if field.as_deref().map(std::path::Path::new) == Some(path.as_path()) {
-                    *field = None;
-                }
-            }
-            if record.processed_path.is_none() {
-                record.processed_size = None;
-            }
-            removed = true;
+        }
+        if record.processed_path.is_none() {
+            record.processed_size = None;
         }
     }
-    if removed {
-        journal.confirm(records).await?;
-    }
+    journal.confirm(records).await?;
     Ok(())
 }
 

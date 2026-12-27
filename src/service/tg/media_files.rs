@@ -6,6 +6,8 @@ use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+pub(super) mod covers;
+
 // The local component limit is in bytes, including a message prefix and extension.
 // Keep a stable suffix so long names with the same first characters stay distinct.
 pub(super) fn bounded_file_name(name: String) -> String {
@@ -234,6 +236,19 @@ pub(super) fn verified_source(task: &TgDownloadTask, record: &TgDownloadRecord) 
     Ok(path)
 }
 
+fn owned_processed(task: &TgDownloadTask, record: &TgDownloadRecord) -> Option<PathBuf> {
+    let base = source_directory(task.account_id, task.peer_id, Some(task.task_id));
+    let dir = media_directory(&base, record.source_media)
+        .join("processed")
+        .join(task.task_id.to_string())
+        .join(record.message_id.to_string());
+    record
+        .processed_path
+        .as_ref()
+        .map(PathBuf::from)
+        .filter(|p| p.parent() == Some(dir.as_path()))
+}
+
 pub(super) fn owned_paths(
     task: &TgDownloadTask,
     record: &TgDownloadRecord,
@@ -241,22 +256,13 @@ pub(super) fn owned_paths(
     // Legacy downloads and manual downloads can be shared by several tasks.
     // Do not delete those paths even when a newer task asks for cleanup.
     let base = source_directory(task.account_id, task.peer_id, Some(task.task_id));
-    let dir = media_directory(&base, record.source_media);
-    let processed_dir = dir
-        .join("processed")
-        .join(format!("{}", task.task_id))
-        .join(format!("{}", record.message_id));
     let source = record_path(&base, record);
     let original = record
         .local_path
         .as_ref()
         .map(PathBuf::from)
         .filter(|p| *p == source);
-    let processed = record
-        .processed_path
-        .as_ref()
-        .map(PathBuf::from)
-        .filter(|p| p.parent() == Some(processed_dir.as_path()));
+    let processed = owned_processed(task, record);
     let cover = original
         .as_ref()
         .filter(|_| record.media_type == "video" && record.source_media.is_some())

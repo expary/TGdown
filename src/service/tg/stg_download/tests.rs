@@ -12,6 +12,14 @@ mod receipts;
 mod restarts;
 mod scans;
 
+pub(crate) async fn cleanup_batch(
+    task: &TgDownloadTask,
+    records: &mut [TgDownloadRecord],
+    journal: &impl crate::service::tg::media_pipeline::Journal,
+) -> crate::common::error::Result<()> {
+    super::delivery::cleanup_batch(task, records, journal).await
+}
+
 pub(crate) fn restored_album(
     task: &TgDownloadTask,
     records: &[TgDownloadRecord],

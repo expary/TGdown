@@ -5,7 +5,7 @@
 //! accepted a message, and blindly retrying would create duplicates.
 
 use super::delivery_error::{DeliveryFailure, DeliveryResult, SendFailure, SendResult};
-use super::media_files::{self, bounded_file_name};
+use super::media_files::{self, bounded_file_name, covers};
 use crate::common::error::{Error, Result};
 use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
@@ -1354,26 +1354,19 @@ async fn write_cover(
     finish_generated_file(&temporary, destination).await
 }
 
-async fn layout_cover(
-    source: PathBuf,
-    layout: &str,
-    number: usize,
-    generated: &mut Vec<PathBuf>,
-) -> Result<PathBuf> {
+async fn layout_cover(source: PathBuf, layout: &str, number: usize) -> Result<PathBuf> {
     if layout == "original" || photo::animation(&source).await?.is_some() {
         return Ok(source);
     }
     // Generated files live under the task/message-specific processing directory.
     // Rebuild on every attempt, including after an interrupted older version.
-    let dir = source.with_file_name(".tgdown-normalized");
-    tokio::fs::create_dir_all(&dir).await?;
-    let destination = dir.join(format!("cover-{layout}-{number}.jpg"));
+    let destination = covers::normalized(&source, layout, number);
+    tokio::fs::create_dir_all(destination.parent().unwrap()).await?;
     let layout = layout.to_owned();
     write_cover(&destination, move |path| {
         normalize_cover(&source, path, &layout)
     })
     .await?;
-    generated.push(destination.clone());
     Ok(destination)
 }
 
@@ -1382,7 +1375,6 @@ async fn extract_video_covers(
     message_id: i32,
     count: usize,
     layout: &str,
-    generated: &mut Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
     let info = Video::probe(video).await?;
     let duration = info.duration.as_secs_f64();
@@ -1395,30 +1387,27 @@ async fn extract_video_covers(
         .enumerate()
     {
         let number = index + 1;
-        let center = parent.join(format!("cover-{message_id}-frame-{number}.jpg"));
+        let center = covers::frame(video, message_id, number, "");
         extract_cover_at(video, &info, &center, timestamp, index).await?;
-        generated.push(center.clone());
         if index == 0 && layout == "landscape" {
             portrait = cover_is_portrait(&center)?;
         }
         if !portrait {
-            paths.push(layout_cover(center, layout, number, generated).await?);
+            paths.push(layout_cover(center, layout, number).await?);
             continue;
         }
         // The already sampled midpoint is the middle column. Sample the
         // other two thirds of this segment without reusing their filenames.
         let offset = duration / (3.0 * count as f64);
-        let left = parent.join(format!("cover-{message_id}-frame-{number}-left.jpg"));
-        let right = parent.join(format!("cover-{message_id}-frame-{number}-right.jpg"));
+        let left = covers::frame(video, message_id, number, "-left");
+        let right = covers::frame(video, message_id, number, "-right");
         extract_cover_at(video, &info, &left, timestamp - offset, index).await?;
         extract_cover_at(video, &info, &right, timestamp + offset, index).await?;
-        generated.extend([left.clone(), right.clone()]);
-        let collage = parent.join(format!("cover-{message_id}-collage-{number}.jpg"));
+        let collage = covers::collage(video, message_id, number);
         write_cover(&collage, move |path| {
             normalize_portrait_collage(&[left, center, right], path, "landscape")
         })
         .await?;
-        generated.push(collage.clone());
         paths.push(collage);
     }
     Ok(paths)
@@ -1572,7 +1561,6 @@ async fn publisher(task: &TgDownloadTask) -> Result<Publisher> {
 async fn prepare_covers(
     media: &[PreparedMedia],
     rules: &TgTemplateRules,
-    generated_cover_paths: &mut Vec<PathBuf>,
 ) -> DeliveryResult<Vec<PreparedMedia>> {
     let mut cover_paths: Vec<PathBuf> = Vec::new();
     let mut image_sources = Vec::new();
@@ -1589,7 +1577,6 @@ async fn prepare_covers(
                     item.processed_path.clone(),
                     &rules.cover_layout,
                     image_sources.len() + 1,
-                    generated_cover_paths,
                 )
                 .await
                 .map_err(|err| DeliveryFailure::preparing(item.message_id, err))?,
@@ -1614,7 +1601,6 @@ async fn prepare_covers(
                 video.message_id,
                 count,
                 &rules.cover_layout,
-                generated_cover_paths,
             )
             .await
             .map_err(|err| DeliveryFailure::preparing(video.message_id, err))?;
@@ -1749,7 +1735,6 @@ async fn publish_primary(
             .map_err(|e| DeliveryFailure::preparing(item.message_id, e))?;
     }
     let mut root = batch.iter().find_map(|r| r.publish_root_message_id);
-    let mut generated = Vec::new();
     if matches!(mode, "cover_reply" | "text_reply") {
         let cover_sent = batch.iter().any(|r| r.cover_published);
         if cover_sent && root.is_none() {
@@ -1759,7 +1744,7 @@ async fn publish_primary(
         }
         let sent = batch.iter().map(|r| r.cover_frames_sent).max().unwrap_or(0);
         if !cover_sent && (root.is_none() || sent > 0) {
-            let mut covers = prepare_covers(media, rules, &mut generated).await?;
+            let mut covers = prepare_covers(media, rules).await?;
             if let Some((id, _)) = &title_item {
                 if sent == 0 {
                     captions::check_length(*id, title, covers.is_empty())?;
@@ -1906,9 +1891,8 @@ async fn publish_primary(
             journal.confirm_delivery(batch, &sources).await?;
         }
     }
-    if rules.cleanup_local_files {
-        remove_generated(generated).await;
-    }
+    // Receipt-backed cleanup runs after the entire batch (including preview)
+    // commits. It also reconstructs covers generated before a pause or crash.
     Ok(true)
 }
 
@@ -3105,10 +3089,14 @@ mod delivery_tests {
         record.local_path = Some(video.to_string_lossy().into_owned());
         let media = prepare_media(&task, &[record]).await.unwrap();
         for attempt in 0..2 {
-            let mut generated = Vec::new();
-            let covers = prepare_covers(&media, &task.rules, &mut generated)
-                .await
-                .unwrap();
+            let video_path = &media[0].processed_path;
+            let generated = vec![
+                covers::frame(video_path, 7, 1, ""),
+                covers::frame(video_path, 7, 1, "-left"),
+                covers::frame(video_path, 7, 1, "-right"),
+                covers::collage(video_path, 7, 1),
+            ];
+            let covers = prepare_covers(&media, &task.rules).await.unwrap();
             assert_eq!(covers.len(), 1);
             let canvas = image::open(&covers[0].processed_path).unwrap().into_rgb8();
             assert_eq!(canvas.dimensions(), (1280, 720));
@@ -3130,15 +3118,17 @@ mod delivery_tests {
         }
         // For a regular cover the video contributes just its middle frame.
         task.rules.cover_layout = "square".into();
-        let mut generated = Vec::new();
-        let square = prepare_covers(&media, &task.rules, &mut generated)
-            .await
-            .unwrap();
+        let square = prepare_covers(&media, &task.rules).await.unwrap();
         let canvas = image::open(&square[0].processed_path).unwrap().into_rgb8();
         assert_eq!(canvas.dimensions(), (1080, 1080));
         assert!(canvas.get_pixel(540, 540).0[1] > 200);
-        assert_eq!(generated.len(), 2);
-        remove_generated(generated).await;
+        let frame = covers::frame(&media[0].processed_path, 7, 1, "");
+        assert_eq!(
+            square[0].processed_path,
+            covers::normalized(&frame, "square", 1)
+        );
+        assert!(frame.is_file());
+        remove_generated(vec![frame, square[0].processed_path.clone()]).await;
         assert_eq!(
             std::fs::read(&video).unwrap(),
             std::fs::read(&media[0].processed_path).unwrap()

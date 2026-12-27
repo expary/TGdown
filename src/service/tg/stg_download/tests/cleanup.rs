@@ -42,10 +42,47 @@ async fn cleanup_preserves_unselected_and_legacy_cover_files_without_requeue() {
         record.publish_root_message_id = Some(100);
     }
     records[0].cover_image_confirmed = true;
+    task.rules.cover_layout = "square".into();
+    task.rules.cover_count = 1;
+    let mut layouts = Vec::new();
+    for row in &mut records[..2] {
+        let processed = dir
+            .join("processed")
+            .join(task.task_id.to_string())
+            .join(row.message_id.to_string())
+            .join("photo.jpg");
+        let layout = processed.with_file_name(".tgdown-normalized/cover-square-1.jpg");
+        std::fs::create_dir_all(layout.parent().unwrap()).unwrap();
+        std::fs::write(&processed, b"photo").unwrap();
+        std::fs::write(&layout, b"layout").unwrap();
+        row.processed_path = Some(processed.to_string_lossy().into_owned());
+        layouts.push(layout);
+    }
+    #[cfg(unix)]
+    {
+        let folder = layouts[0].parent().unwrap();
+        let other = folder.with_file_name("other");
+        std::fs::rename(folder, &other).unwrap();
+        std::os::unix::fs::symlink("other", folder).unwrap();
+        assert!(delivery::cleanup_batch(&task, &mut records, &Save)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&layouts[0]).unwrap(), b"layout");
+        assert!(dir.join("1-1.bin").is_file());
+        std::fs::remove_file(folder).unwrap();
+        std::fs::rename(other, folder).unwrap();
+    }
     delivery::cleanup_batch(&task, &mut records, &Save)
         .await
         .unwrap();
     assert!(!dir.join("1-1.bin").exists());
+    assert!(!layouts[0].exists());
+    assert_eq!(std::fs::read(&layouts[1]).unwrap(), b"layout");
+    assert_eq!(
+        std::fs::read(records[1].processed_path.as_ref().unwrap()).unwrap(),
+        b"photo"
+    );
+    std::fs::remove_dir_all(dir.join("processed")).unwrap();
     for id in 2..=4 {
         let path = dir.join(format!("{id}-{id}.bin"));
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
