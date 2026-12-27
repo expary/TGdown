@@ -2,21 +2,22 @@
 const assert = require('node:assert/strict')
 const path = require('node:path')
 
+const photo =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#3476b8"/><circle cx="12" cy="9" r="4" fill="#d9f6ff"/><circle cx="12" cy="23" r="9" fill="#d9f6ff"/></svg>'
+  )
+const groupPhoto =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#21a081"/><path fill="white" d="M3 16l6-8 5 6 3-4 5 6z"/></svg>'
+  )
+
 module.exports = async function taskFlows({ test, accounts, group, delay }) {
   await test('preview sender and group display the Telegram identity in both select states', async ({
     page,
     open
   }) => {
-    const photo =
-      'data:image/svg+xml,' +
-      encodeURIComponent(
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#3476b8"/><circle cx="12" cy="9" r="4" fill="#d9f6ff"/><circle cx="12" cy="23" r="9" fill="#d9f6ff"/></svg>'
-      )
-    const groupPhoto =
-      'data:image/svg+xml,' +
-      encodeURIComponent(
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#21a081"/><path fill="white" d="M3 16l6-8 5 6 3-4 5 6z"/></svg>'
-      )
     const users = accounts.map((a, i) => ({
       ...a,
       name: '新TG账号 ' + (100001 + i),
@@ -163,7 +164,13 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
       if (url.pathname.endsWith('/account/list'))
         return { data: { list: url.searchParams.get('account_type') === 'bot' ? bots : users } }
       if (url.pathname.endsWith('/groups'))
-        return { data: [group(url.searchParams.get('id') === 'A' ? '-11' : '-22')] }
+        return {
+          data: [
+            { ...group(url.searchParams.get('id') === 'A' ? '-11' : '-22'), photo_id: 'photo' }
+          ]
+        }
+      if (url.pathname.endsWith('/groups/avatar')) return { data: groupPhoto }
+      if (url.pathname.endsWith('/profile')) return { data: { avatar_data_url: photo } }
       if (url.pathname.endsWith('/bot_chat/list')) {
         const id = url.searchParams.get('bot_id')
         return {
@@ -195,6 +202,8 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     await dialog.waitFor()
     assert.equal(await dialog.getByText(/首次回溯数量|下载顺序|转发顺序/).count(), 0)
     assert.equal(await dialog.getByRole('spinbutton').count(), 0)
+    await field('来源群组').locator('img').waitFor()
+    assert.equal(await field('来源群组').locator('img').getAttribute('src'), groupPhoto)
     await choose('任务模板', '个人发送')
     assert.equal(await dialog.getByRole('spinbutton').count(), 0)
     await dialog.getByText(/不监听新消息/).waitFor()
@@ -202,6 +211,7 @@ module.exports = async function taskFlows({ test, accounts, group, delay }) {
     await choose('上传账号', '青山')
     await field('发布目标').getByText('群组-22').waitFor()
     assert.match(await field('来源账号').innerText(), /小林/)
+    assert.equal(await dialog.getByText('群组-11', { exact: true }).count(), 1)
     if (process.env.TG_QA_OUTPUT)
       await page.screenshot({
         animations: 'disabled',

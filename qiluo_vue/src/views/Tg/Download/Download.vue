@@ -311,7 +311,7 @@ const previewNotice = computed(() => {
     (previewAccountMissing.value ? '。该账号不可用，请登录或更换模板。' : '。')
   )
 })
-const groupInitial = (group?: TgChatItem) => (group?.title || '?').slice(0, 1)
+const groupInitial = (group?: TgChatItem) => Array.from(group?.title || '?')[0]
 const goToTemplates = () => router.push({ name: 'TgDownloadTemplates' })
 const handleBotSetup = () => {
   taskDialogVisible.value = false
@@ -1164,7 +1164,17 @@ onUnmounted(() => {
             :loading="taskGroupsLoading"
             placeholder="选择群组或频道"
             class="tg-download__dialog-select"
-            ><ElOption
+          >
+            <template #label="{ label }">
+              <span v-if="taskSelectedGroup" class="tg-download__source-label">
+                <ElAvatar aria-hidden="true" :size="22" :src="sourceAvatar">{{
+                  groupInitial(taskSelectedGroup)
+                }}</ElAvatar>
+                <span>{{ label }}</span>
+              </span>
+              <span v-else>{{ label }}</span>
+            </template>
+            <ElOption
               v-for="group in taskGroups"
               :key="group.peer_id + ':' + group.chat_type"
               :label="group.title || '未命名'"
@@ -1273,10 +1283,6 @@ onUnmounted(() => {
           class="mb-12px"
           title="该模板会在发布完成后清理本地文件。"
         />
-        <div class="tg-download__dialog-target"
-          ><ElAvatar :size="36" :src="sourceAvatar">{{ groupInitial(taskSelectedGroup) }}</ElAvatar
-          ><strong>{{ taskSelectedGroup?.title || '未命名' }}</strong></div
-        >
         <ElAlert
           v-if="isForwardMode && !forwardsToSource"
           type="info"
@@ -1676,14 +1682,20 @@ onUnmounted(() => {
 .tg-download__dialog-select {
   width: 280px;
 }
-.tg-download__dialog-target {
+.tg-download__source-label {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  margin-bottom: 16px;
-  background: var(--el-fill-color-light);
-  border-radius: 4px;
+  gap: 8px;
+  .el-avatar {
+    flex: none;
+    font-size: 12px;
+    background: var(--el-color-primary-light-3);
+  }
+  span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 .tg-download__detail {
   font-family:
