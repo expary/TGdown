@@ -1,5 +1,75 @@
 // End-to-end attachment checks. All requests go to the loopback publisher.
 #[tokio::test]
+#[ignore = "requires local ffmpeg and ffprobe; no Telegram account needed"]
+async fn real_mixed_album_can_replace_the_photo_with_a_video_frame() {
+    let dir = TempDir::new();
+    let clip = fixture_video(&dir, "clip.mp4", "color=c=red:s=160x96:r=8:d=1", &[]).await;
+    for source in ["auto", "video"] {
+        let mut task = filter_task();
+        task.rules.publish_mode = "cover_reply".into();
+        task.rules.cover_source = source.into();
+        task.rules.cover_layout = "original".into();
+        task.rules.cover_count = 1;
+        task.rules.video_mode = "compatible".into();
+        task.rules.upload_mode = "bot".into();
+        task.rules.validate_rules().unwrap();
+        let mut batch = [
+            file_record(&dir, 1, "image"), // Blue, with the album's only caption.
+            video_row(&dir, 2, &clip, true),
+        ];
+        batch[0].caption = "相册标题".into();
+        let media = prepare_media(&task, &batch).await.unwrap();
+        let (publisher, requests, handle) = mock_publisher(vec![reply(71), reply(72)]).await;
+        let journal = Checkpoints::default();
+        assert!(
+            publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+                .await
+                .unwrap()
+        );
+        let log = requests.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].0, "sendPhoto");
+        assert!(log[0].1.contains("相册标题"));
+        assert_eq!(log[1].0, "sendVideo");
+        assert!(log[1]
+            .1
+            .contains("name=\"reply_to_message_id\"\r\n\r\n71\r\n"));
+        assert!(!log[1].1.contains("相册标题"));
+        assert_eq!(batch[1].published_message_ids, [72]);
+        assert_eq!(
+            std::fs::read(&media[1].processed_path).unwrap(),
+            std::fs::read(&clip).unwrap()
+        );
+        let regenerated = source == "video";
+        let cover = if regenerated {
+            assert!(batch[0].published_message_ids.is_empty());
+            assert!(!batch[0].cover_image_confirmed);
+            assert_eq!(batch[1].cover_message_ids, [71]);
+            covers::frame(&media[1].processed_path, 2, 1, "")
+        } else {
+            assert_eq!(batch[0].published_message_ids, [71]);
+            assert!(batch[0].cover_image_confirmed);
+            assert!(batch[1].cover_message_ids.is_empty());
+            media[0].processed_path.clone()
+        };
+        let bytes = std::fs::read(cover).unwrap();
+        assert!(log[0].1.contains(String::from_utf8_lossy(&bytes).as_ref()));
+        let pixel = image::load_from_memory(&bytes)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0;
+        assert!(if regenerated {
+            pixel[0] > 220
+        } else {
+            pixel[2] > 180
+        });
+        assert!(batch.iter().all(|r| !needs_primary(r, &task.rules)));
+        handle.abort();
+    }
+}
+
+#[tokio::test]
 async fn template_suffix_is_stable_across_uploads_and_local_recovery() {
     let dir = TempDir::new();
     let mut task = filter_task();

@@ -75,10 +75,10 @@ const rules = defineModel<TgTemplateRules>({ required: true })
     <ElDivider content-position="left">封面</ElDivider>
     <div class="tg-template__field">
       <span>封面来源</span>
-      <ElSelect v-model="rules.cover_source">
+      <ElSelect v-model="rules.cover_source" aria-label="封面来源">
         <ElOption label="优先原图，缺少时从视频截图" value="auto" />
         <ElOption label="来源中的原始图片" value="original" />
-        <ElOption label="从视频截图" value="video" />
+        <ElOption label="从视频取帧，忽略同组图片" value="video" />
         <ElOption label="不生成封面" value="none" />
       </ElSelect>
     </div>

@@ -263,6 +263,75 @@ async function run(origin) {
         if (mode !== '原样转发') assert.equal(saved.rules.backfill_mode,'all')
       }
     })
+    await test('cover replies regenerate from video and share the existing cover source', async ({
+      page,
+      open
+    }) => {
+      let saved
+      await page.setViewportSize({ width: 1258, height: 960 })
+      await open('templates', async (url, request) => {
+        if (url.pathname.endsWith('/templates/save')) {
+          saved = { ...request.postDataJSON(), id: '42' }
+          return { data: saved }
+        }
+        if (url.pathname.endsWith('/templates')) return { data: { list: saved ? [saved] : [] } }
+      })
+      const dialog = page.getByRole('dialog')
+      const tab = (name) => dialog.getByRole('tab', { name, exact: true }).click()
+      const select = async (label, name) => {
+        const combo = page.getByRole('combobox', { name: label, exact: true })
+        const wrapper = dialog.locator('.el-select__wrapper').filter({ has: combo })
+        await wrapper.click()
+        const listId = await combo.getAttribute('aria-controls')
+        await page.locator('#' + listId).getByRole('option', { name, exact: true }).click()
+      }
+      const toggle = page.getByRole('switch', { name: '重新生成视频封面' })
+      const clickSwitch = () => dialog.locator('.el-switch').filter({ has: toggle }).click()
+      const save = async () => {
+        await dialog.getByRole('button', { name: '保存模板' }).click()
+        await dialog.waitFor({ state: 'hidden' })
+      }
+      await page.getByText('新建模板', { exact: true }).click()
+      await dialog.getByPlaceholder('模板名称').fill('封面取帧测试')
+      await dialog.getByText('下载后发布', { exact: true }).click()
+      await tab('发布设置')
+      assert.equal(await toggle.count(), 0)
+      await select('发布形式', '封面和文案，视频作为回复')
+      assert.equal(await toggle.isChecked(), false)
+      await clickSwitch()
+      await dialog.getByText(/从视频取帧，忽略同组图片。/).waitFor()
+      if (process.env.TG_QA_OUTPUT)
+        await page.screenshot({ animations: 'disabled', path: path.join(process.env.TG_QA_OUTPUT, 'cover-mode.png') })
+      await tab('文案与封面')
+      await dialog.getByText('从视频取帧，忽略同组图片', { exact: true }).waitFor()
+      for (const source of ['不生成封面', '来源中的原始图片']) {
+        await select('封面来源', source)
+        await tab('发布设置')
+        assert.equal(await toggle.isChecked(), false)
+        await clickSwitch()
+        await clickSwitch()
+        await tab('文案与封面')
+        await dialog.getByText(source, { exact: true }).waitFor()
+      }
+      await tab('发布设置')
+      await clickSwitch()
+      await select('发布形式', '每个文件单独发布')
+      assert.equal(await toggle.count(), 0)
+      await select('发布形式', '封面和文案，视频作为回复')
+      assert.equal(await toggle.isChecked(), true)
+      await save()
+      assert.equal(saved.rules.cover_source, 'video')
+      assert.equal(saved.rules.cover_count, 4)
+      assert.equal(saved.rules.cover_layout, 'landscape')
+      assert.equal(saved.rules.video_mode, 'compatible')
+      assert.equal(saved.rules.preview_enabled, false)
+      await page.getByRole('article', { name: saved.name }).getByText('编辑').click()
+      await tab('发布设置')
+      assert.equal(await toggle.isChecked(), true)
+      await clickSwitch()
+      await save()
+      assert.equal(saved.rules.cover_source, 'auto')
+    })
     await test('publishing template saves compatibility settings without modifying hashes', async ({
       page,
       open

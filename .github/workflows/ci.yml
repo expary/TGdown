@@ -70,6 +70,7 @@ jobs:
           cargo test --locked --lib media_pipeline:: -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/media.log"
           for scenario in real_webm_is_a_document_while_mkv_and_mp4_share_a_video_album \
             real_legacy_hash_rewrite_preserves_audio_text_and_compressed_attachments \
+            real_mixed_album_can_replace_the_photo_with_a_video_frame \
             real_playable_video_retains_original_bytes_and_codec_for_both_routes \
             real_mp4_index_container_and_audio_repairs_never_reencode_video_packets \
             real_telegram_video_hint_differs_from_mime_and_respects_explicit_modes \

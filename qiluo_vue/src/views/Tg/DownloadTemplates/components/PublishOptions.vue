@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, watch } from 'vue'
 import {
   ElInput,
   ElInputNumber,
@@ -13,6 +14,30 @@ import VideoModeSelect from './VideoModeSelect.vue'
 import PreviewOptions from './PreviewOptions.vue'
 
 const rules = defineModel<TgTemplateRules>({ required: true })
+// Both tabs edit cover_source. Switching back restores the previous source
+// within this editor, including an explicit original image or no cover.
+type CoverSource = TgTemplateRules['cover_source']
+let previousCoverSource: CoverSource = 'auto'
+watch(
+  () => rules.value.cover_source,
+  (source) => {
+    if (source !== 'video') previousCoverSource = source
+  },
+  { immediate: true }
+)
+const regenerateCover = computed({
+  get: () => rules.value.cover_source === 'video',
+  set: (enabled: boolean) => {
+    rules.value.cover_source = enabled ? 'video' : previousCoverSource
+  }
+})
+const coverHints: Record<CoverSource, string> = {
+  auto: '优先使用同组图片，没有图片时从视频取帧。',
+  original: '仅使用同组原图。',
+  video: '从视频取帧，忽略同组图片。可在「文案与封面」设置数量和比例。',
+  none: '当前不生成封面。'
+}
+
 const selectPublishMode = (mode: TgTemplateRules['publish_mode']) => {
   if (mode === 'none') {
     rules.value.preview_enabled = true
@@ -25,13 +50,24 @@ const selectPublishMode = (mode: TgTemplateRules['publish_mode']) => {
 <template>
   <div class="tg-template__field">
     <span>发布形式</span>
-    <ElSelect :model-value="rules.publish_mode" @update:model-value="selectPublishMode">
+    <ElSelect
+      :model-value="rules.publish_mode"
+      aria-label="发布形式"
+      @update:model-value="selectPublishMode"
+    >
       <ElOption label="合并为相册发布" value="album" />
       <ElOption label="每个文件单独发布" value="individual" />
       <ElOption label="封面和文案，视频作为回复" value="cover_reply" />
       <ElOption label="文案在前，媒体作为回复" value="text_reply" />
       <ElOption label="仅发布视频预览" value="none" />
     </ElSelect>
+  </div>
+  <div v-if="rules.publish_mode === 'cover_reply'" class="tg-template__field">
+    <span>重新生成视频封面</span>
+    <div class="tg-template__inline-fields">
+      <ElSwitch v-model="regenerateCover" aria-label="重新生成视频封面" />
+      <span class="tg-template__hint">{{ coverHints[rules.cover_source] }}</span>
+    </div>
   </div>
   <div class="tg-template__field">
     <span>上传方式</span>
