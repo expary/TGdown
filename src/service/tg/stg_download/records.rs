@@ -9,11 +9,11 @@ use crate::model::tg::download_persistence::HistoryScan;
 use crate::service::tg::delivery_error::DeliveryFailure;
 use crate::service::tg::media_files::{cleanup_enabled, owned_paths};
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary, needs_processing};
+use crate::service::tg::receipts;
 use std::collections::HashSet;
 
 pub(super) fn has_cleanup_receipt(rules: &TgTemplateRules, record: &TgDownloadRecord) -> bool {
-    let confirmed = !record.published_message_ids.is_empty()
-        && record.published_message_ids.iter().all(|id| *id > 0);
+    let confirmed = receipts::confirmed(&record.published_message_ids);
     if !confirmed || record.publish_in_progress {
         return false;
     }
@@ -22,9 +22,7 @@ pub(super) fn has_cleanup_receipt(rules: &TgTemplateRules, record: &TgDownloadRe
             && record.cover_published
             && record.cover_image_confirmed;
     }
-    !rules.preview_enabled
-        || record.media_type != "video"
-        || (record.preview_published && record.preview_root_message_id.is_some_and(|id| id > 0))
+    !rules.preview_enabled || record.media_type != "video" || receipts::preview_confirmed(record)
 }
 
 pub(super) fn pending_forward_download(task: &TgDownloadTask, record: &TgDownloadRecord) -> bool {
@@ -98,6 +96,17 @@ pub(super) fn merge_batch(
             || current.source_media != record.source_media
             || current.media_type != record.media_type
             || current.grouped_id != record.grouped_id
+            || !record
+                .published_message_ids
+                .starts_with(&current.published_message_ids)
+            || !record
+                .cover_message_ids
+                .starts_with(&current.cover_message_ids)
+            || !record
+                .preview_frame_message_ids
+                .starts_with(&current.preview_frame_message_ids)
+            || current.preview_root_message_id.is_some()
+                && current.preview_root_message_id != record.preview_root_message_id
         {
             return Err(Error::Message(format!(
                 "消息 {} 的发布记录与本批附件不匹配，已保留原回执",
@@ -110,6 +119,11 @@ pub(super) fn merge_batch(
             "发送范围包含未选中的消息，已阻止发送".into(),
         ));
     }
+    state
+        .receipt_index
+        .as_mut()
+        .map_err(|error| Error::Message(error.clone()))?
+        .extend(&state.task, batch)?;
     let records = state.record_version.edit(&mut state.records);
     for record in batch {
         let current = &mut records[state.record_positions[&record.message_id]];
@@ -236,6 +250,8 @@ pub(super) fn stage_page_at(
                 checksum: None,
                 checksum_algorithm: None,
                 published_message_ids: Vec::new(),
+                cover_message_ids: Vec::new(),
+                preview_frame_message_ids: Vec::new(),
                 publish_root_message_id: None,
                 cover_published: false,
                 without_cover: false,

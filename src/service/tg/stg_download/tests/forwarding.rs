@@ -220,10 +220,14 @@ fn forward_upload_stages_only_media_and_preserves_the_route_on_resume() {
     upload.publish_in_progress = true;
     assert!(delivery::verify_batch_files(&restored.snapshot(), 17).is_err());
     Arc::make_mut(&mut restored.records)[0].publish_in_progress = false;
-    assert!(delivery::verify_batch_files(&restored.snapshot(), 17).is_ok());
+    assert!(delivery::verify_batch_files(&restored.snapshot(), 17).is_err());
     let batches = delivery::publish_batches(&restored.task, &restored.records);
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0][0].message_id, 17);
+    Arc::make_mut(&mut restored.records)[1]
+        .published_message_ids
+        .push(932);
+    assert!(delivery::verify_batch_files(&restored.snapshot(), 17).is_ok());
 }
 
 #[test]

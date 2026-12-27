@@ -119,6 +119,10 @@ pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result
     }
     if !pause {
         check_monitor_destinations(&state.task)?;
+        state
+            .receipt_index
+            .as_ref()
+            .map_err(|error| Error::Message(error.clone()))?;
         validate_history_scan(
             state.history_scan,
             state.last_scanned_message_id,
@@ -180,7 +184,10 @@ pub(super) fn completed_summary(snapshot: &DownloadSnapshot) -> Option<Completed
     }
     Some(CompletedSummary {
         record_count: snapshot.records.len(),
-        receipts: ReceiptCounts::read(&snapshot.records),
+        receipts: ReceiptCounts::read(
+            &snapshot.records,
+            snapshot.task.rules.publish_mode == "cover_reply",
+        ),
     })
 }
 

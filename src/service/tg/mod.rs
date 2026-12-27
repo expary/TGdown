@@ -7,6 +7,7 @@ pub mod login_pool;
 mod media_files;
 pub mod media_pipeline;
 pub mod proxy_test;
+mod receipts;
 pub mod stg_account;
 pub mod stg_app_config;
 pub mod stg_bot_chat;

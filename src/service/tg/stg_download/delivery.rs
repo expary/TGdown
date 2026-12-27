@@ -14,6 +14,7 @@ use crate::model::tg::download_persistence::DownloadSnapshot;
 use crate::service::tg::media_files::{cleanup_enabled, owned_paths, verified_source};
 use crate::service::tg::media_pipeline;
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary, Journal};
+use crate::service::tg::receipts;
 use std::collections::{HashMap, HashSet};
 
 // Record positions are append-only while a worker holds the task. Keep just
@@ -102,6 +103,7 @@ pub(super) async fn cleanup_batch(
     {
         return Ok(());
     }
+    receipts::validate(task, records)?;
     if records.iter().any(|r| {
         r.publish_in_progress || needs_primary(r, &task.rules) || needs_preview(r, &task.rules)
     }) {
@@ -303,20 +305,24 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
 pub(super) fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> Result<()> {
     let task = &snapshot.task;
     let previous = snapshot.last_scanned_message_id.unwrap_or(0);
-    if task.rules.publish_mode == "forward" {
-        // Direct forwarding never has local files. Keep the cursor pinned if a
-        // temporary upload has no final receipt, even after local cleanup.
-        if let Some(record) = snapshot.records.iter().find(|r| {
-            r.forward_via_upload
-                && r.message_id > previous
-                && r.message_id <= through
-                && !has_cleanup_receipt(&task.rules, r)
-        }) {
+    receipts::validate(task, &snapshot.records)?;
+    // A source file or a staging marker cannot substitute for a delivery.
+    for record in snapshot
+        .records
+        .iter()
+        .filter(|r| r.message_id > previous && r.message_id <= through)
+    {
+        if record.publish_in_progress
+            || needs_primary(record, &task.rules)
+            || needs_preview(record, &task.rules)
+        {
             return Err(Error::Message(format!(
-                "消息 {} 尚未收到上传回执，已保留进度",
+                "消息 {} 尚未收到完整回执，已保留进度，请核对目标群组",
                 record.message_id
             )));
         }
+    }
+    if task.rules.publish_mode == "forward" {
         return Ok(());
     }
     let cleanup = cleanup_enabled(&task.rules);

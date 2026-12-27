@@ -86,6 +86,7 @@ fn confirmation_counts_are_versioned_and_independent_of_download_counts() {
     let old = Receipts::capture(&state);
     let records = state.record_version.edit(&mut state.records);
     records[1].preview_published = true;
+    records[1].preview_root_message_id = Some(510);
     records[1].published_message_ids.push(93);
     let second = row(&state);
     assert_eq!(old.read().confirmed, 1);

@@ -81,7 +81,7 @@ async fn bot_album_uses_one_unique_file_part_per_photo() {
     let target = Destination {
         publisher: &publisher,
         account: 2,
-        chat_id: "-1001",
+        chat_id: "-123",
         chat_type: "group",
         rules: &task.rules,
     };
@@ -862,4 +862,65 @@ async fn real_transcode_is_atomic_and_always_named_for_the_mp4_container() {
         Video::probe(&remux[0].processed_path).await.unwrap().codec,
         Some("h264")
     );
+}
+
+#[tokio::test]
+async fn individual_bot_conflicts_keep_only_the_first_receipt_including_on_resume() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "individual".into();
+    task.rules.cleanup_local_files = true;
+    for second in [
+        reply(701),
+        reply(702).replace("-123", "-456"),
+        reply(0),
+        json!({"ok":true,"result":{"message_id":702}}).to_string(),
+    ] {
+        let mut batch = vec![file_record(&dir, 1, "image"), file_record(&dir, 2, "image")];
+        let media = prepare_media(&task, &batch).await.unwrap();
+        let (publisher, requests, handle) =
+            mock_publisher(vec![reply(701), second.clone(), second]).await;
+        let journal = Checkpoints::default();
+        for _ in 0..2 {
+            let error = publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("核对"), "{error}");
+            assert!(error.clear_intent.is_empty());
+            assert_eq!(error.source, Some(2));
+            assert_eq!(batch[0].published_message_ids, [701]);
+            assert!(batch[1].published_message_ids.is_empty());
+            assert!(batch
+                .iter()
+                .all(|r| Path::new(r.local_path.as_ref().unwrap()).exists()
+                    && Path::new(r.processed_path.as_ref().unwrap()).exists()));
+            batch = journal.saved.lock().unwrap().last().unwrap().clone();
+        }
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(journal.saved.lock().unwrap().len(), 1);
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn bot_checks_destination_on_text_and_every_album_member() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "album".into();
+    let mut batch = vec![file_record(&dir, 1, "image"), file_record(&dir, 2, "image")];
+    let media = prepare_media(&task, &batch).await.unwrap();
+    let mixed = json!({"ok":true,"result":[{"chat":{"id":-123},"message_id":701},{"chat":{"id":-999},"message_id":702}]}).to_string();
+    let (publisher, _, handle) =
+        mock_publisher(vec![mixed, reply(702).replace("-123", "-456")]).await;
+    let journal = Checkpoints::default();
+    let err = publish_prepared(&task, &publisher, &mut batch, &media, &journal)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("核对"));
+    assert!(batch.iter().all(|r| r.published_message_ids.is_empty()));
+    assert!(journal.saved.lock().unwrap().is_empty());
+    assert!(publish_text(&publisher, 2, "-123", "group", "title", None)
+        .await
+        .is_err());
+    handle.abort();
 }

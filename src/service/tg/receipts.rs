@@ -1,0 +1,145 @@
+//! Receipt identity is scoped to a destination. Legacy cover references are
+//! associations, never proof of another upload. Keep invalid evidence intact
+//! and distinguish it from an empty list that can still be sent.
+use crate::common::error::{Error, Result};
+use crate::model::tg::args::atg_download::{TgDownloadRecord as Record, TgDownloadTask};
+use crate::model::tg::args::atg_download_template::TgTemplateRules;
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn confirmed(ids: &[i32]) -> bool {
+    match ids {
+        [] => false,
+        [id] => *id > 0,
+        _ => {
+            let mut seen = HashSet::new();
+            ids.iter().all(|&id| id > 0 && seen.insert(id))
+        }
+    }
+}
+
+pub(super) fn associated(r: &Record, cover_reply: bool) -> bool {
+    cover_reply && r.media_type != "video" && r.cover_published && !r.cover_image_confirmed
+}
+
+pub(super) fn preview_confirmed(r: &Record) -> bool {
+    r.preview_published && r.preview_root_message_id.is_some_and(|id| id > 0)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Scope {
+    separate: bool,
+    cover_reply: bool,
+}
+
+impl Scope {
+    pub(super) fn new(rules: &TgTemplateRules, primary: Option<&str>) -> Self {
+        let chat = |s: Option<&str>| s.and_then(|id| id.trim().parse::<i64>().ok());
+        let main = chat(primary);
+        Self {
+            separate: main.is_none() || main != chat(rules.preview_target_chat_id.as_deref()),
+            cover_reply: rules.publish_mode == "cover_reply",
+        }
+    }
+
+    pub(super) fn for_task(task: &TgDownloadTask) -> Self {
+        Self::new(&task.rules, task.target_chat_id.as_deref())
+    }
+}
+
+// A single task has at most two destinations. Never compare message numbers
+// across unrelated chats or count a shared reply root as an additional send.
+type Key = (bool, i32);
+fn keys(r: &Record, scope: Scope) -> impl Iterator<Item = Key> + '_ {
+    r.published_message_ids
+        .iter()
+        .filter(move |_| !associated(r, scope.cover_reply))
+        .chain(&r.cover_message_ids)
+        .map(|&id| (false, id))
+        .chain(
+            r.preview_root_message_id
+                .iter()
+                .chain(&r.preview_frame_message_ids)
+                .map(move |&id| (scope.separate, id)),
+        )
+}
+
+fn conflict(source: i32) -> Error {
+    Error::Message(format!(
+        "来源消息 {source} 的回执无效或消息号重复，请人工核对目标群组和消息号。已保留文件和进度"
+    ))
+}
+
+fn check_record(r: &Record, preview: bool) -> Result<()> {
+    if (!r.published_message_ids.is_empty() && !confirmed(&r.published_message_ids))
+        || (r.cover_image_confirmed && r.published_message_ids.is_empty())
+        || r.publish_root_message_id.is_some_and(|id| id <= 0)
+        || r.preview_root_message_id.is_some_and(|id| id <= 0)
+        || (preview
+            && (r.preview_published || r.preview_frames_sent > 0)
+            && r.preview_root_message_id.is_none())
+        || r.preview_frame_message_ids.len() > r.preview_frames_sent
+    {
+        return Err(conflict(r.message_id));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Index(HashMap<Key, i32>);
+
+impl Index {
+    pub(super) fn build(task: &TgDownloadTask, records: &[Record]) -> Result<Self> {
+        let mut index = Self::default();
+        let scope = Scope::for_task(task);
+        for r in records {
+            check_record(r, task.rules.preview_enabled)?;
+            for key in keys(r, scope) {
+                if key.1 <= 0 || index.0.insert(key, r.message_id).is_some() {
+                    return Err(conflict(r.message_id));
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    /// Acknowledgements only grow. Validate the entire update before installing
+    /// new keys, so a bad last reply cannot partially change the index.
+    pub(super) fn extend(&mut self, task: &TgDownloadTask, batch: &[Record]) -> Result<()> {
+        let updates = Self::build(task, batch)?;
+        for (key, &source) in &updates.0 {
+            if self.0.get(key).is_some_and(|&old| old != source) {
+                return Err(conflict(source));
+            }
+        }
+        self.0.extend(updates.0);
+        Ok(())
+    }
+}
+
+pub(super) fn validate(task: &TgDownloadTask, records: &[Record]) -> Result<()> {
+    Index::build(task, records).map(drop)
+}
+
+/// Validate a successful network response before mutating the send copy.
+/// Include old title roots even when the original snapshot didn't store an owner.
+pub(super) fn check_new(
+    batch: &[Record],
+    ids: &[i32],
+    preview: bool,
+    destinations: Scope,
+) -> Result<()> {
+    let scope = preview && destinations.separate;
+    if !confirmed(ids)
+        || batch.iter().any(|r| {
+            (!scope
+                && r.publish_root_message_id
+                    .is_some_and(|root| ids.contains(&root)))
+                || keys(r, destinations).any(|(other, id)| scope == other && ids.contains(&id))
+        })
+    {
+        return Err(Error::Message(
+            "Telegram 返回重复或无效的消息号，请人工核对目标群组和消息号，已保留整组文件".into(),
+        ));
+    }
+    Ok(())
+}

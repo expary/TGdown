@@ -24,6 +24,7 @@ pub(super) async fn resource_overview(
 }
 
 struct Receipts {
+    cover_reply: bool,
     records: Arc<Vec<TgDownloadRecord>>,
     counts: Arc<OnceLock<ReceiptCounts>>,
 }
@@ -32,6 +33,7 @@ impl Receipts {
     fn capture(state: &DownloadTaskState) -> Self {
         Self {
             records: state.records.clone(),
+            cover_reply: state.task.rules.publish_mode == "cover_reply",
             counts: state.record_version.counts.clone(),
         }
     }
@@ -39,7 +41,7 @@ impl Receipts {
     fn read(&self) -> ReceiptCounts {
         *self
             .counts
-            .get_or_init(|| ReceiptCounts::read(&self.records))
+            .get_or_init(|| ReceiptCounts::read(&self.records, self.cover_reply))
     }
 }
 

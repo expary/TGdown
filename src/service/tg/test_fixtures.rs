@@ -19,6 +19,8 @@ pub(super) fn download_record(
         checksum: None,
         checksum_algorithm: None,
         published_message_ids,
+        cover_message_ids: Vec::new(),
+        preview_frame_message_ids: Vec::new(),
         publish_root_message_id: None,
         cover_published: false,
         without_cover: false,

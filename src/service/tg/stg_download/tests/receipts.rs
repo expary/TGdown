@@ -15,14 +15,14 @@ fn task_list_counts_confirmed_forwarded_records_once() {
         download_record(3, None, "photo", vec![]),
     ];
     let local = serde_json::to_value(queries::listed_task(task.clone(), || {
-        registry::ReceiptCounts::read(&records)
+        registry::ReceiptCounts::read(&records, false)
     }))
     .unwrap();
     assert_eq!(local["downloaded_count"], 3);
     assert!(local.get("forwarded_count").is_none());
     task.rules.publish_mode = "forward".into();
     let forward = serde_json::to_value(queries::listed_task(task, || {
-        registry::ReceiptCounts::read(&records)
+        registry::ReceiptCounts::read(&records, false)
     }))
     .unwrap();
     assert_eq!(forward["forwarded_count"], 1);
@@ -193,4 +193,84 @@ fn partially_pending_album_keeps_context_and_first_position() {
         [1, 3]
     );
     assert_eq!(batches[1][0].message_id, 2);
+}
+
+#[test]
+fn contradictory_receipts_stop_recovery_resume_and_cursor_commit() {
+    for (mode, upload) in [("forward", false), ("forward", true), ("individual", false)] {
+        for ids in [vec![0], vec![-1], vec![701, 0], vec![701, 701]] {
+            let mut snapshot = running_state().snapshot();
+            snapshot.pending_scan_through = Some(25);
+            snapshot.task.rules.publish_mode = mode.into();
+            let mut record = download_record(21, None, "video", ids.clone());
+            record.forward_via_upload = upload;
+            snapshot.records = Arc::new(vec![record]);
+            let state = recovery::restore_snapshot(snapshot);
+            assert_eq!(state.task.status, "error");
+            assert!(state.task.error.as_ref().unwrap().contains("核对"));
+            assert!(!state::can_start(&state));
+            assert!(state::pause_transition(&state, false).is_err());
+            assert_eq!(state.records[0].published_message_ids, ids);
+            assert!(!records::has_cleanup_receipt(
+                &state.task.rules,
+                &state.records[0]
+            ));
+            assert_eq!(
+                registry::ReceiptCounts::read(&state.records, false).confirmed,
+                0
+            );
+            let snapshot = state.snapshot();
+            let outcome = delivery::verify_batch_files(&snapshot, 25).map(|()| Some(25));
+            let result = state::end_snapshot(snapshot, outcome, false);
+            assert_eq!(result.task.status, "error");
+            assert_eq!(result.last_scanned_message_id, Some(15));
+            assert_eq!(result.pending_scan_through, Some(25));
+        }
+    }
+    for (ids, ready) in [(vec![], false), (vec![701], true), (vec![701, 702], true)] {
+        let mut snapshot = running_state().snapshot();
+        snapshot.pending_scan_through = Some(25);
+        snapshot.task.rules.publish_mode = "forward".into();
+        snapshot.records = Arc::new(vec![download_record(21, None, "video", ids)]);
+        let state = recovery::restore_snapshot(snapshot);
+        let retry = state::pause_transition(&state, false).unwrap();
+        assert_eq!(delivery::verify_batch_files(&retry, 25).is_ok(), ready);
+        assert_eq!(
+            delivery::publish_batches(&retry.task, &retry.records).is_empty(),
+            ready
+        );
+    }
+}
+
+#[test]
+fn destination_scopes_ignore_shared_roots_and_reject_repeated_sends_across_batches() {
+    use crate::service::tg::receipts;
+    let mut snapshot = running_state().snapshot();
+    snapshot.task.rules.publish_mode = "individual".into();
+    snapshot.task.target_chat_id = Some("-123".into());
+    snapshot.task.rules.preview_enabled = true;
+    snapshot.task.rules.preview_target_chat_id = Some("-321".into());
+    let mut a = download_record(16, None, "video", vec![701]);
+    a.publish_root_message_id = Some(701);
+    a.preview_published = true;
+    a.preview_root_message_id = Some(701);
+    let mut b = download_record(17, None, "video", vec![]);
+    b.publish_root_message_id = Some(701);
+    snapshot.records = Arc::new(vec![a, b.clone()]);
+    receipts::validate(&snapshot.task, &snapshot.records).unwrap();
+    let mut wrong = snapshot.task.clone();
+    wrong.rules.preview_target_chat_id = Some("-123".into());
+    assert!(receipts::validate(&wrong, &snapshot.records).is_err());
+    let mut state = recovery::restore_snapshot(snapshot);
+    b.published_message_ids.push(701);
+    assert!(records::merge_batch(&mut state, &[b.clone()], &[]).is_err());
+    assert!(state.records[1].published_message_ids.is_empty());
+    b.published_message_ids = vec![702];
+    b.preview_published = true;
+    for root in [None, Some(0), Some(701)] {
+        b.preview_root_message_id = root;
+        assert!(records::merge_batch(&mut state, &[b.clone()], &[]).is_err());
+    }
+    b.preview_root_message_id = Some(702);
+    records::merge_batch(&mut state, &[b], &[]).unwrap();
 }

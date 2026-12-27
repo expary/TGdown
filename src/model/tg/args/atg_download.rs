@@ -179,6 +179,11 @@ pub struct TgDownloadRecord {
     pub checksum: Option<String>,
     pub checksum_algorithm: Option<String>,
     pub published_message_ids: Vec<i32>,
+    /// Actual sends only. Reply roots referenced by other records aren't deliveries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cover_message_ids: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_frame_message_ids: Vec<i32>,
     #[serde(default)]
     pub publish_root_message_id: Option<i32>,
     #[serde(default)]

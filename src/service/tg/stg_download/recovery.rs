@@ -9,6 +9,7 @@ use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
 use crate::service::tg::media_pipeline::{needs_preview, needs_primary};
+use crate::service::tg::receipts;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -40,6 +41,11 @@ pub(super) fn restore_status(
 ) {
     task.current_message_id = None;
     task.current_file_name = None;
+    if let Err(err) = receipts::validate(task, records) {
+        task.status = "error".into();
+        task.error = Some(err.to_string());
+        return;
+    }
     let interrupted = matches!(task.status.as_str(), "running" | "pausing");
     let sending = task.rules.publish_mode != "none" || task.rules.preview_enabled;
     let pending = records.iter().any(|record| {
@@ -233,7 +239,7 @@ pub(super) fn reconcile_cover_reply_records(
         .filter(|record| {
             record.grouped_id.is_some()
                 && record.media_type == "video"
-                && !record.published_message_ids.is_empty()
+                && receipts::confirmed(&record.published_message_ids)
         })
         .filter_map(|record| record.grouped_id)
         .collect::<HashSet<_>>();

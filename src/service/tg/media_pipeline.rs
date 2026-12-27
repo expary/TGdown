@@ -12,6 +12,7 @@ use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::model::mtg_account::TgAccountModel;
 use crate::model::tg::model::mtg_proxy::TgProxyModel;
 use crate::service::tg::account_publish::{self as account_publish, AccountUploadItem};
+use crate::service::tg::receipts;
 use crate::service::tg::transfer;
 use image::{imageops::FilterType, ImageDecoder, ImageFormat, ImageReader};
 use reqwest::multipart::{Form, Part};
@@ -885,12 +886,20 @@ async fn send_form(
     Ok(value)
 }
 
-fn message_id(value: &Value) -> Result<i32> {
-    value["result"]["message_id"]
+fn bot_message_id(message: &Value, chat_id: &str) -> Result<i32> {
+    let expected = chat_id.trim().parse::<i64>().ok().filter(|id| *id != 0);
+    if expected.is_none() || message["chat"]["id"].as_i64() != expected {
+        return Err(pipeline_error(
+            "Bot API 回执的群组编号缺失或与目标不符，请人工核对目标群组和消息号",
+        ));
+    }
+    message["message_id"]
         .as_i64()
         .and_then(|id| i32::try_from(id).ok())
         .filter(|id| *id > 0)
-        .ok_or_else(|| pipeline_error("Bot API 响应缺少有效 message_id"))
+        .ok_or_else(|| {
+            pipeline_error("Bot API 响应缺少有效 message_id，请人工核对目标群组和消息号")
+        })
 }
 
 fn reply_fields(reply_to: Option<i32>) -> Value {
@@ -940,7 +949,7 @@ async fn send_text(
                 .replace(token, "[已隐藏]")
         )));
     }
-    message_id(&value)
+    bot_message_id(&value["result"], chat_id)
 }
 
 // Both account and bot paths must agree on the final group type. Classify
@@ -1060,7 +1069,7 @@ async fn send_one(
     let response = send_form(client, api_url, token, method, form)
         .await
         .map_err(SendFailure::submitted)?;
-    let id = message_id(&response).map_err(SendFailure::submitted)?;
+    let id = bot_message_id(&response["result"], chat_id).map_err(SendFailure::submitted)?;
     check_bot_receipt(item, 1, &response["result"]);
     Ok(id)
 }
@@ -1119,15 +1128,13 @@ async fn send_album(
         .as_array()
         .ok_or_else(|| pipeline_error("Bot API sendMediaGroup 响应缺少消息列表"))
         .map_err(SendFailure::submitted)?;
-    let ids = account_publish::checked_receipts(
-        items.len(),
-        messages.iter().map(|message| {
-            message["message_id"]
-                .as_i64()
-                .and_then(|id| i32::try_from(id).ok())
-        }),
-    )
-    .map_err(SendFailure::submitted)?;
+    let ids = messages
+        .iter()
+        .map(|message| bot_message_id(message, chat_id))
+        .collect::<Result<Vec<_>>>()
+        .map_err(SendFailure::submitted)?;
+    let ids = account_publish::checked_receipts(items.len(), ids.into_iter().map(Some))
+        .map_err(SendFailure::submitted)?;
     for (i, (item, message)) in items.iter().zip(messages).enumerate() {
         check_bot_receipt(item, i + 1, message);
     }
@@ -1699,6 +1706,7 @@ async fn publish_primary(
 ) -> DeliveryResult<bool> {
     let rules = target.rules;
     let mode = rules.publish_mode.as_str();
+    let scope = receipts::Scope::new(rules, Some(target.chat_id));
     let bot = matches!(target.publisher, Publisher::BotApi { .. });
     // A bad video must fail before a separate cover or title is posted.
     // Classify only the send copy so persisted records stay resumable.
@@ -1742,6 +1750,11 @@ async fn publish_primary(
                     .send(&[], title, None)
                     .await
                     .map_err(|e| e.for_sources("标题发送", &sources))?[0];
+                receipts::check_new(batch, &[id], false, scope)
+                    .map_err(|e| SendFailure::submitted(e).for_sources("标题发送", &sources))?;
+                if let Some(owner) = batch.iter_mut().find(|r| r.message_id == sources[0]) {
+                    owner.cover_message_ids.push(id);
+                }
                 root = Some(id);
                 record_cover(batch, id, 0, true);
                 journal.confirm_delivery(batch, &sources).await?;
@@ -1781,6 +1794,8 @@ async fn publish_primary(
                     .send(chunk, if done == 0 { title } else { "" }, root)
                     .await
                     .map_err(|e| e.for_sources("封面发送", &sources))?;
+                receipts::check_new(batch, &ids, false, scope)
+                    .map_err(|e| SendFailure::submitted(e).for_sources("封面发送", &sources))?;
                 let id = *root.get_or_insert(ids[0]);
                 done += ids.len();
                 for (cover, receipt) in chunk.iter().zip(ids) {
@@ -1790,6 +1805,10 @@ async fn publish_primary(
                     {
                         record.published_message_ids.push(receipt);
                         record.cover_image_confirmed = true;
+                    } else if let Some(owner) =
+                        batch.iter_mut().find(|r| r.message_id == cover.message_id)
+                    {
+                        owner.cover_message_ids.push(receipt);
                     }
                 }
                 record_cover(batch, id, done, done == covers.len());
@@ -1832,6 +1851,8 @@ async fn publish_primary(
                 .send(&items, caption, root)
                 .await
                 .map_err(|e| e.for_sources("媒体发布", &sources))?;
+            receipts::check_new(batch, &ids, false, scope)
+                .map_err(|e| SendFailure::submitted(e).for_sources("媒体发布", &sources))?;
             if root.is_none() && matches!(mode, "album" | "individual") {
                 root = Some(ids[0]);
                 for record in &mut *batch {
@@ -1862,6 +1883,7 @@ async fn remove_generated(paths: Vec<PathBuf>) {
 
 async fn publish_previews(
     target: &Destination<'_>,
+    scope: receipts::Scope,
     batch: &mut [TgDownloadRecord],
     media: &[PreparedMedia],
     journal: &impl Journal,
@@ -1911,6 +1933,8 @@ async fn publish_previews(
                     .send(&[preview], caption, None)
                     .await
                     .map_err(|e| e.for_sources("预览视频发送", &sources))?[0];
+                receipts::check_new(batch, &[root], true, scope)
+                    .map_err(|e| SendFailure::submitted(e).for_sources("预览视频发送", &sources))?;
                 batch[index].preview_root_message_id = Some(root);
                 batch[index].preview_published = rules.preview_frame_count == 0;
                 journal.confirm_delivery(batch, &sources).await?;
@@ -1970,6 +1994,11 @@ async fn publish_previews(
                 .send(chunk, "", Some(root))
                 .await
                 .map_err(|e| e.for_sources("预览帧发送", &sources))?;
+            receipts::check_new(batch, &ids, true, scope)
+                .map_err(|e| SendFailure::submitted(e).for_sources("预览帧发送", &sources))?;
+            batch[index]
+                .preview_frame_message_ids
+                .extend_from_slice(&ids);
             batch[index].preview_frames_sent += ids.len();
             batch[index].preview_published = batch[index].preview_frames_sent == total;
             journal.confirm_delivery(batch, &sources).await?;
@@ -2019,6 +2048,7 @@ pub(super) async fn process_and_publish(
     batch: &mut [TgDownloadRecord],
     journal: &impl Journal,
 ) -> DeliveryResult<bool> {
+    receipts::validate(task, batch)?;
     let rules = &task.rules;
     let account = task.upload_account_id.unwrap_or(task.account_id);
     let chat_id = task.target_chat_id.as_deref().unwrap_or_default();
@@ -2064,6 +2094,8 @@ pub(super) async fn process_and_publish(
         )
         .await
         .map_err(|e| e.for_sources("原样转发", &ids))?;
+        receipts::check_new(batch, &receipts, false, receipts::Scope::for_task(task))
+            .map_err(|e| SendFailure::submitted(e).for_sources("原样转发", &ids))?;
         for (record, id) in batch
             .iter_mut()
             .filter(|r| needs_primary(r, rules))
@@ -2132,6 +2164,7 @@ async fn publish_prepared(
     journal: &impl Journal,
 ) -> DeliveryResult<bool> {
     let rules = &task.rules;
+    receipts::validate(task, batch)?;
     record_prepared(batch, media, rules)?;
     let account = task.upload_account_id.unwrap_or(task.account_id);
     if batch.iter().any(|r| needs_primary(r, rules)) {
@@ -2164,7 +2197,14 @@ async fn publish_prepared(
                 .unwrap_or_default(),
             rules: &preview_rules,
         };
-        return publish_previews(&target, batch, media, journal).await;
+        return publish_previews(
+            &target,
+            receipts::Scope::for_task(task),
+            batch,
+            media,
+            journal,
+        )
+        .await;
     }
     Ok(true)
 }
@@ -2259,7 +2299,12 @@ mod tests {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
-    use crate::service::tg::test_fixtures::{download_record, filter_task};
+    use crate::service::tg::test_fixtures::download_record;
+    fn filter_task() -> TgDownloadTask {
+        let mut task = crate::service::tg::test_fixtures::filter_task();
+        task.target_chat_id = Some("-123".into());
+        task
+    }
     use std::sync::{Arc, Mutex};
 
     include!("media_pipeline/delivery_cases.rs");
@@ -2418,12 +2463,15 @@ mod delivery_tests {
     }
 
     fn reply(id: i32) -> String {
-        format!("{}", json!({"ok":true,"result":{"message_id":id}}))
+        format!(
+            "{}",
+            json!({"ok":true,"result":{"message_id":id,"chat":{"id":-123}}})
+        )
     }
     fn album(ids: std::ops::Range<i32>) -> String {
         format!(
             "{}",
-            json!({"ok":true,"result":ids.map(|id|json!({"message_id":id})).collect::<Vec<_>>()})
+            json!({"ok":true,"result":ids.map(|id|json!({"message_id":id,"chat":{"id":-123}})).collect::<Vec<_>>()})
         )
     }
     fn file_record(dir: &TempDir, id: i32, kind: &str) -> TgDownloadRecord {
@@ -3105,11 +3153,11 @@ mod delivery_tests {
         assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "96,72");
         let (publisher, requests, handle) = mock_publisher(vec![
             reply(501),
-            reply(502),
-            album(510..520),
+            reply(502).replace("-123", "-12345"),
+            album(510..520).replace("-123", "-12345"),
             "invalid".into(),
-            album(520..522),
-            reply(600),
+            album(520..522).replace("-123", "-12345"),
+            reply(600).replace("-123", "-12345"),
         ])
         .await;
         let journal = Checkpoints::default();
