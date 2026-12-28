@@ -74,7 +74,7 @@
     "postcss-less": "^6.0.0",
     "prettier": "^3.8.3",
     "rollup": "^4.60.2",
-    "rollup-plugin-visualizer": "^5.14.0",
+    "rollup-plugin-visualizer": "^7.3.0",
     "stylelint": "^16.26.1",
     "stylelint-config-html": "^1.1.0",
     "stylelint-config-recommended": "^14.0.1",
