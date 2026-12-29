@@ -295,6 +295,17 @@ pub enum TgMediaIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TgVaultDashImport {
+    #[serde(with = "i64_to_string")]
+    pub api_id: i64,
+    pub key_digest: String,
+    pub request_id: String,
+    pub request: serde_json::Value,
+    pub resource_id: Option<u64>,
+    pub share_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TgDownloadRecord {
     pub record_id: u64,
     /// Set at selection time so a restart cannot change how this attachment is sent.
@@ -323,6 +334,11 @@ pub struct TgDownloadRecord {
     /// Confirmed destination album, independent of the source grouped_id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_album_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vaultdash_import: Option<TgVaultDashImport>,
+    /// Real album IDs for generated covers, keyed by their destination message ID.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cover_media_groups: std::collections::BTreeMap<i32, String>,
     /// An image or video was submitted as a document and received a receipt.
     /// Legacy receipts do not establish which upload mode was used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

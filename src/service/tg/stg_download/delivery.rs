@@ -14,7 +14,9 @@ use crate::model::tg::download_persistence::DownloadSnapshot;
 use crate::model::tg::record_history::RecordHistory;
 use crate::service::tg::media_files::{cleanup_enabled, covers, owned_paths, verified_source};
 use crate::service::tg::media_pipeline;
-use crate::service::tg::media_pipeline::{needs_preview, needs_primary, Journal};
+use crate::service::tg::media_pipeline::{
+    needs_preview, needs_primary, needs_vaultdash_import, Journal,
+};
 use crate::service::tg::receipts;
 use std::collections::{HashMap, HashSet};
 
@@ -139,7 +141,10 @@ pub(super) async fn cleanup_batch(
     }
     receipts::validate(task, records.iter())?;
     if records.iter().any(|r| {
-        r.publish_in_progress || needs_primary(r, &task.rules) || needs_preview(r, &task.rules)
+        r.publish_in_progress
+            || needs_primary(r, &task.rules)
+            || needs_preview(r, &task.rules)
+            || needs_vaultdash_import(r, &task.rules)
     }) {
         tracing::warn!(
             count = records.len(),
@@ -386,6 +391,7 @@ pub(super) fn verify_batch_files(snapshot: &DownloadSnapshot, through: i32) -> R
         if record.publish_in_progress
             || needs_primary(record, &task.rules)
             || needs_preview(record, &task.rules)
+            || needs_vaultdash_import(record, &task.rules)
         {
             return Err(Error::Message(format!(
                 "消息 {} 尚未收到完整回执，已保留进度，请核对目标群组",

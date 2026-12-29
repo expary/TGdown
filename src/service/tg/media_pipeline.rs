@@ -41,6 +41,7 @@ use media_files::document_mime as attachment_mime;
 mod photo;
 pub(super) mod video;
 use video::Video;
+mod vaultdash;
 mod video_processing;
 use video_processing::VideoJob;
 
@@ -73,6 +74,14 @@ pub(super) fn needs_primary(record: &TgDownloadRecord, rules: &TgTemplateRules) 
 
 pub(super) fn needs_preview(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
     rules.preview_enabled && record.media_type == "video" && !record.preview_published
+}
+
+pub(super) fn needs_vaultdash_import(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
+    rules.vaultdash_enabled
+        && record
+            .vaultdash_import
+            .as_ref()
+            .is_none_or(|state| state.resource_id.is_none())
 }
 
 pub(super) fn needs_processing(record: &TgDownloadRecord, rules: &TgTemplateRules) -> bool {
@@ -1862,6 +1871,18 @@ fn forward_media(
 }
 
 pub(super) async fn process_and_publish(
+    task: &TgDownloadTask,
+    batch: &mut [TgDownloadRecord],
+    journal: &impl Journal,
+) -> DeliveryResult<bool> {
+    let complete = process_media(task, batch, journal).await?;
+    if complete {
+        vaultdash::import(task, batch, journal).await?;
+    }
+    Ok(complete)
+}
+
+async fn process_media(
     task: &TgDownloadTask,
     batch: &mut [TgDownloadRecord],
     journal: &impl Journal,

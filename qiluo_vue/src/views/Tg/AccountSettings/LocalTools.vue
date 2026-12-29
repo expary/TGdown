@@ -17,6 +17,7 @@ import {
   type ToolAction
 } from '@/api/tglocal'
 import TgPage from '@/views/Tg/components/TgPage.vue'
+import VaultDashSettings from './VaultDashSettings.vue'
 
 const status = shallowRef<LocalStatus>()
 const error = ref('')
@@ -188,6 +189,7 @@ onBeforeUnmount(deactivate)
       >
     </template>
     <ElAlert v-if="error" type="error" :closable="false" :title="error" show-icon />
+    <VaultDashSettings />
     <ElSkeleton v-if="!status && !error" :rows="5" animated />
     <div v-if="status" class="tools">
       <section v-for="tool in tools" :key="tool.key" class="tool" :aria-label="tool.title">

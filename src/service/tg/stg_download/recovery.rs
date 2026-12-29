@@ -9,7 +9,7 @@ use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
 use crate::model::tg::record_history::RecordHistory;
-use crate::service::tg::media_pipeline::{needs_preview, needs_primary};
+use crate::service::tg::media_pipeline::{needs_preview, needs_primary, needs_vaultdash_import};
 use crate::service::tg::receipts;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -53,7 +53,9 @@ pub(super) fn restore_status(
         record.publish_in_progress
             || (!task.settled(record.message_id)
                 && matches!(record.status.as_str(), "downloaded" | "skipped")
-                && (needs_primary(record, &task.rules) || needs_preview(record, &task.rules)))
+                && (needs_primary(record, &task.rules)
+                    || needs_preview(record, &task.rules)
+                    || needs_vaultdash_import(record, &task.rules)))
     };
     if sending && (interrupted || records.iter().any(pending)) {
         // Keep the actionable diagnosis on restore. A missing upload part is

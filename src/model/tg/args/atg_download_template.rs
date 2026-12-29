@@ -62,6 +62,14 @@ pub struct TgTemplateRules {
     pub frame_interval_secs: u16,
     pub bot_api_url: String,
     pub send_interval_secs: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vaultdash_enabled: bool,
+    #[serde(
+        default,
+        with = "option_string_or_i64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vaultdash_api_id: Option<i64>,
     pub retry_limit: u8,
     /// Separate from the first history selection. Keep pre-upgrade revisions stable.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +130,8 @@ impl Default for TgTemplateRules {
             frame_interval_secs: 60,
             bot_api_url: "https://api.telegram.org".into(),
             send_interval_secs: 1,
+            vaultdash_enabled: false,
+            vaultdash_api_id: None,
             retry_limit: 3,
             daily_forward_limit: None,
             backfill_mode: "count".into(),
@@ -150,6 +160,14 @@ impl TgTemplateRules {
     }
 
     pub fn validate_rules(&self) -> std::result::Result<(), String> {
+        if self.vaultdash_enabled {
+            if matches!(self.publish_mode.as_str(), "none" | "forward") {
+                return Err("发布后入库 API 仅支持下载后发布媒体".into());
+            }
+            if !self.vaultdash_api_id.is_some_and(|id| id > 0) {
+                return Err("开启发布后入库 API 时必须选择一个接口配置".into());
+            }
+        }
         if self
             .daily_forward_limit
             .is_some_and(|n| !(1..=10000).contains(&n))

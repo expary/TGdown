@@ -260,6 +260,18 @@ impl TgDownloadTemplateModel {
         arg.rules
             .validate_rules()
             .map_err(|message| Error::bad_request(format!("模板校验失败: {message}")))?;
+        if arg.rules.vaultdash_enabled {
+            use super::mtg_vaultdash_api::TgVaultDashApiModel;
+            TgVaultDashApiModel::ensure_table_on(db).await?;
+            if TgVaultDashApiModel::load_on(db, arg.rules.vaultdash_api_id.unwrap_or(0))
+                .await?
+                .is_none()
+            {
+                return Err(Error::bad_request(
+                    "所选入库 API 不存在，请在本地设置中配置后重新选择",
+                ));
+            }
+        }
         if arg
             .media_types
             .iter()

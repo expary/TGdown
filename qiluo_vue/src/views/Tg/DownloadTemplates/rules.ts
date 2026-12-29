@@ -40,6 +40,8 @@ export const defaultRules = (): TgTemplateRules => ({
   image_send_mode: 'photo',
   bot_api_url: 'https://api.telegram.org',
   send_interval_secs: 1,
+  vaultdash_enabled: false,
+  vaultdash_api_id: null,
   retry_limit: 3,
   preview_enabled: false,
   preview_duration_secs: 10,
@@ -85,7 +87,9 @@ export const normalizeRules = (value?: TgTemplateRules | null): TgTemplateRules 
   preview_send_interval_secs: value?.preview_send_interval_secs ?? 2,
   frame_mode: value?.frame_mode ?? 'count',
   frame_interval_secs: value?.frame_interval_secs ?? 60,
-  caption_replacements: value?.caption_replacements?.map((item) => ({ ...item })) || []
+  caption_replacements: value?.caption_replacements?.map((item) => ({ ...item })) || [],
+  vaultdash_enabled: Boolean(value?.vaultdash_enabled),
+  vaultdash_api_id: value?.vaultdash_api_id || null
 })
 
 export const canMixReplies = (rules: TgTemplateRules) =>
@@ -171,6 +175,10 @@ export function rulesForSave(draft: TgTemplateRules): TgTemplateRules {
     rules.cover_count ??= defaults.cover_count
   }
   if (rules.publish_mode === 'none') rules.send_interval_secs = defaults.send_interval_secs
+  if (rules.publish_mode === 'none' || !rules.vaultdash_enabled) {
+    rules.vaultdash_enabled = false
+    rules.vaultdash_api_id = null
+  }
   if (rules.preview_enabled && rules.frame_mode === 'interval') {
     rules.preview_frame_count ??= defaults.preview_frame_count
   }

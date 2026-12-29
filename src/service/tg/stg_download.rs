@@ -27,5 +27,16 @@ pub use http::{
 };
 pub use recovery::restore_tasks;
 
+pub(super) async fn vaultdash_api_in_use(id: i64) -> bool {
+    registry::read_all(|tasks| {
+        tasks.values().any(|state| {
+            state.task.rules.vaultdash_enabled
+                && state.task.rules.vaultdash_api_id == Some(id)
+                && (state.task.monitor || state.task.status != "completed")
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 pub(super) mod tests;

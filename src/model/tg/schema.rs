@@ -9,6 +9,7 @@ mod bot_chats;
 /// upgraded safely during startup.
 pub async fn ensure_schema() -> Result<()> {
     let db = DB_WRITE().await;
+    super::model::mtg_vaultdash_api::TgVaultDashApiModel::ensure_table_on(db).await?;
     ensure_schema_on(db).await?;
     if db.get_database_backend() == DbBackend::Sqlite {
         super::model::mtg_download_template::TgDownloadTemplateModel::ensure_table_on(db).await?;

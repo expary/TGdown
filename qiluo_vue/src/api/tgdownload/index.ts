@@ -158,6 +158,11 @@ export interface TgDownloadRecord {
   publish_status?: string | null
   published_message_ids?: number[]
   published_album_id?: string
+  vaultdash_import?: {
+    request_id: string
+    resource_id: number | null
+    share_url: string | null
+  } | null
   sent_as_document?: boolean
   publish_root_message_id?: number | null
   publish_in_progress?: boolean
@@ -318,6 +323,8 @@ export interface TgTemplateRules {
   image_send_mode: 'photo' | 'document'
   bot_api_url: string
   send_interval_secs: number
+  vaultdash_enabled?: boolean
+  vaultdash_api_id?: string | null
   retry_limit: number
   /** Generate and publish a short preview for every downloaded video. */
   preview_enabled?: boolean

@@ -272,6 +272,9 @@ pub(super) async fn publish_root(
             } else if let Some(owner) = batch.iter_mut().find(|r| r.message_id == cover.message_id)
             {
                 owner.cover_message_ids.push(receipt);
+                if let Some(album_id) = &album_id {
+                    owner.cover_media_groups.insert(receipt, album_id.clone());
+                }
             }
         }
         record_cover(batch, id, done, done == covers.len());

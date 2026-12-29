@@ -3,8 +3,8 @@ pub mod bot_api;
 pub mod bot_check;
 mod delivery_error;
 mod download_scheduler;
-pub mod local_tools;
 mod formatted_text;
+pub mod local_tools;
 pub mod login_pool;
 mod media_files;
 pub mod media_pipeline;
@@ -18,6 +18,7 @@ pub mod stg_download_template;
 pub mod stg_keyword_library;
 pub mod stg_login;
 pub mod stg_proxy;
+pub mod stg_vaultdash_api;
 mod task_chat;
 #[cfg(test)]
 mod test_fixtures;

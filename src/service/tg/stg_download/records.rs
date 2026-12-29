@@ -8,13 +8,18 @@ use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::download_persistence::HistoryScan;
 use crate::service::tg::delivery_error::DeliveryFailure;
 use crate::service::tg::media_files::{cleanup_enabled, owned_paths};
-use crate::service::tg::media_pipeline::{needs_preview, needs_primary, needs_processing};
+use crate::service::tg::media_pipeline::{
+    needs_preview, needs_primary, needs_processing, needs_vaultdash_import,
+};
 use crate::service::tg::receipts;
 use std::collections::HashSet;
 
 pub(super) fn has_cleanup_receipt(rules: &TgTemplateRules, record: &TgDownloadRecord) -> bool {
     let confirmed = receipts::confirmed(&record.published_message_ids);
     if !confirmed || record.publish_in_progress {
+        return false;
+    }
+    if needs_vaultdash_import(record, rules) {
         return false;
     }
     if rules.publish_mode == "cover_reply" && record.media_type != "video" {
@@ -41,6 +46,7 @@ pub(super) fn needs_batch(task: &TgDownloadTask, record: &TgDownloadRecord) -> b
         && (needs_primary(record, rules)
             || needs_preview(record, rules)
             || needs_processing(record, rules)
+            || needs_vaultdash_import(record, rules)
             || (cleanup_enabled(rules)
                 && (rules.publish_mode != "forward" || record.forward_via_upload)
                 && has_cleanup_receipt(rules, record)
@@ -109,6 +115,19 @@ pub(super) fn merge_batch(
                 && current.preview_album_id != record.preview_album_id
             || current.preview_reply_to_message_id.is_some()
                 && current.preview_reply_to_message_id != record.preview_reply_to_message_id
+            || current
+                .cover_media_groups
+                .iter()
+                .any(|(id, group)| record.cover_media_groups.get(id) != Some(group))
+            || current.vaultdash_import.as_ref().is_some_and(|old| {
+                record.vaultdash_import.as_ref().is_none_or(|new| {
+                    old.api_id != new.api_id
+                        || old.request_id != new.request_id
+                        || old.request != new.request
+                        || old.resource_id.is_some() && old.resource_id != new.resource_id
+                        || old.share_url.is_some() && old.share_url != new.share_url
+                })
+            })
             || !record
                 .published_message_ids
                 .starts_with(&current.published_message_ids)
@@ -268,6 +287,8 @@ pub(super) fn stage_page_at(
                 checksum_algorithm: None,
                 published_message_ids: Vec::new(),
                 published_album_id: None,
+                vaultdash_import: None,
+                cover_media_groups: Default::default(),
                 sent_as_document: false,
                 cover_message_ids: Vec::new(),
                 preview_frame_message_ids: Vec::new(),

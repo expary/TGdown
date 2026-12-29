@@ -23,6 +23,24 @@ pub fn router_tg() -> WebPath {
 fn tg_local_tools() -> WebPath {
     WebPath::new()
         .route(
+            "/vaultdash/list",
+            WebPathType::Get,
+            Some("查看入库 API 配置"),
+            get(stg_vaultdash_api::list),
+        )
+        .route(
+            "/vaultdash/save",
+            WebPathType::Post,
+            Some("保存入库 API 配置"),
+            post(stg_vaultdash_api::save),
+        )
+        .route(
+            "/vaultdash/delete",
+            WebPathType::Delete,
+            Some("删除入库 API 配置"),
+            delete(stg_vaultdash_api::delete),
+        )
+        .route(
             "/status",
             WebPathType::Get,
             Some("检测本地组件"),
@@ -38,6 +56,12 @@ fn tg_local_tools() -> WebPath {
 
 fn tg_download_routes() -> WebPath {
     WebPath::new()
+        .route(
+            "/vaultdash_apis",
+            WebPathType::Get,
+            Some("获取入库 API 选项"),
+            get(stg_vaultdash_api::options),
+        )
         .route(
             "/scan",
             WebPathType::Post,

@@ -228,6 +228,9 @@ pub(super) fn apply(
         || new.preview_account_id != task.rules.preview_account_id
         || new.preview_target_chat_id != task.rules.preview_target_chat_id
         || new.preview_target_chat_type != task.rules.preview_target_chat_type;
+    let changed_route = changed_route
+        || new.vaultdash_enabled != task.rules.vaultdash_enabled
+        || new.vaultdash_api_id != task.rules.vaultdash_api_id;
     if changed_route && super::daily::cursor(task).is_some() {
         return Err(Error::bad_request(
             "仍有排队消息，请保留原发布方式、发送身份和预览目标，或另建任务",

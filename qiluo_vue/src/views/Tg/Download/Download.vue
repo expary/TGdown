@@ -1624,6 +1624,13 @@ onUnmounted(() => {
               ></small
             >
             <div v-if="row.sent_as_document && row.published_message_ids?.length">按文件发送</div>
+            <div v-if="row.vaultdash_import">
+              {{
+                row.vaultdash_import.resource_id
+                  ? 'API 已入库 · 资源 #' + row.vaultdash_import.resource_id
+                  : 'API 待入库'
+              }}
+            </div>
           </template></ElTableColumn
         ><ElTableColumn
           v-if="!detailIsForward && detailTask?.rules?.preview_enabled"

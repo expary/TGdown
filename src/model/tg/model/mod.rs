@@ -4,6 +4,7 @@ pub mod mtg_bot_chat;
 pub mod mtg_download_template;
 pub mod mtg_keyword_library;
 pub mod mtg_proxy;
+pub mod mtg_vaultdash_api;
 
 /// SeaORM multiplies the zero-based page number by its size. Reject invalid
 /// offsets here, including values that do not fit a signed SQLite offset.

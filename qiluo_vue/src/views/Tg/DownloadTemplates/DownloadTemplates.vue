@@ -292,6 +292,16 @@ const copyTemplate = (template: TgDownloadTemplate) => {
 const editorSnapshot = () => JSON.stringify([form, keywordDraft.value, excludeKeywordDraft.value])
 const saveTemplate = async () => {
   if (!form.name.trim() || saving.value || libraryWarning.value) return
+  if (
+    mode.value === 'publish' &&
+    rules.value.publish_mode !== 'none' &&
+    rules.value.vaultdash_enabled &&
+    !rules.value.vaultdash_api_id
+  ) {
+    activeTab.value = 'publish'
+    ElMessage.error('请选择发布后入库的 API 配置')
+    return
+  }
   const daily = rules.value.daily_forward_limit
   if (
     mode.value !== 'download' &&

@@ -13,6 +13,7 @@ import type { TgTemplateRules } from '@/api/tgdownload'
 import VideoModeSelect from './VideoModeSelect.vue'
 import PreviewOptions from './PreviewOptions.vue'
 import CoverOptions from './CoverOptions.vue'
+import VaultDashOptions from './VaultDashOptions.vue'
 
 const rules = defineModel<TgTemplateRules>({ required: true })
 const coverOptions = ref<InstanceType<typeof CoverOptions>>()
@@ -90,6 +91,7 @@ const selectPublishMode = (mode: TgTemplateRules['publish_mode']) => {
       <span>发送间隔（秒）</span>
       <ElInputNumber v-model="rules.send_interval_secs" :min="0" :max="3600" :precision="0" />
     </div>
+    <VaultDashOptions v-model="rules" />
     <div class="tg-template__field">
       <span>另发视频预览</span>
       <ElSwitch v-model="rules.preview_enabled" />

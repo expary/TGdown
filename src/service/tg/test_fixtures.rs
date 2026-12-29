@@ -23,6 +23,8 @@ pub(super) fn download_record(
         checksum_algorithm: None,
         published_message_ids,
         published_album_id: None,
+        vaultdash_import: None,
+        cover_media_groups: Default::default(),
         sent_as_document: false,
         cover_message_ids: Vec::new(),
         preview_frame_message_ids: Vec::new(),

@@ -6,3 +6,4 @@ pub mod atg_download;
 pub mod atg_download_template;
 pub mod atg_keyword_library;
 pub mod atg_proxy;
+pub mod atg_vaultdash_api;
