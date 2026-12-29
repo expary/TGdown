@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@iconify/vue':
-        specifier: ^4.3.0
-        version: 4.3.0(vue@3.5.48)
+        specifier: ^5.0.6
+        version: 5.0.6(vue@3.5.48)
       '@vueuse/core':
         specifier: ^10.11.1
         version: 10.11.1(vue@3.5.48)
@@ -1303,10 +1303,10 @@ packages:
       - supports-color
     dev: true
 
-  /@iconify/vue@4.3.0(vue@3.5.48):
-    resolution: {integrity: sha512-Xq0h6zMrHBbrW8jXJ9fISi+x8oDQllg5hTDkDuxnWiskJ63rpJu9CvJshj8VniHVTbsxCg9fVoPAaNp3RQI5OQ==}
+  /@iconify/vue@5.0.6(vue@3.5.48):
+    resolution: {integrity: sha512-Ed63Difh5rXCDC1XysRb2vP0f+sg4zG9tcQL5FJEvQZF9dVCBaq8NH13T6CUPrh0vXGxzajiuH5kU9tZfTZI3w==}
     peerDependencies:
-      vue: '>=3'
+      vue: '>=3.0.0'
     dependencies:
       '@iconify/types': 2.0.0
       vue: 3.5.48(typescript@5.4.5)
@@ -3911,7 +3911,7 @@ packages:
       graceful-fs: 4.2.12
       make-dir: 5.1.0
       mime: 1.6.0
-      needle: 3.5.0
+      needle: 3.5.2
       probe-image-size: 7.5.0
       source-map: 0.6.1
     transitivePeerDependencies:
@@ -4119,8 +4119,8 @@ packages:
     dev: true
     optional: true
 
-  /needle@3.5.0:
-    resolution: {integrity: sha512-jaQyPKKk2YokHrEg+vFDYxXIHTCBgiZwSHOoVx/8V3GIBS8/VN6NdVRmg8q1ERtPkMvmOvebsgga4sAj5hls/w==}
+  /needle@3.5.2:
+    resolution: {integrity: sha512-J/5SQ98P+1zuGyoWYQQSm2SXI18RLYAcAogphaKURQsiz3RLjfFKbNP8u2QqQXbGmhSiXL3H6MpOcAHCXFWVew==}
     engines: {node: '>= 4.4.x'}
     hasBin: true
     requiresBuild: true
