@@ -15,8 +15,8 @@ importers:
         specifier: ^10.11.1
         version: 10.11.1(vue@3.5.48)
       '@zxcvbn-ts/core':
-        specifier: ^3.0.4
-        version: 3.0.4
+        specifier: ^4.3.0
+        version: 4.3.0
       animate.css:
         specifier: ^4.1.1
         version: 4.1.1
@@ -2363,8 +2363,8 @@ packages:
       vue: 3.5.48(typescript@5.4.5)
     dev: false
 
-  /@zxcvbn-ts/core@3.0.4:
-    resolution: {integrity: sha512-aQeiT0F09FuJaAqNrxynlAwZ2mW/1MdXakKWNmGM1Qp/VaY6CnB/GfnMS2T8gB2231Esp1/maCWd8vTG4OuShw==}
+  /@zxcvbn-ts/core@4.3.0:
+    resolution: {integrity: sha512-Y5Nes+T9TweCdA/X1zji6KZiepThNP52kNXAo9omdyI5fltlDqIBgFeIwEepehzVUiGdYvL+YsbCYyyS3yn2nw==}
     dependencies:
       fastest-levenshtein: 1.0.16
     dev: false
@@ -3911,7 +3911,7 @@ packages:
       graceful-fs: 4.2.12
       make-dir: 5.1.0
       mime: 1.6.0
-      needle: 3.5.0
+      needle: 3.5.2
       probe-image-size: 7.5.0
       source-map: 0.6.1
     transitivePeerDependencies:
@@ -4119,8 +4119,8 @@ packages:
     dev: true
     optional: true
 
-  /needle@3.5.0:
-    resolution: {integrity: sha512-jaQyPKKk2YokHrEg+vFDYxXIHTCBgiZwSHOoVx/8V3GIBS8/VN6NdVRmg8q1ERtPkMvmOvebsgga4sAj5hls/w==}
+  /needle@3.5.2:
+    resolution: {integrity: sha512-J/5SQ98P+1zuGyoWYQQSm2SXI18RLYAcAogphaKURQsiz3RLjfFKbNP8u2QqQXbGmhSiXL3H6MpOcAHCXFWVew==}
     engines: {node: '>= 4.4.x'}
     hasBin: true
     requiresBuild: true
