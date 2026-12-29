@@ -14,9 +14,26 @@ pub fn router_tg() -> WebPath {
             .nest("/login", tg_login_routes())
             .nest("/proxy", tg_proxy_routes())
             .nest("/app_config", tg_app_config_routes())
+            .nest("/local_tools", tg_local_tools())
             .nest("/bot_chat", tg_bot_chat())
             .nest("/download", tg_download_routes()),
     )
+}
+
+fn tg_local_tools() -> WebPath {
+    WebPath::new()
+        .route(
+            "/status",
+            WebPathType::Get,
+            Some("检测本地组件"),
+            get(local_tools::status),
+        )
+        .route(
+            "/action",
+            WebPathType::Post,
+            Some("管理本地组件"),
+            post(local_tools::action),
+        )
 }
 
 fn tg_download_routes() -> WebPath {

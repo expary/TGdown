@@ -7,7 +7,7 @@ import vueJsx from '@vitejs/plugin-vue-jsx'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const tgViews = resolve(root, 'src/views/Tg')
-const tgApiNames = ['tgaccount', 'tgappconfig', 'tgbotchat', 'tgdownload', 'tglogin', 'tgproxy']
+const tgApiNames = ['tgaccount', 'tgappconfig', 'tgbotchat', 'tgdownload', 'tglogin', 'tgproxy', 'tglocal']
 const tgApis = tgApiNames.map((name) => resolve(root, 'src/api', name))
 const files = (directory) =>
   readdirSync(directory, { withFileTypes: true }).flatMap((entry) =>

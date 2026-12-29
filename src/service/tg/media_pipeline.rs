@@ -512,10 +512,10 @@ fn ffmpeg_input(
     // Keep the server's own priority. Minimal images may ship FFmpeg without nice.
     let mut command = if let Some(path) = nice.filter(|path| path.is_file()) {
         let mut command = Command::new(path);
-        command.args(["-n", "10", "ffmpeg"]);
+        command.args(["-n", "10"]).arg(super::local_tools::ffmpeg());
         command
     } else {
-        Command::new("ffmpeg")
+        Command::new(super::local_tools::ffmpeg())
     };
     command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
     // FFmpeg scopes codec options to the next input or output, not both.
@@ -536,7 +536,7 @@ fn ffmpeg_input(
 }
 
 fn ffprobe() -> Command {
-    Command::new("ffprobe")
+    Command::new(super::local_tools::ffprobe())
 }
 
 fn ffmpeg(source: &Path) -> Command {
@@ -2060,14 +2060,16 @@ mod tests {
         let build = |nice| super::ffmpeg_input(source, 0.0, NonZeroU8::new(1), nice);
         let direct = build(None);
         let missing = build(Some(Path::new("missing-test-directory/nice")));
-        assert_eq!(direct.as_std().get_program(), "ffmpeg");
-        assert_eq!(missing.as_std().get_program(), "ffmpeg");
+        let program = crate::service::tg::local_tools::ffmpeg();
+        assert_eq!(direct.as_std().get_program(), program.as_os_str());
+        assert_eq!(missing.as_std().get_program(), program.as_os_str());
         assert!(direct.as_std().get_args().eq(missing.as_std().get_args()));
         let utility = std::env::current_exe().unwrap();
         let lowered = build(Some(&utility));
         let mut args = lowered.as_std().get_args();
         assert_eq!(lowered.as_std().get_program(), utility.as_os_str());
-        assert!(args.by_ref().take(3).eq(["-n", "10", "ffmpeg"]));
+        assert!(args.by_ref().take(2).eq(["-n", "10"]));
+        assert_eq!(args.next(), Some(program.as_os_str()));
         assert!(args.eq(direct.as_std().get_args()));
     }
 

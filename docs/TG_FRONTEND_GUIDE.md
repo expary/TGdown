@@ -29,6 +29,7 @@ pnpm dev
 | 账号设置 → TG 账号 | [TgUser](../qiluo_vue/src/views/Tg/TgUser/TgUser.vue) | [账号](../qiluo_vue/src/api/tgaccount/index.ts)、[登录与群组](../qiluo_vue/src/api/tglogin/index.ts) |
 | 账号设置 → 机器人 | [TgBot](../qiluo_vue/src/views/Tg/TgBot/TgBot.vue) | [Bot 会话](../qiluo_vue/src/api/tgbotchat/index.ts) |
 | 账号设置 → 代理设置 | [Proxy](../qiluo_vue/src/views/Tg/Proxy/Proxy.vue) | [保存和测试](../qiluo_vue/src/api/tgproxy/index.ts) |
+| 账号设置 → 本地设置 | [LocalTools](../qiluo_vue/src/views/Tg/AccountSettings/LocalTools.vue) | [本地组件检测和安装](../qiluo_vue/src/api/tglocal/index.ts) |
 | 媒体下载 → 创建任务、刷新任务 | [Download](../qiluo_vue/src/views/Tg/Download/Download.vue) | [任务与记录](../qiluo_vue/src/api/tgdownload/index.ts) |
 | 媒体下载 → 管理任务模板 | [DownloadTemplates](../qiluo_vue/src/views/Tg/DownloadTemplates/DownloadTemplates.vue) | [模板与关键词词库](../qiluo_vue/src/api/tgdownload/index.ts) |
 
@@ -41,6 +42,8 @@ pnpm dev
 [账号设置](../qiluo_vue/src/views/Tg/AccountSettings/AccountSettings.vue)按当前分栏加载对应面板。切换分栏会更换组件，异步操作需处理组件卸载。下载和模板页沿用 `ContentWrap`、原有工具栏和 Element Plus 弹窗。排查显示问题时先核对当前页面的局部样式和组件属性，避免改动全局样式影响其他业务。
 
 ## 服务器监控和历史回看
+
+管理员可在「账号设置 → 本地设置」检测、安装或更新 FFmpeg / FFprobe 和 Telegram Bot API，并启动、停止 TGdown 管理的本地 Bot API 服务。安装到应用目录的媒体组件会用于后续媒体处理。
 
 CPU 占用率读左轴，网络收发和磁盘读写速率共用右轴。点击指标名称可以隐藏或恢复对应曲线，右轴会随可见曲线调整量程。默认开启的「平滑」对相邻数据加权，只影响曲线形状。悬停时显示该时间点的采样值或分钟均值，峰值取自所选时段的原始采样。
 

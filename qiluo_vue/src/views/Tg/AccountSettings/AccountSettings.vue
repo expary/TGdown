@@ -5,7 +5,9 @@ import { ElSkeleton, ElTabPane, ElTabs } from 'element-plus'
 
 const route = useRoute()
 const activeTab = ref(
-  route.query.tab === 'account' || route.query.tab === 'bot' ? route.query.tab : 'app'
+  ['account', 'bot', 'proxy', 'local'].includes(String(route.query.tab))
+    ? String(route.query.tab)
+    : 'app'
 )
 
 const panels = {
@@ -19,6 +21,10 @@ const panels = {
   }),
   bot: defineAsyncComponent({
     loader: () => import('@/views/Tg/TgBot/TgBot.vue'),
+    loadingComponent: ElSkeleton
+  }),
+  local: defineAsyncComponent({
+    loader: () => import('./LocalTools.vue'),
     loadingComponent: ElSkeleton
   }),
   proxy: defineAsyncComponent({
@@ -39,6 +45,7 @@ const activePanel = computed(() => panels[activeTab.value as keyof typeof panels
         <ElTabPane name="account" label="TG 账号" />
         <ElTabPane name="bot" label="机器人" />
         <ElTabPane name="proxy" label="代理设置" />
+        <ElTabPane name="local" label="本地设置" />
       </ElTabs>
     </nav>
     <div class="tg-account-settings__panel">
@@ -104,9 +111,39 @@ const activePanel = computed(() => panels[activeTab.value as keyof typeof panels
     display: none;
   }
 
-  .tg-account-settings__tabs :deep(.el-tabs__item) {
-    padding: 0 12px;
-    font-size: 13px;
+  .tg-account-settings__tabs {
+    :deep(.el-tabs__nav-wrap) {
+      padding: 0;
+    }
+
+    :deep(.el-tabs__nav-next),
+    :deep(.el-tabs__nav-prev),
+    :deep(.el-tabs__active-bar) {
+      display: none;
+    }
+
+    :deep(.el-tabs__nav) {
+      display: grid;
+      width: 100%;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      transform: none !important;
+    }
+
+    :deep(.el-tabs__item) {
+      height: 44px;
+      padding: 0 !important;
+      font-size: 12px;
+    }
+
+    :deep(.el-tabs__item.is-active) {
+      box-shadow: inset 0 -2px var(--el-color-primary);
+    }
+  }
+}
+
+@media (max-width: 360px) {
+  .tg-account-settings__tabs :deep(.el-tabs__nav) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 </style>

@@ -3,6 +3,7 @@ pub mod bot_api;
 pub mod bot_check;
 mod delivery_error;
 mod download_scheduler;
+pub mod local_tools;
 mod formatted_text;
 pub mod login_pool;
 mod media_files;

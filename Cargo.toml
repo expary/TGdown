@@ -54,6 +54,8 @@ time = "0.3.47"
 image = "0.25.10"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }
+tar = { version = "0.4", default-features = false }
 tokio-util = "0.7.18"
 sha2 = "0.11.0"
 axum-core = "0.5.6"
@@ -81,6 +83,9 @@ sqlite = ["sea-orm/sqlx-sqlite", "dep:libsql-ffi"]
 
 [target.x86_64-unknown-linux-musl.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
 
 [patch.crates-io]
 # Skip redundant gzip on Telegram large file parts only. See vendor/grammers-mtproto-0.12.0/README.md.
