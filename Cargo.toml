@@ -52,7 +52,7 @@ sysinfo = "0.38.4"
 async-trait = "0.1.89"
 time = "0.3.47"
 image = "0.25.10"
-zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.4.1", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "xz"] }
 tar = { version = "0.4", default-features = false }
