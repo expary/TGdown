@@ -178,8 +178,10 @@ fn history_across_album_boundary_is_frozen_before_pause_and_reordered_only_once(
         .iter()
         .all(|r| r.status == "pending" && r.published_message_ids.is_empty()));
     assert!(state::pause_transition(&state, false).is_ok());
+    let mut download_only = state.task.clone();
+    download_only.rules.publish_mode = "none".into();
     let mut capped = scanning::ScanWindow::new(
-        Some(&state.task),
+        Some(&download_only),
         None,
         state.history_scan,
         3,
@@ -297,6 +299,152 @@ fn backfill_limit_counts_matches_and_never_splits_an_album_or_advances_on_error(
     scanning::append_scan_group(&task, &mut selected, vec![media_item(504, "public")], None)
         .unwrap();
     assert_eq!(selected.len(), 501);
+}
+
+#[test]
+fn daily_history_scans_all_matches_in_bounded_pages_and_resumes_complete_albums() {
+    use super::super::daily;
+    use std::num::NonZeroU16;
+
+    let start = 1_767_225_600; // 2026-01-01 00:00:00 UTC.
+    for publish_mode in ["forward", "album"] {
+        for scope in ["all", "date"] {
+            let mut state = running_state();
+            state.last_scanned_message_id = None;
+            state.task.order = "asc".into();
+            state.task.rules.publish_mode = publish_mode.into();
+            state.task.rules.group_mode = "album".into();
+            state.task.rules.backfill_mode = scope.into();
+            state.task.rules.backfill_date = Some("2026-01-01".into());
+            state.task.rules.daily_forward_limit = Some(50);
+            let mut window =
+                scanning::ScanWindow::new(Some(&state.task), None, None, 50, NonZeroU16::new(500))
+                    .unwrap();
+            for id in (1..=6001).rev() {
+                if !window.wants_more() {
+                    break;
+                }
+                // The album starts at the 5000th source message in this page.
+                let group = (1000..=1002).contains(&id).then_some(42);
+                let mut item = media_item(id, "");
+                item.grouped_id = group;
+                if !window.push(id, start, group, Some(item)).unwrap() {
+                    break;
+                }
+            }
+            let page = window.finish(true, false).unwrap();
+            assert_eq!(page.items.len(), 5002);
+            assert_eq!(page.before, Some(1000));
+            assert_eq!(page.through, Some(6001));
+            assert_eq!(
+                page.items
+                    .iter()
+                    .filter(|i| i.grouped_id == Some(42))
+                    .count(),
+                3
+            );
+            assert!(
+                records::stage_page(&mut state, page.items, page.through, false, page.before,)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(state.task.downloaded_count, 0);
+            assert!(state.task.daily.is_none());
+            assert!(state.records.iter().all(|r| r.local_path.is_none()));
+
+            let saved = state::end_snapshot(state.snapshot(), Ok(None), false);
+            let mut state = recovery::restore_snapshot(
+                serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap(),
+            );
+            assert_eq!(state.task.status, "pending");
+            assert_eq!(state.history_scan.unwrap().selected, 5002);
+            assert_eq!(state.last_scanned_message_id, None);
+            let mut next = scanning::ScanWindow::new(
+                Some(&state.task),
+                None,
+                state.history_scan,
+                50,
+                NonZeroU16::new(500),
+            )
+            .unwrap();
+            for id in (1..=999).rev() {
+                assert!(next.wants_more());
+                assert!(next
+                    .push(id, start, None, Some(media_item(id, "")))
+                    .unwrap());
+            }
+            if scope == "date" {
+                // The earlier date terminates the history scope without taking
+                // another item or replacing the original newest-message cursor.
+                assert!(!next
+                    .push(0, start - 1, None, Some(media_item(0, "too old")))
+                    .unwrap());
+            }
+            let page = next.finish(true, scope == "all").unwrap();
+            assert_eq!(page.items.len(), 999);
+            assert_eq!(page.before, None);
+            assert_eq!(page.through, Some(6001));
+            records::stage_page(&mut state, page.items, page.through, false, page.before).unwrap();
+            assert_eq!(state.records.len(), 6001);
+            assert!(state.records.iter().map(|r| r.message_id).eq(1..=6001));
+            assert_eq!(state.history_scan, None);
+            assert_eq!(state.last_scanned_message_id, None);
+            assert_eq!(state.pending_scan_through, Some(6001));
+            assert_eq!(daily::active(&state.task, state.records.len()).len(), 50);
+            let queue = state.task.daily.unwrap();
+            assert_eq!((queue.used, queue.admitted, queue.queued), (50, 50, 5951));
+            assert!(state.records.iter().skip(50).all(|r| {
+                r.status == "queued" && r.local_path.is_none() && r.published_message_ids.is_empty()
+            }));
+        }
+    }
+}
+
+#[test]
+fn daily_count_history_respects_explicit_count_and_the_final_album() {
+    let mut task = filter_task();
+    task.rules.publish_mode = "album".into();
+    task.rules.group_mode = "album".into();
+    task.rules.backfill_mode = "count".into();
+    task.rules.daily_forward_limit = Some(50);
+    let mut window =
+        scanning::ScanWindow::new(Some(&task), None, None, 600, std::num::NonZeroU16::new(500))
+            .unwrap();
+    for id in (400..=1000).rev() {
+        let group = (400..=401).contains(&id).then_some(42);
+        let mut item = media_item(id, "");
+        item.grouped_id = group;
+        assert!(window.push(id, 0, group, Some(item)).unwrap());
+    }
+    assert!(!window
+        .push(399, 0, None, Some(media_item(399, "lookahead")))
+        .unwrap());
+    assert!(!window.wants_more());
+    let page = window.finish(false, false).unwrap();
+    assert_eq!(page.before, None);
+    assert_eq!(page.through, Some(1000));
+    assert_eq!(page.items.len(), 601); // The 600th match belongs to a 2-item album.
+    assert_eq!(page.items.last().unwrap().message_id, 400);
+}
+
+#[test]
+fn download_only_history_still_rejects_more_than_the_initial_match_cap() {
+    for scope in ["count", "all", "date"] {
+        let mut task = filter_task();
+        task.rules.backfill_mode = scope.into();
+        task.rules.backfill_date = Some("1970-01-01".into());
+        assert!(task.rules.daily_limit().is_none());
+        let mut window =
+            scanning::ScanWindow::new(Some(&task), None, None, 600, std::num::NonZeroU16::new(500))
+                .unwrap();
+        for id in (2..=501).rev() {
+            assert!(window.push(id, 0, None, Some(media_item(id, ""))).unwrap());
+        }
+        let error = window
+            .push(1, 0, None, Some(media_item(1, "")))
+            .unwrap_err();
+        assert!(error.to_string().contains("首次回溯匹配超过 500 条"));
+    }
 }
 
 #[test]

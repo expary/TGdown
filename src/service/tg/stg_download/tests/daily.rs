@@ -78,8 +78,14 @@ fn ten_thousand_history_items_are_paged_and_only_the_daily_prefix_is_sent() {
     let day = daily::today();
     s.task.order = "asc".into();
     for high in [10000, 5000] {
-        let mut scan =
-            scanning::ScanWindow::new(Some(&s.task), None, s.history_scan, 50, None).unwrap();
+        let mut scan = scanning::ScanWindow::new(
+            Some(&s.task),
+            None,
+            s.history_scan,
+            50,
+            std::num::NonZeroU16::new(500),
+        )
+        .unwrap();
         for n in (high - 4999..=high).rev() {
             assert!(scan.push(n, 0, None, Some(media_item(n, ""))).unwrap());
         }
@@ -125,6 +131,75 @@ fn ten_thousand_history_items_are_paged_and_only_the_daily_prefix_is_sent() {
     assert_eq!(send(&mut s), (51..=100).collect::<Vec<_>>());
     assert_eq!(s.task.daily.unwrap().queued, 9903);
     assert_eq!(s.task.daily.unwrap().used, 50);
+}
+
+#[test]
+fn daily_history_resumes_an_old_backfill_cap_error_from_its_saved_page() {
+    let mut s = source(2, false);
+    s.task.order = "asc".into();
+    let day = daily::today();
+    let cap = std::num::NonZeroU16::new(500);
+    let mut scan = scanning::ScanWindow::new(Some(&s.task), None, None, 50, cap).unwrap();
+    for id in (1001..=6000).rev() {
+        let item = (id % 10 == 0).then(|| media_item(id, "capture"));
+        assert!(scan.push(id, 0, None, item).unwrap());
+    }
+    let page = scan.finish(true, false).unwrap();
+    assert_eq!(page.items.len(), 500);
+    assert_eq!(page.before, Some(1001));
+    records::stage_page_at(
+        &mut s,
+        page.items,
+        page.through,
+        false,
+        page.before,
+        &time(day),
+    )
+    .unwrap();
+    assert!(delivery::publish_batches(&s.task, &s.records).is_empty());
+    // The old scanner could save a sparse first page, then fail when the next
+    // page brought the cumulative selection over the server's 500-item cap.
+    let failed = state::end_snapshot(
+        s.snapshot(),
+        Err(crate::common::error::Error::bad_request(
+            "首次回溯匹配超过 500 条，本轮未下载",
+        )),
+        false,
+    );
+    s = recovery::restore_snapshot(failed);
+    assert_eq!(s.task.status, "error");
+    assert_eq!(s.history_scan.unwrap().selected, 500);
+    let resume = state::pause_transition(&s, false).unwrap();
+    state::apply_control(&mut s, resume);
+    let cycle = state::admit(&mut s).unwrap();
+    assert_eq!(cycle.history_scan.unwrap().before, 1001);
+    let mut scan =
+        scanning::ScanWindow::new(Some(&s.task), None, cycle.history_scan, 50, cap).unwrap();
+    for id in (1..=1000).rev() {
+        let item = (id % 10 == 0).then(|| media_item(id, "capture"));
+        assert!(scan.push(id, 0, None, item).unwrap());
+    }
+    let page = scan.finish(true, true).unwrap();
+    assert_eq!(page.items.len(), 100);
+    assert_eq!(page.before, None);
+    records::stage_page_at(
+        &mut s,
+        page.items,
+        page.through,
+        false,
+        page.before,
+        &time(day),
+    )
+    .unwrap();
+    assert!(s.history_scan.is_none());
+    assert_eq!(s.task.target_count, 600);
+    assert_eq!(send(&mut s), [10, 20]);
+    assert_eq!(s.task.daily.unwrap().used, 2);
+    assert_eq!(s.task.daily.unwrap().queued, 598);
+    s = restart(&s);
+    stage(&mut s, day.succ_opt().unwrap(), vec![], 6000);
+    assert_eq!(send(&mut s), [30, 40]);
+    assert_eq!(s.task.daily.unwrap().queued, 596);
 }
 
 #[test]

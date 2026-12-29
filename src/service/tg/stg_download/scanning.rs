@@ -242,6 +242,7 @@ impl<'a> ScanWindow<'a> {
         let unlimited = task
             .is_some_and(|t| matches!(t.rules.backfill_mode.as_str(), "all" | "date"))
             && after.is_none();
+        let daily = task.is_some_and(|t| t.rules.daily_limit().is_some());
         let date = task
             .map(|t| backfill_timestamp(&t.rules))
             .transpose()?
@@ -253,8 +254,11 @@ impl<'a> ScanWindow<'a> {
             date,
             // Publishing an entire channel can span thousands of daily runs.
             // Persist bounded metadata windows even for an unbounded scope.
-            unlimited: unlimited && !task.is_some_and(|t| t.rules.daily_limit().is_some()),
-            backfill_limit,
+            unlimited: unlimited && !daily,
+            // A daily queue admits only its budgeted prefix to file transfer.
+            // Its history scope must not be cut off by the immediate-download
+            // match cap; count mode still stops at the explicit requested count.
+            backfill_limit: backfill_limit.filter(|_| !daily),
             requested: if unlimited {
                 usize::MAX
             } else {

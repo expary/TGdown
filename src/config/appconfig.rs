@@ -368,7 +368,8 @@ pub struct Workers {
     /// Target items in one incremental scan, capped at the previous 200-item limit.
     #[serde(default)]
     pub tg_monitor_batch_size: Option<std::num::NonZeroU16>,
-    /// Reject an oversized initial scan before downloading or advancing its cursor.
+    /// Reject oversized download-only initial scans before files or cursor commits.
+    /// Daily-budgeted publishers use paged history and their own admission quota.
     #[serde(default)]
     pub tg_max_backfill_items: Option<std::num::NonZeroU16>,
     /// Per-image decode and resize buffer budget. This does not cap process RSS.
