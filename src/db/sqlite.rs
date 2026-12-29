@@ -44,6 +44,40 @@ mod tests {
     };
     use sea_orm::{Database, EntityTrait};
 
+    // Both sessions must use the same SQLite implementation for open, step
+    // and unlock_notify. A contended shared cache exercises that callback.
+    #[tokio::test]
+    async fn sqlite_shared_cache_writer_wakes_after_commit() {
+        use sea_orm::sqlx::{sqlite::SqlitePoolOptions, Executor};
+        use tokio::time::{sleep, timeout, Duration};
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        pool.execute("CREATE TABLE items (n INTEGER)")
+            .await
+            .unwrap();
+        let mut first = pool.begin().await.unwrap();
+        first.execute("INSERT INTO items VALUES (1)").await.unwrap();
+        let mut second = pool.acquire().await.unwrap();
+        let mut blocked = second.execute("INSERT INTO items VALUES (2)");
+        tokio::select! {
+            unexpected = &mut blocked => panic!("second writer did not wait: {unexpected:?}"),
+            _ = sleep(Duration::from_millis(25)) => (),
+        }
+        first.commit().await.unwrap();
+        timeout(Duration::from_secs(3), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        let count: i64 = sea_orm::sqlx::query_scalar("SELECT COUNT(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
     #[tokio::test]
     async fn auth_indexes_are_repeatable_and_skip_missing_tables() {
         let db = Database::connect("sqlite::memory:").await.unwrap();

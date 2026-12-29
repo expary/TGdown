@@ -3,10 +3,11 @@
 use super::{pipeline_error, transfer, DeliveryResult, Result};
 use std::cell::Cell;
 use std::future::Future;
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 struct Preparation {
@@ -61,49 +62,121 @@ pub(super) fn check() -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn output(command: &mut Command) -> std::io::Result<Output> {
-    until_paused(async { command.kill_on_drop(true).output().await }).await
+// Acquire only at the leaf operation. No job may hold a media permit across
+// a network request, send delay, or another operation that needs this budget.
+static MEDIA: std::sync::LazyLock<Option<Semaphore>> = std::sync::LazyLock::new(|| {
+    crate::config::APPCOFIG
+        .workers
+        .tg_max_concurrent_media
+        .map(|n| Semaphore::new(usize::from(n.get())))
+});
+
+async fn acquire(limit: Option<&Semaphore>) -> std::io::Result<Option<SemaphorePermit<'_>>> {
+    until_paused(async {
+        match limit {
+            Some(slots) => slots
+                .acquire()
+                .await
+                .map(Some)
+                .map_err(|_| std::io::Error::other("本地媒体处理队列已关闭")),
+            None => Ok(None),
+        }
+    })
+    .await
 }
 
-// File-producing encoders leave stdout available for FFmpeg's machine-readable
-// clock. Image pipes and ffprobe must keep their original stdout untouched.
+pub(super) async fn permit() -> std::io::Result<Option<SemaphorePermit<'static>>> {
+    acquire(MEDIA.as_ref()).await
+}
+
+// Never retain unbounded diagnostics or probe data in the server. The largest
+// binary response is one RGB frame with a 1280-pixel maximum edge (< 5 MiB).
+async fn bounded_read(pipe: impl AsyncRead + Unpin, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    pipe.take(limit + 1).read_to_end(&mut data).await?;
+    if data.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "媒体工具输出超过限制，已停止处理并保留原件",
+        ));
+    }
+    Ok(data)
+}
+
+async fn run(
+    command: &mut Command,
+    clock: Option<(&transfer::TransferScope, Duration)>,
+) -> std::io::Result<Output> {
+    if clock.is_some() {
+        command.args(["-nostats", "-progress", "pipe:1"]);
+    }
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("媒体工具输出管道不可用"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("媒体工具诊断管道不可用"))?;
+    let read_stdout = async {
+        let Some((scope, duration)) = clock else {
+            return bounded_read(stdout, 5 * 1024 * 1024).await;
+        };
+        // Only encoders request FFmpeg's machine-readable progress clock.
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(line) = lines.next_line().await? {
+            if let Some(time) = line
+                .strip_prefix("out_time_us=")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                scope.media_time(time, duration);
+            }
+        }
+        Ok(Vec::new())
+    };
+    let (status, stdout, stderr) =
+        tokio::try_join!(child.wait(), read_stdout, bounded_read(stderr, 8192))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(super) async fn output(command: &mut Command) -> std::io::Result<Output> {
+    encode(command, None, None).await
+}
+
+// Start the timeout only after admission. A long transcode may precede a
+// perfectly healthy short probe or thumbnail request on a small host.
+pub(super) async fn timed_output(
+    command: &mut Command,
+    timeout_message: &str,
+) -> std::io::Result<Output> {
+    let _permit = permit().await?;
+    until_paused(async {
+        tokio::time::timeout(Duration::from_secs(30), run(command, None))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, timeout_message.to_owned())
+            })?
+    })
+    .await
+}
+
 pub(super) async fn encode(
     command: &mut Command,
     scope: Option<&transfer::TransferScope>,
     duration: Option<Duration>,
 ) -> std::io::Result<Output> {
-    let Some((scope, duration)) = scope.zip(duration.filter(|d| !d.is_zero())) else {
-        return output(command).await;
-    };
-    until_paused(async {
-        let mut child = command
-            .args(["-nostats", "-progress", "pipe:1"])
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("FFmpeg 进度管道不可用"))?;
-        let read_progress = async {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Some(line) = lines.next_line().await? {
-                if let Some(time) = line
-                    .strip_prefix("out_time_us=")
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    scope.media_time(time, duration);
-                }
-            }
-            Ok(())
-        };
-        // Drain stderr while consuming progress. A pause drops both futures,
-        // including the kill-on-drop child owned by wait_with_output.
-        let (result, ()) = tokio::try_join!(child.wait_with_output(), read_progress)?;
-        Ok(result)
-    })
-    .await
+    let _permit = permit().await?;
+    until_paused(run(command, scope.zip(duration.filter(|d| !d.is_zero())))).await
 }
 
 pub(super) async fn until_paused<T, E: From<std::io::Error>>(
@@ -124,6 +197,35 @@ pub(super) async fn until_paused<T, E: From<std::io::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn paused_waiter_never_spawns_or_leaks_a_media_permit() {
+        let slots = Semaphore::new(1);
+        let first = acquire(Some(&slots)).await.unwrap();
+        let pause = CancellationToken::new();
+        let mut queued = Box::pin(interruptible(pause.clone(), async {
+            let _permit = acquire(Some(&slots))
+                .await
+                .map_err(crate::common::error::Error::from)?;
+            panic!("a cancelled operation must never reach its work");
+        }));
+        assert!(futures::poll!(&mut queued).is_pending());
+        pause.cancel();
+        assert!(!queued.await.unwrap());
+        assert_eq!(slots.available_permits(), 0);
+        drop(first);
+        assert_eq!(slots.available_permits(), 1);
+        assert!(acquire(None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_media_pipes_fail_instead_of_returning_truncated_frames() {
+        assert_eq!(bounded_read(&b"123"[..], 3).await.unwrap(), b"123");
+        assert_eq!(
+            bounded_read(&b"1234"[..], 3).await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires local ffmpeg; no Telegram account needed"]

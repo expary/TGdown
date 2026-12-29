@@ -290,10 +290,14 @@ impl Drop for PendingCopy {
 async fn media_io<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    local::check()?;
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| pipeline_error(format!("媒体处理线程异常: {error}")))?
+    let permit = local::permit().await?;
+    tokio::task::spawn_blocking(move || {
+        // An aborted waiter cannot release the slot while a blocking job runs.
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|error| pipeline_error(format!("媒体处理线程异常: {error}")))?
 }
 
 fn image_budget() -> Option<u64> {

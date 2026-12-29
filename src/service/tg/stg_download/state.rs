@@ -50,7 +50,16 @@ pub(super) fn should_schedule_task(status: &str, monitor: bool) -> bool {
     status == "pending" || (monitor && status == "monitoring")
 }
 
+/// First unstarted position in a frozen selection. A pause, crash or failed
+/// save falls back to rebuilding the plan from durable records and receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NextTurn {
+    Files(usize),
+    Groups(usize),
+}
+
 pub(super) struct Cycle {
+    pub(super) next_turn: Option<NextTurn>,
     pub(super) cancel: tokio_util::sync::CancellationToken,
     pub(super) task: TgDownloadTask,
     pub(super) pending_scan_through: Option<i32>,
@@ -79,6 +88,7 @@ pub(super) fn admit(state: &mut DownloadTaskState) -> Option<Cycle> {
     state.task.status = "running".into();
     state.task.error = None;
     Some(Cycle {
+        next_turn: state.next_turn.take(),
         cancel: state.download_cancel.clone(),
         task: state.task.clone(),
         pending_scan_through: resume,
@@ -102,6 +112,7 @@ pub(super) fn apply_control(
     state: &mut DownloadTaskState,
     saved: DownloadSnapshot,
 ) -> TgDownloadTask {
+    state.next_turn = None;
     state.pause_requested = saved.pause_requested;
     if state.pause_requested {
         state.download_cancel.cancel();
@@ -165,6 +176,23 @@ pub(super) fn pause_transition(state: &DownloadTaskState, pause: bool) -> Result
     Ok(snapshot)
 }
 
+/// Only the resident scheduling status changes. The latest successful progress
+/// checkpoint remains authoritative on restart, including the frozen cursor,
+/// daily reservations and any receipts. Never finalize a partial selection.
+pub(super) fn yield_frozen(state: &mut DownloadTaskState, next: NextTurn) -> bool {
+    if !state.accepting_work()
+        || state.pending_scan_through.is_none()
+        || !state.active_downloads.is_empty()
+        || state.task.status != "running"
+    {
+        return false;
+    }
+    state.next_turn = Some(next);
+    state.running = false;
+    state.task.status = "pending".into();
+    true
+}
+
 pub(super) fn finish_idle_monitor(state: &mut DownloadTaskState) -> bool {
     if !state.accepting_work()
         || state.pending_scan_through.is_some()
@@ -222,7 +250,9 @@ pub(super) fn end_snapshot(
             task.error = Some("本批仍有未完成的下载，已保留进度，请检查后继续".into());
         }
         Ok(cursor) => {
-            if !snapshot.pause_requested || seeding {
+            // A cancelled initial scan has no cursor. Only a completed seed
+            // (including an explicitly empty channel at 0) may survive pause.
+            if !snapshot.pause_requested || (seeding && cursor.is_some()) {
                 let through = snapshot.pending_scan_through.take().or(cursor);
                 if let Some(queue) = task.daily.as_mut() {
                     queue.admitted = 0;

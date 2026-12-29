@@ -146,6 +146,8 @@ pub(super) struct DownloadTaskState {
     pub(super) record_positions: HashMap<i32, usize>,
     // Only in-flight reads participate in choosing the current file, even with years of history.
     pub(super) active_downloads: BTreeSet<usize>,
+    // A hint for an uninterrupted rotation only, never persisted or restored.
+    pub(super) next_turn: Option<super::state::NextTurn>,
     // Immutable snapshots can outlive the registry guard. Copy only on overlapping writes.
     pub(super) records: Arc<RecordHistory>,
     pub(super) next_record_id: u64,
@@ -209,6 +211,7 @@ impl DownloadTaskState {
             task,
             record_version: Default::default(),
             active_downloads: Default::default(),
+            next_turn: None,
             record_positions,
             records,
             next_record_id,

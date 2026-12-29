@@ -64,6 +64,20 @@ jobs:
             cargo test --locked --lib "$scenario" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/$scenario.log"
             grep -F '1 passed; 0 failed' "$RUNNER_TEMP/$scenario.log"
           done
+      - name: Verify bounded multi-task downloads and fair rotation
+        env:
+          environment: lowmem-multi
+          TGDOWN_DATABASE_URL: 'sqlite::memory:'
+          TGDOWN_JWT_SECRET: offline-test-only
+          TGDOWN_PROBE_MIB: '8'
+        run: |
+          set -o pipefail
+          for scenario in lowmem_multi_profile_limits_resources_independently \
+            sqlite_turn_rotation_preserves_pause_restart_and_exact_progress \
+            profile_multi_download; do
+            cargo test --locked --lib "$scenario" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/$scenario.log"
+            grep -F '1 passed; 0 failed' "$RUNNER_TEMP/$scenario.log"
+          done
       - name: Verify local media handling with FFmpeg
         run: |
           set -o pipefail

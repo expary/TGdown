@@ -78,6 +78,7 @@ pub(super) fn original_extension<'a>(
 // FFmpeg may report a damaged frame at loglevel error and still exit 0.
 // Read only one bounded diagnostic. Dropping the child also stops a cancelled job.
 pub(super) async fn checked_ffmpeg(command: &mut Command, label: &str) -> Result<()> {
+    let _permit = super::local::permit().await?;
     super::local::until_paused(async {
         let mut child = command
             .kill_on_drop(true)

@@ -9,7 +9,6 @@ use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
-use tokio::time::timeout;
 
 const COVER_EDGE: u32 = 1280;
 const THUMB_EDGE: u32 = 320;
@@ -284,26 +283,23 @@ impl Video {
     }
 
     pub(crate) async fn probe(path: &Path) -> Result<Self> {
-        let output = timeout(
-            Duration::from_secs(30),
-            super::local::output(
-                ffprobe()
-                    .args([
-                        "-v",
-                        "error",
-                        "-protocol_whitelist",
-                        "file,pipe",
-                        "-show_entries",
-                        PROBE_FIELDS,
-                        "-of",
-                        "json",
-                        "-i",
-                    ])
-                    .arg(path),
-            ),
+        let output = super::local::timed_output(
+            ffprobe()
+                .args([
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-show_entries",
+                    PROBE_FIELDS,
+                    "-of",
+                    "json",
+                    "-i",
+                ])
+                .arg(path),
+            "读取视频信息超时，已保留原件",
         )
         .await
-        .map_err(|_| pipeline_error("读取视频信息超时，已保留原件"))?
         .map_err(|e| pipeline_error(format!("无法启动 ffprobe 读取视频信息: {e}")))?;
         if !output.status.success() {
             return Err(pipeline_error("无法读取视频，请检查文件格式或选择文件发送"));
@@ -394,14 +390,30 @@ impl Video {
     // A max width is a ceiling. Give the encoder even-sized square pixels,
     // including sources with odd dimensions or rotation metadata.
     pub(super) fn encode_filter(&self, max_width: u32) -> String {
-        let width = if max_width == 0 {
+        self.encode_filter_for(
+            max_width,
+            crate::config::APPCOFIG.workers.tg_max_encode_edge,
+        )
+    }
+
+    fn encode_filter_for(&self, max_width: u32, edge: Option<u16>) -> String {
+        let mut width = if max_width == 0 {
             self.width
         } else {
             self.width.min(max_width)
         };
+        let edge = edge.map(|n| u32::from(n) / 2 * 2).unwrap_or(u32::MAX);
+        if self.width.max(self.height) > edge {
+            // Use displayed geometry after rotation/SAR correction. A portrait
+            // clip must not get a full-width 1920 x 3414 encoder allocation.
+            width = width.min(
+                (u64::from(edge) * u64::from(self.width) / u64::from(self.width.max(self.height)))
+                    as u32,
+            );
+        }
         let w = (width / 2 * 2).max(2);
-        let h =
-            ((self.height as f64 * w as f64 / self.width as f64 / 2.).round() as u32 * 2).max(2);
+        let h = ((self.height as f64 * w as f64 / self.width as f64 / 2.).round() as u32 * 2)
+            .clamp(2, edge);
         format!("scale={w}:{h},setsar=1,format=yuv420p")
     }
 
@@ -420,9 +432,8 @@ impl Video {
         track: u32,
         (w, h): (u32, u32),
     ) -> Result<Option<RgbImage>> {
-        let output = timeout(
-            Duration::from_secs(30),
-            super::local::output(ffmpeg_seek(path, seconds).args([
+        let output = super::local::timed_output(
+            ffmpeg_seek(path, seconds).args([
                 "-map",
                 &format!("0:{track}"),
                 "-frames:v",
@@ -441,10 +452,10 @@ impl Video {
                 "-f",
                 "rawvideo",
                 "pipe:1",
-            ])),
+            ]),
+            "视频封面取帧超时",
         )
         .await
-        .map_err(|_| pipeline_error("视频封面取帧超时"))?
         .map_err(|e| pipeline_error(format!("无法启动 ffmpeg 生成视频封面: {e}")))?;
         if !output.status.success() || output.stdout.len() != w as usize * h as usize * 3 {
             return Ok(None);
@@ -603,6 +614,26 @@ mod tests {
         assert!(
             display_size(&json!({"width":256,"height":20,"sample_aspect_ratio":"9999:1"})).is_err()
         );
+    }
+
+    #[test]
+    fn encode_edge_preserves_portrait_landscape_template_and_original_size() {
+        for (width, height, user, edge, expected) in [
+            (3840, 2160, 0, Some(1920), "1920:1080"),
+            (2160, 3840, 0, Some(1920), "1080:1920"),
+            (2160, 3840, 720, Some(1920), "720:1280"),
+            (3840, 2160, 1280, Some(1920), "1280:720"),
+            (4096, 2160, 0, None, "4096:2160"),
+            (320, 240, 0, Some(1920), "320:240"),
+            (2000, 2000, 0, Some(1025), "1024:1024"),
+        ] {
+            let v = Video::parse(&json!({"streams":[{"index":0,"codec_type":"video","width":width,"height":height,"duration":1}],"format":{"format_name":"mp4"}})).unwrap();
+            assert_eq!(
+                v.encode_filter_for(user, edge),
+                format!("scale={expected},setsar=1,format=yuv420p")
+            );
+            assert_eq!((v.width, v.height), (width, height));
+        }
     }
 
     #[test]

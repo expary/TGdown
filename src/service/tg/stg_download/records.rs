@@ -329,9 +329,7 @@ pub(super) fn stage_page_at(
         super::daily::stage(state, start, now.date_naive())?;
     }
     // Legacy snapshots may contain failed transfers outside the latest scan.
-    let mut positions = super::daily::active(&state.task, state.records.len())
-        .filter(|&position| transfer_pending(&state.records[position]))
-        .collect::<Vec<_>>();
+    let mut positions = pending_positions(state, 0);
     if state.task.rules.publish_mode == "forward" && !positions.is_empty() {
         let records = state.record_version.edit(&mut state.records);
         positions.retain(|&position| {
@@ -348,6 +346,13 @@ pub(super) fn stage_page_at(
         });
     }
     Ok(positions)
+}
+
+pub(super) fn pending_positions(state: &DownloadTaskState, from: usize) -> Vec<usize> {
+    let active = super::daily::active(&state.task, state.records.len());
+    (from.max(active.start)..active.end)
+        .filter(|&position| transfer_pending(&state.records[position]))
+        .collect()
 }
 
 pub(super) fn finish_current_download(state: &mut DownloadTaskState, position: usize) {

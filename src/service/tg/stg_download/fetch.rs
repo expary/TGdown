@@ -353,7 +353,7 @@ pub(super) async fn download_impl(
 /// Keep in-flight operations alive after the first failure. Their completed
 /// files and checkpoints must be recorded before the task can pause or retry.
 pub(super) async fn run_bounded_operations<T, Check, CheckFuture, Run, RunFuture>(
-    items: Vec<T>,
+    items: impl IntoIterator<Item = T>,
     concurrency: usize,
     mut accepts_work: Check,
     mut run: Run,
@@ -399,7 +399,7 @@ where
     first_error.map_or(Ok(()), Err)
 }
 
-pub(super) async fn download_positions(task: &TgDownloadTask, positions: Vec<usize>) -> Result<()> {
+pub(super) async fn download_positions(task: &TgDownloadTask, positions: &[usize]) -> Result<()> {
     let task_id = task.task_id;
     let owner = cleanup_enabled(&task.rules).then_some(task_id);
     let base = source_directory(task.account_id, task.peer_id, owner);
@@ -408,19 +408,33 @@ pub(super) async fn download_positions(task: &TgDownloadTask, positions: Vec<usi
     } else {
         transfer::download_concurrency()
     };
+    // Complete cache hits are reproducible from the already frozen identity
+    // and size. Batch only those checkpoints in the opt-in bounded turn. All
+    // real downloads and every delivery intent/receipt retain their own save.
+    let dirty = std::sync::atomic::AtomicBool::new(false);
+    let batch_hits = crate::config::APPCOFIG
+        .workers
+        .tg_files_per_turn
+        .filter(|n| positions.len() <= usize::from(n.get()))
+        .map(|_| &dirty);
     run_bounded_operations(
-        positions,
+        positions.iter().copied(),
         concurrency,
         || async { Ok(is_running(task_id).await) },
-        |position| download_task_item(task, &base, position),
+        |position| download_task_item(task, &base, position, batch_hits),
     )
-    .await
+    .await?;
+    if dirty.load(std::sync::atomic::Ordering::Relaxed) {
+        CHECKPOINTS.progress(task_id).await?;
+    }
+    Ok(())
 }
 
 async fn download_task_item(
     task: &TgDownloadTask,
     base: &std::path::Path,
     position: usize,
+    batch_hits: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     let task_id = task.task_id;
     let Some((expected, cancel)) =
@@ -446,6 +460,10 @@ async fn download_task_item(
             records::end_download(s, position, &expected, outcome)
         })
         .await?;
+        if let Some(dirty) = batch_hits {
+            dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
         return CHECKPOINTS.progress(task_id).await;
     }
     let download_result = download_impl(

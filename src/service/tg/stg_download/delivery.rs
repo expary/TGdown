@@ -266,11 +266,16 @@ fn validate_pending_copies(
     Ok(batch)
 }
 
-pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
+/// Return the next group start only after all previous receipts are durable.
+pub(super) async fn publish_pending(
+    task: &TgDownloadTask,
+    first_group: usize,
+    rotate: impl Fn(usize, u64) -> bool,
+) -> Result<Option<usize>> {
     let id = task.task_id;
     let snapshot = task_snapshot(id).await?;
     if snapshot.pause_requested {
-        return Ok(());
+        return Ok(None);
     }
     let previous = snapshot.last_scanned_message_id.unwrap_or(0);
     let validate_through = snapshot
@@ -287,14 +292,23 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
         task_id: id,
         checkpoints: &CHECKPOINTS,
     };
-    for mut plan in batches {
+    // Plans are ordered by their first record. Keep whole albums together,
+    // and never rehash the same local copies in every turn of a long task.
+    let remaining = batches
+        .into_iter()
+        .skip_while(|p| p.members[0] < first_group);
+    let mut bytes = 0u64;
+    for (completed, plan) in remaining.enumerate() {
         if !is_running(id).await {
             break;
+        }
+        if rotate(completed, bytes) {
+            return Ok(Some(plan.members[0]));
         }
         // Forwarded videos can be gigabytes each. Never wait for the entire
         // history window before delivering and cleaning up the first album.
         if !plan.downloads.is_empty() {
-            download_positions(task, std::mem::take(&mut plan.downloads)).await?;
+            download_positions(task, &plan.downloads).await?;
         }
         let Some((mut batch, cancel)) = registry::read(id, |s| {
             s.accepting_work()
@@ -304,6 +318,9 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
         else {
             break;
         };
+        for record in &batch {
+            bytes = bytes.saturating_add(record.size.unwrap_or(u64::MAX));
+        }
         if let Some(through) = validate_through {
             let current = task.clone();
             batch = tokio::task::spawn_blocking(move || {
@@ -350,7 +367,7 @@ pub(super) async fn publish_pending(task: &TgDownloadTask) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 // A saved transfer status may outlive the file. Only inspect the uncommitted

@@ -4354,6 +4354,7 @@ dependencies = [
  "image 0.25.10",
  "jsonwebtoken",
  "lazy_static",
+ "libsql-ffi",
  "md-5",
  "mime_guess",
  "once_cell",

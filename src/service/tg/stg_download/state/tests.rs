@@ -83,3 +83,40 @@ fn terminal_transition_keeps_the_frozen_window_on_pause_or_failure() {
         assert_eq!(next.task.current_message_id, None);
     }
 }
+
+#[test]
+fn fairness_requires_a_frozen_drained_worker_and_preserves_the_cursor() {
+    let mut state = DownloadTaskState::new(filter_task());
+    state.task.status = "pending".into();
+    state.last_scanned_message_id = Some(15);
+    let _cycle = admit(&mut state).unwrap();
+    assert!(!yield_frozen(&mut state, NextTurn::Files(4)));
+    state.pending_scan_through = Some(40);
+    state.active_downloads.insert(0);
+    assert!(!yield_frozen(&mut state, NextTurn::Files(4)));
+    state.active_downloads.clear();
+    assert!(yield_frozen(&mut state, NextTurn::Files(4)));
+    assert!(!state.running && can_start(&state));
+    assert!(!yield_frozen(&mut state, NextTurn::Files(4)));
+    let continued = admit(&mut state).unwrap();
+    assert_eq!(continued.next_turn, Some(NextTurn::Files(4)));
+    assert_eq!(continued.pending_scan_through, Some(40));
+    assert_eq!(continued.after_message_id, Some(15));
+    let pause = pause_transition(&state, true).unwrap();
+    apply_control(&mut state, pause);
+    assert!(!yield_frozen(&mut state, NextTurn::Files(4)));
+    assert!(continued.cancel.is_cancelled());
+    assert_eq!(state.task.status, "pausing");
+}
+
+#[test]
+fn cancelling_the_initial_monitor_scan_does_not_invent_a_cursor() {
+    let mut state = DownloadTaskState::new(filter_task());
+    state.task.monitor = true;
+    state.pause_requested = true;
+    for cursor in [None, Some(0), Some(1234)] {
+        let next = end_snapshot(state.snapshot(), Ok(cursor), true);
+        assert_eq!(next.last_scanned_message_id, cursor);
+        assert_eq!(next.task.status, "paused");
+    }
+}

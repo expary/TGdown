@@ -628,3 +628,112 @@ PATH="$TGDOWN_PAUSE_ORIGINAL_PATH" exec ffmpeg "$@"
         );
     }
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+#[ignore = "isolated lowmem-multi config and sqlite::memory:"]
+async fn sqlite_turn_rotation_preserves_pause_restart_and_exact_progress() {
+    use super::super::checkpoint::CHECKPOINTS;
+    use crate::model::tg::download_persistence::TgDownloadPersistence as Storage;
+    use crate::service::tg::media_files::record_path;
+    use tokio::sync::oneshot;
+    use tokio::time::{timeout, Duration};
+    let cfg = &crate::config::APPCOFIG;
+    assert!(cfg.databases.len() == 1 && cfg.databases[0].uri == "sqlite::memory:");
+    assert_eq!(cfg.workers.tg_files_per_turn.unwrap().get(), 4);
+    assert!(Storage::load_all().await.unwrap().is_empty());
+    let id = -42_000_000 - i64::from(std::process::id());
+    let mut state = running_state();
+    state.task.account_id = id;
+    state.task.task_id = id;
+    let base = source_directory(id, state.task.peer_id, None);
+    assert!(!base.exists());
+    let items = (21..=31)
+        .map(|n| {
+            let mut item = media_item(n, "a");
+            item.size = Some(4);
+            item
+        })
+        .collect();
+    records::stage_downloads(&mut state, items, Some(31), false).unwrap();
+    for row in state.records.iter() {
+        let path = record_path(&base, row);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, row.message_id.to_le_bytes()).unwrap();
+    }
+    state.task.status = "pending".into();
+    state.running = false;
+    Storage::save_state(&state.snapshot()).await.unwrap();
+    registry::register(state).await.unwrap();
+    let q = DownloadScheduler::new(std::num::NonZeroU16::new(1));
+    let (ready, started) = oneshot::channel();
+    let (start, go) = oneshot::channel();
+    let first = q
+        .schedule(id, move |id, slot| async move {
+            ready.send(()).unwrap();
+            go.await.unwrap();
+            runner::run_task_once(id, slot).await;
+        })
+        .unwrap();
+    started.await.unwrap();
+    let (release, hold) = oneshot::channel();
+    let (taken, occupied) = oneshot::channel();
+    let other = q
+        .schedule(id - 1, move |_, _| async move {
+            taken.send(()).unwrap();
+            hold.await.unwrap();
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+    start.send(()).unwrap();
+    timeout(Duration::from_secs(5), occupied)
+        .await
+        .unwrap()
+        .unwrap();
+    first.await.unwrap();
+    let partial = Storage::load_one(id).await.unwrap();
+    assert_eq!(partial.task.deduplicated_count, 4);
+    assert_eq!(partial.last_scanned_message_id, Some(15));
+    assert_eq!(partial.pending_scan_through, Some(31));
+    assert_eq!(
+        registry::task_snapshot(id).await.unwrap().task.status,
+        "pending"
+    );
+    assert!(q.schedule(id, runner::run_task_once).is_none());
+    assert_eq!(
+        CHECKPOINTS.control(id, true).await.unwrap().status,
+        "paused"
+    );
+    release.send(()).unwrap();
+    other.await.unwrap();
+    // A later waiter runs after the requeued (now paused) task has drained.
+    q.schedule(id - 2, |_, _| async {}).unwrap().await.unwrap();
+    let paused = Storage::load_one(id).await.unwrap();
+    assert!(paused.pause_requested && paused.task.deduplicated_count == 4);
+    assert_eq!(paused.task.status, "paused");
+    registry::test_tasks()
+        .await
+        .insert(id, recovery::restore_snapshot(paused));
+    CHECKPOINTS.control(id, false).await.unwrap();
+    q.schedule(id, runner::run_task_once)
+        .unwrap()
+        .await
+        .unwrap();
+    let done = Storage::load_one(id).await.unwrap();
+    assert_eq!(done.task.status, "monitoring", "{:?}", done.task.error);
+    assert_eq!(
+        (done.last_scanned_message_id, done.pending_scan_through),
+        (Some(31), None)
+    );
+    assert_eq!(done.task.deduplicated_count, 11);
+    assert_eq!(done.records.len(), 11);
+    for row in done.records.iter() {
+        assert!(row.deduplicated && row.published_message_ids.is_empty());
+        assert_eq!(
+            std::fs::read(row.local_path.as_ref().unwrap()).unwrap(),
+            row.message_id.to_le_bytes()
+        );
+    }
+    registry::test_tasks().await.remove(&id);
+    std::fs::remove_dir_all(base).unwrap();
+}

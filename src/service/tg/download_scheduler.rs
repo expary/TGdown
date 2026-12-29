@@ -15,6 +15,12 @@ pub(super) struct Reservation {
     task_id: i64,
 }
 
+impl Reservation {
+    pub(super) fn scheduler(&self) -> Arc<DownloadScheduler> {
+        self.scheduler.clone()
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.scheduler.queued.lock().unwrap().remove(&self.task_id);
@@ -27,6 +33,13 @@ impl DownloadScheduler {
             slots: limit.map(|n| Semaphore::new(usize::from(n.get()))),
             queued: Mutex::default(),
         })
+    }
+
+    pub(super) fn contended(&self) -> bool {
+        self.slots
+            .as_ref()
+            .is_some_and(|slots| slots.available_permits() == 0)
+            && !self.queued.lock().unwrap().is_empty()
     }
 
     pub(super) fn schedule<F, Fut>(

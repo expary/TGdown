@@ -1,5 +1,7 @@
 # TGdown 单核 1 GiB 部署指南
 
+多个下载任务同时运行时，参见[多任务配置](TG_1G_MULTI.md)，使用独立的任务轮换、文件传输及媒体处理限制。
+
 建议从 **一个后端实例、一个 TG 任务、一个数据库连接池** 起步。适合少量账号、轻量管理和原件下载或直接转发。已有 SQLite 服务可以继续使用原库；使用 MySQL 时优先把数据库放在其他主机。构建也放在其他机器。先用一项真实的小任务验收，再逐步增加数据量。
 
 在[单核同机短测](TG_RUNTIME_AUDIT.md#后端与-mysql-同机短测)里，后端、精简配置的 MySQL 和测试进程合计峰值为 317～386 MiB；加上一个单线程 720p 编码进程后，峰值为 481～747 MiB，验证码接口的 P95 延迟约为原来的 2～2.5 倍。测试使用暂停的合成任务，未计入真实 TG 传输、反向代理和整机系统开销。**1 GiB 同机部署建议默认关闭转码和预览。**
@@ -104,7 +106,7 @@ FFmpeg 6.1.1，单核配额、900 MiB 限额。用 issue 中的 `testsrc2` 命�
 
 ## SQLite 部署
 
-[默认构建](../Cargo.toml)已启用业务库的 SQLite 驱动。Linux 构建机需准备 `pkg-config` 和 SQLite 开发库，使用系统 SQLite，避免与 Telegram 会话依赖内置的 SQLite 产生重复链接符号。目标机也要有兼容的运行库。
+[默认构建](../Cargo.toml)已启用业务库的 SQLite 驱动。Linux 构建机需准备 `pkg-config` 和 SQLite 开发库。业务库与 Telegram 会话必须使用同一套 SQLite 引擎；当前构建为 `libsql-ffi` 启用了 `unlock_notify`，保证并发写入的等待回调与连接来自同一引擎。目标机也要有构建产物所需的兼容运行库。
 
 ~~~sh
 pkg-config --modversion sqlite3

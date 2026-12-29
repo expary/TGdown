@@ -178,6 +178,11 @@ async fn commit(
             tokio::fs::File::from_std(file),
         )),
     };
+    // SQLite only admits one writer. Queue competing download snapshots
+    // before checking out a connection so reads and controls can still run.
+    // Encoding and staging above remain independent across tasks.
+    static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _writer = WRITER.lock().await;
     let tx = db.begin().await?;
     // Acquire the SQLite writer before comparing database digests. Never rely
     // on the previous encode succeeding or on the cache describing the disk.

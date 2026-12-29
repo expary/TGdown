@@ -345,6 +345,26 @@ pub struct Workers {
     /// Concurrent TG download/publish cycles in this process. Omit for no cap.
     #[serde(default)]
     pub tg_max_concurrent_tasks: Option<std::num::NonZeroU16>,
+    /// Give queued tasks a turn after this many files or completed delivery groups.
+    #[serde(default)]
+    pub tg_files_per_turn: Option<std::num::NonZeroU16>,
+    /// Also yield after this many MiB, at a file or complete album boundary.
+    #[serde(default)]
+    pub tg_mib_per_turn: Option<std::num::NonZeroU32>,
+    /// Process-wide limit shared by file transfers and account/Bot uploads.
+    #[serde(default)]
+    pub tg_max_concurrent_transfers: Option<std::num::NonZeroU8>,
+    /// Per-task file and per-file chunk ceilings, including resumable downloads.
+    #[serde(default)]
+    pub tg_max_files_per_task: Option<std::num::NonZeroU8>,
+    #[serde(default)]
+    pub tg_max_chunks_per_file: Option<std::num::NonZeroU8>,
+    /// Shared by image work, copies, FFmpeg and ffprobe, never by network waits.
+    #[serde(default)]
+    pub tg_max_concurrent_media: Option<std::num::NonZeroU8>,
+    /// Limit the longer display edge on actual video encodes, including previews.
+    #[serde(default, deserialize_with = "video_encode_edge")]
+    pub tg_max_encode_edge: Option<u16>,
     /// Target items in one incremental scan, capped at the previous 200-item limit.
     #[serde(default)]
     pub tg_monitor_batch_size: Option<std::num::NonZeroU16>,
@@ -366,6 +386,18 @@ pub struct Workers {
     /// Wait for each media chunk to be written before requesting the next one.
     #[serde(default)]
     pub tg_sequential_downloads: bool,
+}
+
+fn video_encode_edge<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<u16>, D::Error> {
+    let edge = Option::<u16>::deserialize(input)?;
+    if edge.is_some_and(|value| !(2..=7680).contains(&value)) {
+        return Err(serde::de::Error::custom(
+            "tg_max_encode_edge must be between 2 and 7680 pixels",
+        ));
+    }
+    Ok(edge)
 }
 
 fn x264_lookahead<'de, D: serde::Deserializer<'de>>(
@@ -476,6 +508,51 @@ pub struct CacheConfig {
 #[cfg(test)]
 mod lowmem_tests {
     use super::*;
+
+    #[test]
+    fn multi_limits_are_opt_in_and_zero_is_invalid() {
+        let parse = |text: &str| serde_yaml::from_str::<Workers>(text);
+        let old = parse("{}").unwrap();
+        assert!(old.tg_files_per_turn.is_none() && old.tg_max_concurrent_media.is_none());
+        assert!(old.tg_max_concurrent_transfers.is_none() && old.tg_max_files_per_task.is_none());
+        assert!(old.tg_max_chunks_per_file.is_none() && old.tg_max_encode_edge.is_none());
+        for setting in [
+            "tg_files_per_turn",
+            "tg_mib_per_turn",
+            "tg_max_concurrent_transfers",
+            "tg_max_files_per_task",
+            "tg_max_chunks_per_file",
+            "tg_max_concurrent_media",
+            "tg_max_encode_edge",
+        ] {
+            assert!(parse(&format!("{setting}: 0")).is_err());
+        }
+        assert!(parse("tg_max_encode_edge: 1").is_err());
+        assert!(parse("tg_max_encode_edge: 7681").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires isolated TGDOWN_DATABASE_URL and TGDOWN_JWT_SECRET values"]
+    fn lowmem_multi_profile_limits_resources_independently() {
+        let config = AppConfig::load("lowmem-multi".into()).unwrap();
+        let w = config.workers;
+        assert_eq!(w.tg_max_concurrent_tasks.unwrap().get(), 3);
+        assert_eq!(w.tg_files_per_turn.unwrap().get(), 4);
+        assert_eq!(w.tg_mib_per_turn.unwrap().get(), 128);
+        assert_eq!(w.tg_image_memory_mib.unwrap().get(), 128);
+        assert_eq!(w.tg_max_concurrent_transfers.unwrap().get(), 2);
+        assert_eq!(w.tg_max_files_per_task.unwrap().get(), 1);
+        assert_eq!(w.tg_max_chunks_per_file.unwrap().get(), 2);
+        assert_eq!(w.tg_max_concurrent_media.unwrap().get(), 1);
+        assert_eq!(w.tg_max_encode_edge, Some(1920));
+        assert_eq!(w.tg_x264_lookahead, Some(8));
+        assert!(w.tg_ffmpeg_low_priority && !w.tg_sequential_downloads);
+        assert_eq!(w.tg_ffmpeg_threads.unwrap().get(), 1);
+        assert_eq!(config.databases.len(), 1);
+        assert_eq!(config.databases[0].max_connections, 4);
+        assert!(config.databases[0].uri == std::env::var("TGDOWN_DATABASE_URL").unwrap());
+        assert!(config.auth.jwt.secret == std::env::var("TGDOWN_JWT_SECRET").unwrap());
+    }
 
     #[test]
     fn x264_lookahead_is_opt_in_and_zero_is_explicit() {

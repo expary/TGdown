@@ -70,9 +70,14 @@ tracing-appender = "0.2.5"
 axum-server = {version="0.8.0",features=["tls-rustls"]}
 parking_lot = "0.13.0"
 
+# grammers-session links libSQL into this binary. SQLx uses unlock_notify on
+# SQLite shared-cache conflicts. Keep this callback in the same engine that
+# owns each connection instead of resolving it from the system SQLite library.
+libsql-ffi = { version = "0.10.0", optional = true, features = ["unlock_notify"] }
+
 [features]
 default = ["sqlite"]
-sqlite = ["sea-orm/sqlx-sqlite"]
+sqlite = ["sea-orm/sqlx-sqlite", "dep:libsql-ffi"]
 
 [target.x86_64-unknown-linux-musl.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }

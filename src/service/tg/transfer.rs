@@ -36,12 +36,23 @@ fn configured_limit(key: &str, default: usize, maximum: usize) -> usize {
         .unwrap_or(default)
 }
 
+// Explicit environment settings may lower a host ceiling, never raise it.
+fn capped(requested: usize, ceiling: Option<std::num::NonZeroU8>) -> usize {
+    ceiling.map_or(requested, |n| requested.min(usize::from(n.get())))
+}
+
 pub fn download_concurrency() -> usize {
-    configured_limit("TGDOWN_DOWNLOAD_CONCURRENCY", 2, 8)
+    capped(
+        configured_limit("TGDOWN_DOWNLOAD_CONCURRENCY", 2, 8),
+        crate::config::APPCOFIG.workers.tg_max_files_per_task,
+    )
 }
 
 pub(super) fn upload_chunk_concurrency() -> usize {
-    let limit = configured_limit("TGDOWN_UPLOAD_CHUNK_CONCURRENCY", 8, MAX_CHUNK_WORKERS);
+    let limit = capped(
+        configured_limit("TGDOWN_UPLOAD_CHUNK_CONCURRENCY", 8, MAX_CHUNK_WORKERS),
+        crate::config::APPCOFIG.workers.tg_max_chunks_per_file,
+    );
     if crate::config::APPCOFIG.workers.tg_sequential_downloads {
         // Retain grammers' previous memory bound on low-memory deployments.
         limit.min(4)
@@ -55,10 +66,13 @@ pub(super) fn upload_chunk_concurrency() -> usize {
 fn chunk_concurrency(size: u64) -> usize {
     chunk_workers(
         size,
-        configured_limit(
-            "TGDOWN_DOWNLOAD_CHUNK_CONCURRENCY",
-            DEFAULT_CHUNK_WORKERS,
-            MAX_CHUNK_WORKERS,
+        capped(
+            configured_limit(
+                "TGDOWN_DOWNLOAD_CHUNK_CONCURRENCY",
+                DEFAULT_CHUNK_WORKERS,
+                MAX_CHUNK_WORKERS,
+            ),
+            crate::config::APPCOFIG.workers.tg_max_chunks_per_file,
         ),
     )
 }
@@ -124,7 +138,10 @@ impl TransferBudget {
 
 static BUDGET: Lazy<TransferBudget> = Lazy::new(|| {
     TransferBudget::new(
-        configured_limit("TGDOWN_TRANSFER_GLOBAL_LIMIT", 4, 32),
+        capped(
+            configured_limit("TGDOWN_TRANSFER_GLOBAL_LIMIT", 4, 32),
+            crate::config::APPCOFIG.workers.tg_max_concurrent_transfers,
+        ),
         configured_limit("TGDOWN_TRANSFER_ACCOUNT_LIMIT", 2, 8),
     )
 });
@@ -460,6 +477,34 @@ fn checkpoint_path(path: &Path) -> PathBuf {
     ))
 }
 
+async fn read_checkpoint(
+    path: &Path,
+    chunks: usize,
+    source: &str,
+) -> Result<Option<DownloadCheckpoint>> {
+    use tokio::io::AsyncReadExt;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // A corrupt sidecar must never allocate a media-sized buffer. The compact
+    // v1 format needs at most six bytes per boolean (including the comma),
+    // six per escaped source byte, and a small fixed header.
+    let limit = (chunks as u64)
+        .saturating_add(source.len() as u64)
+        .saturating_mul(6)
+        .saturating_add(256);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&bytes).ok())
+}
+
 async fn save_checkpoint(path: &Path, state: &DownloadCheckpoint) -> Result<()> {
     let temporary = path.with_extension("json.part");
     let mut file = tokio::fs::File::create(&temporary).await?;
@@ -707,11 +752,7 @@ where
     let count = usize::try_from(size.div_ceil(CHUNK_SIZE as u64))
         .map_err(|_| Error::Message("文件过大".into()))?;
     let checkpoint_file = checkpoint_path(path);
-    let previous = match tokio::fs::read(&checkpoint_file).await {
-        Ok(bytes) => serde_json::from_slice::<DownloadCheckpoint>(&bytes).ok(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let previous = read_checkpoint(&checkpoint_file, count, &source).await?;
     let can_resume = previous.as_ref().is_some_and(|previous| {
         previous.version == 1
             && previous.source == source
@@ -1441,6 +1482,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_checkpoint_never_certifies_stale_data() {
+        let dir = TestDirectory::new();
+        let path = dir.file();
+        let source = "file-1";
+        let sidecar = checkpoint_path(&path);
+        tokio::fs::write(&path, b"old").await.unwrap();
+        let mut data = serde_json::to_vec(&DownloadCheckpoint {
+            version: 1,
+            source: source.into(),
+            size: 3,
+            completed: vec![true],
+        })
+        .unwrap();
+        // Even well-formed JSON with a huge whitespace suffix is not trusted.
+        data.resize(64 * 1024, b' ');
+        tokio::fs::write(&sidecar, data).await.unwrap();
+        download_chunks(
+            &path,
+            3,
+            source.into(),
+            None,
+            &CancellationToken::new(),
+            |_| async { Ok(b"new".to_vec()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"new");
+        let saved = read_checkpoint(&sidecar, 1, source).await.unwrap().unwrap();
+        assert_eq!(saved.completed, [true]);
+    }
+
+    #[tokio::test]
     async fn short_chunk_never_becomes_complete() {
         let directory = TestDirectory::new();
         let path = directory.file();
@@ -1482,3 +1555,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod multi;

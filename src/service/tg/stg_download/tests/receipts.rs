@@ -82,7 +82,9 @@ async fn failed_preparation_belongs_only_to_the_unreadable_member() {
     state.record_positions.extend([(16, 0), (17, 1), (18, 2)]);
     let task = state.task.clone();
     registry::test_tasks().await.insert(task.task_id, state);
-    let err = delivery::publish_pending(&task).await.unwrap_err();
+    let err = delivery::publish_pending(&task, 0, |_, _| false)
+        .await
+        .unwrap_err();
     let state = registry::test_tasks().await.remove(&task.task_id).unwrap();
     assert!(err.to_string().contains("17"));
     assert_eq!(state.records[0], first);
