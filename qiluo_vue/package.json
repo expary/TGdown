@@ -64,7 +64,7 @@
     "consola": "^3.4.2",
     "esbuild": "^0.28.2",
     "eslint": "^8.57.1",
-    "eslint-config-prettier": "^9.1.2",
+    "eslint-config-prettier": "^10.2.0",
     "eslint-define-config": "^2.1.0",
     "eslint-plugin-prettier": "^5.5.5",
     "eslint-plugin-vue": "^9.33.0",
