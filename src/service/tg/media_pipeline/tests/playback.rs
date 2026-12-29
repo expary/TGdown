@@ -230,3 +230,79 @@ async fn real_telegram_video_hint_differs_from_mime_and_respects_explicit_modes(
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires local FFmpeg with MPEG-2, FFV1 and x264; no account"]
+async fn real_mxf_and_nut_transcode_compatibly_and_preserve_original_documents() {
+    let dir = TempDir::new();
+    let mut task = filter_task();
+    task.rules.publish_mode = "individual".into();
+    task.rules.upload_mode = "bot".into();
+    task.rules.video_send_mode = "video".into();
+    task.rules.video_width = 64;
+    task.rules.filename_mode = "original".into();
+    for (id, name, filter, options) in [
+        (
+            31,
+            "sample.mxf",
+            "testsrc2=s=720x576:r=25:d=0.4",
+            &["-c:v", "mpeg2video", "-b:v", "5M"][..],
+        ),
+        (
+            32,
+            "sample.nut",
+            "testsrc2=s=160x96:r=5:d=1",
+            &["-c:v", "ffv1"][..],
+        ),
+    ] {
+        let source = fixture_video(&dir, name, filter, options).await;
+        let original = std::fs::read(&source).unwrap();
+        let row = video_row(&dir, id, &source, false);
+        let source_info = Video::probe(&source).await.unwrap();
+        assert!(!source_info.streaming);
+        for mode in ["original", "compatible"] {
+            task.rules.video_mode = mode.into();
+            let prepared = prepare_media(&task, std::slice::from_ref(&row))
+                .await
+                .unwrap();
+            // Publication records the source identity before classifying a
+            // video as a document. Inspect a copy so publish_prepared receives
+            // the same unclassified input as the production pipeline.
+            let mut item = prepared[0].clone();
+            preflight(&mut item, &task.rules, true).await.unwrap();
+            let method = if mode == "original" {
+                assert_eq!(item.media_type, "file");
+                assert!(item.video.is_none());
+                assert_eq!(item.file_name, name);
+                assert_eq!(std::fs::read(&item.processed_path).unwrap(), original);
+                "sendDocument"
+            } else {
+                assert_eq!(item.media_type, "video");
+                assert!(item.file_name.ends_with(".mp4"));
+                let info = item.video.as_ref().unwrap();
+                assert_eq!(info.mime, "video/mp4");
+                assert_eq!(info.codec, Some("h264"));
+                assert!(info.streaming);
+                assert_eq!(info.width, 64);
+                assert_ne!(std::fs::read(&item.processed_path).unwrap(), original);
+                "sendVideo"
+            };
+            let (publisher, requests, handle) = mock_publisher(vec![reply(903)]).await;
+            let mut batch = [row.clone()];
+            assert!(publish_prepared(
+                &task,
+                &publisher,
+                &mut batch,
+                &prepared,
+                &Checkpoints::default()
+            )
+            .await
+            .unwrap());
+            let log = requests.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, method);
+            assert_eq!(batch[0].sent_as_document, mode == "original");
+            handle.abort();
+        }
+    }
+}

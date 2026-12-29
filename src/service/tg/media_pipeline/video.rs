@@ -133,6 +133,8 @@ fn container(value: &Value) -> Result<(&'static str, &'static str)> {
         "flv" => ("video/x-flv", "flv"),
         "asf" => ("video/x-ms-wmv", "wmv"),
         "ogg" => ("video/ogg", "ogv"),
+        "mxf" => ("application/mxf", "mxf"),
+        "nut" => ("video/x-nut", "nut"),
         _ => {
             return Err(pipeline_error(
                 "视频容器无法识别，请使用 MP4 转码或选择文件发送",
@@ -673,6 +675,26 @@ mod tests {
         probe["format"]["duration"] = json!("1.5");
         probe["streams"][3]["disposition"] = json!({"attached_pic":1});
         assert!(Video::parse(&probe).is_err());
+    }
+
+    #[test]
+    fn mxf_and_nut_keep_their_container_identity_without_claiming_mp4_playback() {
+        for (format, codec, mime) in [
+            ("mxf", "mpeg2video", "application/mxf"),
+            ("nut", "ffv1", "video/x-nut"),
+        ] {
+            let info = Video::parse(&json!({
+                "format": {"format_name": format, "duration": "1.2"},
+                "streams": [{"index": 0, "codec_type": "video",
+                    "codec_name": codec, "width": 720, "height": 576}]
+            }))
+            .unwrap();
+            assert_eq!((info.mime, info.extension), (mime, format));
+            assert_eq!(info.codec, None);
+            assert!(!info.streaming);
+            assert!(info.silent);
+        }
+        assert!(container(&json!({"format_name": "unknown"})).is_err());
     }
 
     #[test]

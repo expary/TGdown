@@ -131,6 +131,40 @@ pub(super) async fn decode_streams(path: &Path, video: bool) -> Result<()> {
     .await
 }
 
+// OGG can contain video even when its filename maps to audio/ogg. Inspect the
+// actual streams, including for document uploads, before requiring an audio track.
+async fn ogg_has_video(path: &Path) -> Result<bool> {
+    let output = super::local::timed_output(
+        super::ffprobe()
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-select_streams",
+                "V:0",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path),
+        "读取 OGG 轨道超时，已保留原件",
+    )
+    .await
+    .map_err(|e| pipeline_error(format!("无法读取 OGG 媒体轨道，已保留原件: {e}")))?;
+    if !output.status.success() {
+        return Err(pipeline_error("无法读取 OGG 媒体轨道，已保留原件"));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| pipeline_error("无法解析 OGG 媒体轨道，已保留原件"))?;
+    let streams = value["streams"]
+        .as_array()
+        .ok_or_else(|| pipeline_error("OGG 缺少媒体轨道信息，已保留原件"))?;
+    Ok(!streams.is_empty())
+}
+
 // Bound the scan for the terminal marker while allowing small trailing metadata.
 pub(super) fn has_trailer(path: &Path, end: &[u8]) -> Result<bool> {
     let mut file = File::open(path)?;
@@ -300,6 +334,7 @@ pub(super) async fn before_send(item: &PreparedMedia) -> Result<()> {
     let checksum = item.checksum.clone();
     let ext = suffix(&item.file_name).to_ascii_lowercase();
     let audio = attachment_mime(&item.file_name).starts_with("audio/");
+    let ogg = matches!(ext.as_str(), "ogg" | "oga");
     media_io(move || {
         if let Some(algorithm) = algorithm {
             if super::calculate_checksum(&path, &algorithm)? != checksum {
@@ -321,7 +356,12 @@ pub(super) async fn before_send(item: &PreparedMedia) -> Result<()> {
     })
     .await?;
     if audio {
-        decode_streams(&item.processed_path, false).await?;
+        let video = ogg && ogg_has_video(&item.processed_path).await?;
+        decode_streams(&item.processed_path, video).await?;
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "integrity_tests.rs"]
+mod tests;
