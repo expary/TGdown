@@ -23,6 +23,8 @@ workers:
   tg_max_concurrent_transfers: 2
   tg_max_files_per_task: 1
   tg_max_chunks_per_file: 2
+  # 创建任务默认每文件 4 路，可选择 1–16；上传分块仍使用上面的上限。
+  tg_max_download_chunks_per_file: 16
   # 使用有界分块和断点续传。手动暂停仍按原有规则删除未完成文件。
   tg_sequential_downloads: false
   tg_monitor_batch_size: 20

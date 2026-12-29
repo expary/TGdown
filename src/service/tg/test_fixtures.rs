@@ -61,6 +61,7 @@ pub(super) fn filter_task() -> TgDownloadTask {
         peer_id: -1000000000001,
         chat_type: "channel".into(),
         limit: 50,
+        download_threads: 4,
         order: "desc".into(),
         monitor: true,
         template_id: Some(3),

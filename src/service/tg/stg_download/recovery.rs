@@ -5,7 +5,9 @@ use super::runner;
 use super::source::check_monitor_destinations;
 use super::state::{seed_cursor, validate_history_scan, INCOMPLETE_DELIVERY};
 use crate::common::error::Result;
-use crate::model::tg::args::atg_download::{TgDownloadRecord, TgDownloadTask};
+use crate::model::tg::args::atg_download::{
+    default_download_threads, TgDownloadRecord, TgDownloadTask,
+};
 use crate::model::tg::args::atg_download_template::TgTemplateRules;
 use crate::model::tg::download_persistence::{DownloadSnapshot, TgDownloadPersistence};
 use crate::model::tg::record_history::RecordHistory;
@@ -109,6 +111,11 @@ pub(super) fn restore_status(
 
 pub(super) fn normalize_snapshot(snapshot: DownloadSnapshot) -> DownloadSnapshot {
     let mut task = snapshot.task;
+    // Corrupt legacy headers must not request unlimited chunk concurrency.
+    // Missing fields already deserialize to the same safe default.
+    if !(1..=16).contains(&task.download_threads) {
+        task.download_threads = default_download_threads();
+    }
     // Older versions rejected noforwards before scanning any files. Keep the
     // failed task stopped and let its owner explicitly retry with the new route.
     if task.status == "error"

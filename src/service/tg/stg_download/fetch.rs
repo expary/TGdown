@@ -297,9 +297,17 @@ pub(super) async fn download_impl(
             .await
         } else {
             let retries = task.map_or(0, |task| task.rules.retry_limit);
-            transfer::download_media(&client, &media, &tmp, progress, retries, &cancel)
-                .await
-                .map(|()| true)
+            transfer::download_media(
+                &client,
+                &media,
+                &tmp,
+                progress,
+                retries,
+                &cancel,
+                task.map(|task| task.download_threads),
+            )
+            .await
+            .map(|()| true)
         };
         // Serialize the final rename with change_pause. We still own the media
         // lock, so a different task cannot reuse these bytes during cleanup.

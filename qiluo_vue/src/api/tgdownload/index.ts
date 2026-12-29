@@ -97,6 +97,8 @@ export interface TgDownloadTask {
   peer_id: string
   chat_type: string
   limit: number
+  /** Parallel chunks used to download one file. */
+  download_threads: number
   order: 'asc' | 'desc'
   monitor: boolean
   template_id?: string | null
@@ -234,6 +236,8 @@ export interface TgDownloadTaskPayload extends Pick<
   TgMediaQuery,
   'account_id' | 'peer_id' | 'chat_type'
 > {
+  /** Per-task parallel chunks for each downloaded file, from 1 to 16. */
+  download_threads: number
   /** Only sent for a task without a template. */
   monitor?: boolean
   template_id?: string

@@ -8,6 +8,50 @@ use crate::service::tg::test_fixtures::{download_record, filter_task};
 use std::sync::Arc;
 
 #[test]
+fn task_download_threads_survive_snapshot_restart_with_legacy_defaults() {
+    use crate::model::tg::download_persistence::DownloadSnapshot;
+    use serde_json::{json, Value};
+
+    let mut state = running_state();
+    state.task.status = "paused".into();
+    state.pause_requested = true;
+    for (stored, expected) in [
+        (None, 4),
+        (Some(0), 4),
+        (Some(1), 1),
+        (Some(4), 4),
+        (Some(16), 16),
+        (Some(17), 4),
+        (Some(255), 4),
+    ] {
+        let mut payload = serde_json::to_value(state.snapshot()).unwrap();
+        match stored {
+            Some(value) => payload["task"]["download_threads"] = json!(value),
+            None => {
+                payload["task"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("download_threads");
+            }
+        }
+        let saved: DownloadSnapshot = serde_json::from_value(payload).unwrap();
+        let restored = recovery::restore_snapshot(saved);
+        assert_eq!(restored.task.download_threads, expected);
+        assert_eq!(restored.task.status, "paused");
+        assert_eq!(restored.last_scanned_message_id, Some(15));
+        assert!(!state::can_start(&restored));
+        let persisted: Value = serde_json::to_value(restored.snapshot()).unwrap();
+        assert_eq!(persisted["task"]["download_threads"], expected);
+        let resumed = state::pause_transition(&restored, false).unwrap();
+        let restarted = recovery::restore_snapshot(
+            serde_json::from_slice(&serde_json::to_vec(&resumed).unwrap()).unwrap(),
+        );
+        assert_eq!(restarted.task.download_threads, expected);
+        assert!(state::can_start(&restarted));
+    }
+}
+
+#[test]
 fn publish_tasks_require_confirmation_after_restart() {
     assert_eq!(restored_task_status("running", "cover_reply"), "error");
     assert_eq!(restored_task_status("pausing", "album"), "error");

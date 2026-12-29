@@ -18,6 +18,12 @@ const createButtonNode = descriptor.template.ast.children
   .find((node) => node.tag === 'BaseButton' && node.children[0]?.content.trim() === '创建任务')
 assert.ok(createButtonNode, 'Missing 创建任务 button')
 const renderCreateButton = vue.compile(createButtonNode.loc.source, { isCustomElement: () => true })
+const templateNodes = (node) => [node, ...(node.children || []).flatMap(templateNodes)]
+const downloadThreadsNode = templateNodes(descriptor.template.ast).find(
+  (node) =>
+    node.tag === 'ElInputNumber' &&
+    node.props.some((prop) => prop.name === 'id' && prop.value?.content === 'task-download-threads')
+)
 function clickCreateButton(state) {
   const { props } = renderCreateButton(vue.proxyRefs(state), [])
   assert.ok(!props.disabled && !props.loading, '创建任务 should be clickable')
@@ -1360,6 +1366,7 @@ function harness(overrides = {}, query = {}) {
       assert.doesNotMatch(s.taskModeDescription.value, /最近 \d+ 条/)
       await s.createTask()
       const [, payload] = h.calls.filter(([name]) => name === 'create').at(-1)
+      assert.equal(payload.download_threads, 4)
       assert.equal('limit' in payload, false)
       assert.equal(payload.template_id, id || undefined)
       for (const key of ['order', 'reverse', 'upload_mode']) assert.equal(key in payload, false)
@@ -1368,6 +1375,67 @@ function harness(overrides = {}, query = {}) {
       assert.equal(s.taskMonitors.value, monitor)
       assert.equal(payload.upload_account_id, undefined)
       assert.equal(payload.target_chat_id, undefined)
+    }
+    h.unmount()
+  })
+  await test('download threads are selected per task, survive template changes and reset for the next creation', async () => {
+    assert.ok(downloadThreadsNode, 'Missing task download threads input')
+    const bindings = Object.fromEntries(
+      downloadThreadsNode.props
+        .filter((prop) => prop.type === 7)
+        .map((prop) => [prop.name === 'bind' ? prop.arg.content : prop.name, prop.exp?.content])
+    )
+    assert.equal(bindings.model, 'taskDownloadThreads')
+    assert.equal(bindings.min, '1')
+    assert.equal(bindings.max, '16')
+    assert.equal(bindings.precision, '0')
+    assert.match(bindings.disabled, /taskDialogInitializing.*creatingTask/)
+    const h = harness({
+      GetTgDownloadTemplates: async () =>
+        list([template('history', { download_mode: 'history', publish_mode: 'none' })])
+    })
+    const s = h.state
+    await s.openTaskDialog()
+    assert.equal(s.taskDownloadThreads.value, 4)
+    s.taskDownloadThreads.value = 8
+    s.applySelectedTemplate('history')
+    assert.equal(s.taskDownloadThreads.value, 8)
+    assert.equal(s.templates.value[0].rules.download_threads, undefined)
+    await s.createTask()
+    let payload = h.calls.filter(([name]) => name === 'create').at(-1)[1]
+    assert.equal(payload.download_threads, 8)
+    assert.equal(payload.template_id, 'history')
+    assert.equal(s.taskDownloadThreads.value, 4)
+    await s.openTaskDialog()
+    assert.equal(s.taskDownloadThreads.value, 4)
+    await s.createTask()
+    payload = h.calls.filter(([name]) => name === 'create').at(-1)[1]
+    assert.equal(payload.download_threads, 4)
+    assert.equal(payload.template_id, undefined)
+    await s.openTaskDialog()
+    s.taskDownloadThreads.value = 12
+    s.taskDialogVisible.value = false
+    await s.openTaskDialog()
+    assert.equal(s.taskDownloadThreads.value, 4)
+    h.unmount()
+  })
+  await test('download threads require an integer from one to sixteen before sending any creation', async () => {
+    const h = harness()
+    const s = h.state
+    await s.openTaskDialog()
+    for (const invalid of [undefined, null, '', '4', 0, -1, 17, 1.5, NaN, Infinity]) {
+      s.taskDownloadThreads.value = invalid
+      assert.equal(s.canCreateTask.value, false)
+      await s.createTask()
+    }
+    assert.equal(h.calls.some(([name]) => name === 'create'), false)
+    for (const count of [1, 16]) {
+      await s.openTaskDialog()
+      s.taskDownloadThreads.value = count
+      assert.equal(s.canCreateTask.value, true)
+      await s.createTask()
+      const payload = h.calls.filter(([name]) => name === 'create').at(-1)[1]
+      assert.equal(payload.download_threads, count)
     }
     h.unmount()
   })

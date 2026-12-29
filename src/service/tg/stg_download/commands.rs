@@ -193,6 +193,7 @@ pub(super) async fn create(arg: TgDownloadTaskCreate) -> Result<TgDownloadTask> 
         peer_id: arg.peer_id,
         chat_type: arg.chat_type,
         limit: initial_limit,
+        download_threads: arg.download_threads,
         order,
         monitor: template
             .as_ref()

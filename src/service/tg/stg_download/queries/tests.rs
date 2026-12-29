@@ -429,6 +429,7 @@ async fn task_cards_limit_response_and_search_all_pages_and_keep_open_detail() {
                 let mut s = sample(id, "2026-01-01T00:00:00Z", "completed");
                 s.task.template_name = Some(format!("{prefix}{i:03}"));
                 s.task.account_id = 840000 + i;
+                s.task.download_threads = 6;
                 s.task.rules.publish_mode = "forward".into();
                 s.task.rules.caption_template = "very long".repeat(100);
                 s.records = Arc::new(vec![download_record(1, None, "video", vec![1])].into());
@@ -451,9 +452,11 @@ async fn task_cards_limit_response_and_search_all_pages_and_keep_open_detail() {
         let row = &data["list"][0];
         assert_eq!(row["task_id"], (840000 + total).to_string());
         assert_eq!(row["forwarded_count"], 1);
+        assert_eq!(row["download_threads"], 6);
         assert!(row["rules"].get("caption_template").is_none() && row.get("records").is_none());
         if total > 20 {
             assert_eq!(data["selected"]["task_id"], "840001");
+            assert_eq!(data["selected"]["download_threads"], 6);
         } else {
             assert!(data.get("selected").is_none());
         }

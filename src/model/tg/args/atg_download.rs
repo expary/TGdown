@@ -5,6 +5,10 @@ use crate::model::tg::record_history::RecordHistory;
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
+pub fn default_download_threads() -> u8 {
+    4
+}
+
 #[derive(Debug, Clone, Deserialize, Validate)]
 pub struct TgMediaScan {
     #[serde(with = "i64_to_string")]
@@ -50,6 +54,10 @@ pub struct TgDownloadTaskCreate {
     pub chat_type: String,
     #[validate(range(min = 1, max = 5000))]
     pub limit: Option<u16>,
+    /// Parallel chunks for one file, independent of simultaneous file count.
+    #[serde(default = "default_download_threads")]
+    #[validate(range(min = 1, max = 16))]
+    pub download_threads: u8,
     #[validate(length(max = 4))]
     pub order: Option<String>,
     pub reverse: Option<bool>,
@@ -108,6 +116,9 @@ pub struct TgDownloadTask {
     pub peer_id: i64,
     pub chat_type: String,
     pub limit: u16,
+    /// Per-task chunk concurrency survives checkpoints and process restarts.
+    #[serde(default = "default_download_threads")]
+    pub download_threads: u8,
     pub order: String,
     pub monitor: bool,
     #[serde(with = "option_string_or_i64")]
@@ -423,4 +434,37 @@ pub struct TgMediaItem {
     pub caption_entities: Vec<TgCaptionEntity>,
     pub date: String,
     pub downloaded: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn create_payload() -> Value {
+        json!({
+            "account_id": "2",
+            "peer_id": "-1000000000001",
+            "chat_type": "channel"
+        })
+    }
+
+    #[test]
+    fn create_download_threads_default_and_bounds() {
+        let legacy: TgDownloadTaskCreate = serde_json::from_value(create_payload()).unwrap();
+        assert_eq!(legacy.download_threads, 4);
+        assert!(legacy.validate().is_ok());
+        for value in [0, 1, 4, 16, 17, 255] {
+            let mut payload = create_payload();
+            payload["download_threads"] = json!(value);
+            let request: TgDownloadTaskCreate = serde_json::from_value(payload).unwrap();
+            assert_eq!(request.download_threads, value);
+            assert_eq!(request.validate().is_ok(), (1..=16).contains(&value));
+        }
+        for invalid in [json!(-1), json!(256), json!(1.5), json!("4"), Value::Null] {
+            let mut payload = create_payload();
+            payload["download_threads"] = invalid;
+            assert!(serde_json::from_value::<TgDownloadTaskCreate>(payload).is_err());
+        }
+    }
 }

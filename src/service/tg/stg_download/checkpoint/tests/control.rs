@@ -115,6 +115,7 @@ async fn unresolved_creation_reuses_the_first_id_or_releases_a_rejected_request(
         let mut task = filter_task();
         task.task_id = id;
         task.peer_id = id;
+        task.download_threads = 7;
         cp.0.fail(Write::Create, fault);
         cp.0.disk.lock().unwrap().unreadable = true;
         let error = cp.create(&task).await.unwrap_err().to_string();
@@ -127,11 +128,17 @@ async fn unresolved_creation_reuses_the_first_id_or_releases_a_rejected_request(
         let mut other = retry.clone();
         other.limit += 1;
         assert!(cp.retry_create(&other).await.unwrap().is_none());
+        let mut other_threads = retry.clone();
+        other_threads.download_threads = 8;
+        assert!(cp.retry_create(&other_threads).await.unwrap().is_none());
         cp.0.disk.lock().unwrap().unreadable = false;
         let recovered = cp.retry_create(&retry).await.unwrap();
         assert_eq!(cp.0.attempts(), [Write::Create]);
         if fault == Fault::LoseReply {
-            assert_eq!(recovered.unwrap().task_id, id);
+            let recovered = recovered.unwrap();
+            assert_eq!(recovered.task_id, id);
+            assert_eq!(recovered.download_threads, 7);
+            assert_eq!(cp.0.durable().task.download_threads, 7);
             assert!(runner::ready_ids().await.contains(&id));
             assert!(cp.create(&task).await.is_err());
             assert_eq!(cp.0.attempts(), [Write::Create]);

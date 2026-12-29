@@ -359,6 +359,10 @@ pub struct Workers {
     pub tg_max_files_per_task: Option<std::num::NonZeroU8>,
     #[serde(default)]
     pub tg_max_chunks_per_file: Option<std::num::NonZeroU8>,
+    /// Download-only ceiling for task-selected threads. Fall back to the shared
+    /// chunk ceiling when omitted, leaving upload resource limits independent.
+    #[serde(default)]
+    pub tg_max_download_chunks_per_file: Option<std::num::NonZeroU8>,
     /// Shared by image work, copies, FFmpeg and ffprobe, never by network waits.
     #[serde(default)]
     pub tg_max_concurrent_media: Option<std::num::NonZeroU8>,
@@ -517,12 +521,14 @@ mod lowmem_tests {
         assert!(old.tg_files_per_turn.is_none() && old.tg_max_concurrent_media.is_none());
         assert!(old.tg_max_concurrent_transfers.is_none() && old.tg_max_files_per_task.is_none());
         assert!(old.tg_max_chunks_per_file.is_none() && old.tg_max_encode_edge.is_none());
+        assert!(old.tg_max_download_chunks_per_file.is_none());
         for setting in [
             "tg_files_per_turn",
             "tg_mib_per_turn",
             "tg_max_concurrent_transfers",
             "tg_max_files_per_task",
             "tg_max_chunks_per_file",
+            "tg_max_download_chunks_per_file",
             "tg_max_concurrent_media",
             "tg_max_encode_edge",
         ] {
@@ -544,6 +550,7 @@ mod lowmem_tests {
         assert_eq!(w.tg_max_concurrent_transfers.unwrap().get(), 2);
         assert_eq!(w.tg_max_files_per_task.unwrap().get(), 1);
         assert_eq!(w.tg_max_chunks_per_file.unwrap().get(), 2);
+        assert_eq!(w.tg_max_download_chunks_per_file.unwrap().get(), 16);
         assert_eq!(w.tg_max_concurrent_media.unwrap().get(), 1);
         assert_eq!(w.tg_max_encode_edge, Some(1920));
         assert_eq!(w.tg_x264_lookahead, Some(8));

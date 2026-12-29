@@ -39,6 +39,7 @@ async fn profile_multi_download() {
     assert_eq!(upload_chunk_concurrency(), 2);
     let scheduler = DownloadScheduler::new(workers.tg_max_concurrent_tasks);
     const JOBS: i64 = 12;
+    const THREADS: u8 = 4;
     let mib = std::env::var("TGDOWN_PROBE_MIB")
         .ok()
         .map(|s| s.parse::<usize>().unwrap())
@@ -46,7 +47,10 @@ async fn profile_multi_download() {
     assert!((3..=4096).contains(&mib));
     let size = mib * 1024 * 1024 + 37;
     let total = size as u64;
-    assert_eq!(chunk_concurrency(total), 2);
+    assert_eq!(
+        chunk_concurrency(total, Some(THREADS)),
+        usize::from(THREADS)
+    );
     let counters = Arc::new([Counter::default(), Counter::default(), Counter::default()]);
     let mut jobs = vec![];
     let start = Instant::now();
@@ -74,6 +78,7 @@ async fn profile_multi_download() {
                                 format!("item-{id}"),
                                 Some(scope.handle()),
                                 &CancellationToken::new(),
+                                Some(THREADS),
                                 |index| async move {
                                     chunks.enter();
                                     file_chunks.enter();
@@ -93,7 +98,7 @@ async fn profile_multi_download() {
                             )
                             .await
                             .unwrap();
-                            assert_eq!(local.max(), 2);
+                            assert_eq!(local.max(), usize::from(THREADS));
                             assert_eq!(progress(id).unwrap().transferred_bytes, total);
                             files.leave();
                         }
@@ -120,7 +125,7 @@ async fn profile_multi_download() {
     }
     let [tasks, files, chunks] = counters.as_ref();
     let peaks = (tasks.max(), files.max(), chunks.max());
-    assert_eq!(peaks, (3, 2, 4));
+    assert_eq!(peaks, (3, 2, 2 * usize::from(THREADS)));
     println!(
         "verified {} bytes in {JOBS} jobs in {:?}, peak (workers, files, chunks) = {peaks:?}",
         total * JOBS as u64,

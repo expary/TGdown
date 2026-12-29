@@ -63,18 +63,29 @@ pub(super) fn upload_chunk_concurrency() -> usize {
 
 // Bound the number of outstanding reads for *one* file, independently of
 // the file and account limits. Keep the existing 512 KiB checkpoint offsets.
-fn chunk_concurrency(size: u64) -> usize {
-    chunk_workers(
+fn chunk_concurrency(size: u64, threads: Option<u8>) -> usize {
+    let workers = &crate::config::APPCOFIG.workers;
+    download_chunk_workers(
         size,
-        capped(
-            configured_limit(
-                "TGDOWN_DOWNLOAD_CHUNK_CONCURRENCY",
-                DEFAULT_CHUNK_WORKERS,
-                MAX_CHUNK_WORKERS,
-            ),
-            crate::config::APPCOFIG.workers.tg_max_chunks_per_file,
+        threads,
+        configured_limit(
+            "TGDOWN_DOWNLOAD_CHUNK_CONCURRENCY",
+            DEFAULT_CHUNK_WORKERS,
+            MAX_CHUNK_WORKERS,
         ),
+        workers
+            .tg_max_download_chunks_per_file
+            .or(workers.tg_max_chunks_per_file),
     )
+}
+
+fn download_chunk_workers(
+    size: u64,
+    threads: Option<u8>,
+    fallback: usize,
+    ceiling: Option<std::num::NonZeroU8>,
+) -> usize {
+    chunk_workers(size, capped(threads.map_or(fallback, usize::from), ceiling))
 }
 
 fn chunk_workers(size: u64, limit: usize) -> usize {
@@ -662,6 +673,7 @@ pub async fn download_media<D: Downloadable>(
     progress: Option<ProgressHandle>,
     retry_limit: u8,
     cancel: &CancellationToken,
+    threads: Option<u8>,
 ) -> Result<()> {
     if let Some(data) = media.to_data() {
         let mut output = create_nonresumable_output(path).await?;
@@ -703,6 +715,7 @@ pub async fn download_media<D: Downloadable>(
         source,
         progress,
         cancel,
+        threads,
         |index| async move {
             let chunk =
                 i32::try_from(index).map_err(|_| Error::Message("媒体分块数量超出范围".into()))?;
@@ -743,6 +756,7 @@ async fn download_chunks<F, Fut>(
     source: String,
     progress: Option<ProgressHandle>,
     cancel: &CancellationToken,
+    threads: Option<u8>,
     fetch: F,
 ) -> Result<()>
 where
@@ -803,7 +817,7 @@ where
         .enumerate()
         .filter_map(|(index, done)| (!done).then_some(index))
         .collect::<Vec<_>>();
-    let workers = chunk_concurrency(size);
+    let workers = chunk_concurrency(size, threads);
     let started = Instant::now();
     let remaining = size - completed_bytes;
     let mut chunks = stream::iter(missing.into_iter().map(|index| {
@@ -1155,7 +1169,7 @@ mod tests {
         let size = CHUNK_SIZE as u64 + 1;
         let cancel = CancellationToken::new();
         let signal = cancel.clone();
-        let job = download_chunks(&path, size, "source".into(), None, &cancel, |index| {
+        let job = download_chunks(&path, size, "source".into(), None, &cancel, None, |index| {
             let signal = signal.clone();
             async move {
                 if index == 0 {
@@ -1186,6 +1200,7 @@ mod tests {
             "source".into(),
             None,
             &CancellationToken::new(),
+            None,
             |index| {
                 indices.lock().unwrap().push(index);
                 async move { Ok(vec![2; if index == 0 { CHUNK_SIZE } else { 1 }]) }
@@ -1254,6 +1269,72 @@ mod tests {
         assert_eq!(chunk_workers(u64::MAX, 99), MAX_CHUNK_WORKERS);
     }
 
+    #[test]
+    fn task_download_threads_override_the_fallback_within_the_download_ceiling() {
+        use std::num::NonZeroU8;
+        let size = 20 * 1024 * 1024;
+        assert_eq!(download_chunk_workers(size, Some(4), 8, None), 4);
+        assert_eq!(download_chunk_workers(size, Some(1), 8, None), 1);
+        assert_eq!(download_chunk_workers(size, Some(16), 8, None), 16);
+        assert_eq!(download_chunk_workers(size, None, 8, None), 8);
+        assert_eq!(
+            download_chunk_workers(size, Some(8), 8, NonZeroU8::new(4)),
+            4
+        );
+        assert_eq!(download_chunk_workers(1024, Some(4), 8, None), 1);
+        assert_eq!(download_chunk_workers(size, Some(0), 8, None), 1);
+        assert_eq!(download_chunk_workers(size, Some(255), 8, None), 16);
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_use_their_own_selected_threads() {
+        use std::sync::atomic::AtomicUsize;
+        async fn run(threads: u8) -> usize {
+            let directory = TestDirectory::new();
+            let path = directory.file();
+            let size = 12 * CHUNK_SIZE as u64 + 7;
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let workers = chunk_concurrency(size, Some(threads));
+            let barrier = tokio::sync::Barrier::new(workers);
+            let cancel = CancellationToken::new();
+            let download = download_chunks(
+                &path,
+                size,
+                format!("threads-{threads}"),
+                None,
+                &cancel,
+                Some(threads),
+                |index| {
+                    let (active, peak, barrier) = (&active, &peak, &barrier);
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        if index < workers {
+                            barrier.wait().await;
+                        }
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok(vec![index as u8; if index == 12 { 7 } else { CHUNK_SIZE }])
+                    }
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(15), download)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(peak.load(Ordering::SeqCst), workers);
+            let bytes = tokio::fs::read(path).await.unwrap();
+            assert_eq!(bytes.len() as u64, size);
+            for (index, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+                assert!(chunk.iter().all(|byte| *byte == index as u8));
+            }
+            workers
+        }
+        let (single, selected) = tokio::join!(run(1), run(4));
+        assert_eq!(single, 1);
+        assert_eq!(selected, chunk_concurrency(6 * 1024 * 1024 + 7, Some(4)));
+    }
+
     #[tokio::test]
     async fn flood_wait_delays_other_reads_and_cannot_be_shortened() {
         let cooldown = ReadCooldown::default();
@@ -1278,7 +1359,7 @@ mod tests {
         let directory = TestDirectory::new();
         let path = directory.file();
         let size = 25 * CHUNK_SIZE as u64 + 37;
-        let window = chunk_concurrency(size);
+        let window = chunk_concurrency(size, Some(4));
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let order = Mutex::new(Vec::new());
@@ -1314,6 +1395,7 @@ mod tests {
             "media".into(),
             Some(scope.handle()),
             &cancel,
+            Some(4),
             fetch,
         );
         tokio::time::timeout(Duration::from_secs(15), download)
@@ -1349,6 +1431,7 @@ mod tests {
             "source-a".into(),
             None,
             &CancellationToken::new(),
+            None,
             |index| async move {
                 if index == 1 {
                     Err(Error::Message("simulated disconnect".into()))
@@ -1372,6 +1455,7 @@ mod tests {
             "source-a".into(),
             Some(scope.handle()),
             &CancellationToken::new(),
+            None,
             |index| {
                 requested.lock().unwrap().push(index);
                 async move {
@@ -1399,6 +1483,7 @@ mod tests {
             "source-b".into(),
             None,
             &CancellationToken::new(),
+            None,
             |index| {
                 requested.lock().unwrap().push(index);
                 async move { Ok(vec![9; if index == 2 { 17 } else { CHUNK_SIZE }]) }
@@ -1427,6 +1512,7 @@ mod tests {
             "old-source".into(),
             None,
             &CancellationToken::new(),
+            None,
             |index| async move {
                 if index == 1 {
                     Err(Error::Message("simulated disconnect".into()))
@@ -1457,6 +1543,7 @@ mod tests {
             "old-source".into(),
             None,
             &CancellationToken::new(),
+            None,
             |index| {
                 requested.lock().unwrap().push(index);
                 async move { Ok(vec![index as u8 + 1; CHUNK_SIZE]) }
@@ -1504,6 +1591,7 @@ mod tests {
             source.into(),
             None,
             &CancellationToken::new(),
+            None,
             |_| async { Ok(b"new".to_vec()) },
         )
         .await
@@ -1523,6 +1611,7 @@ mod tests {
             "source".into(),
             None,
             &CancellationToken::new(),
+            None,
             |_| async { Ok(vec![1; 19]) }
         )
         .await

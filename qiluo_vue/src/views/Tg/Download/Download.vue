@@ -16,6 +16,7 @@ import {
   ElDialog,
   ElEmpty,
   ElInput,
+  ElInputNumber,
   ElMessage,
   ElMessageBox,
   ElOption,
@@ -73,6 +74,13 @@ const needsTgAccount = computed(
 const taskDialogVisible = ref(false)
 const taskDialogInitializing = ref(false)
 const taskAccountId = ref('')
+const taskDownloadThreads = ref(4)
+const validDownloadThreads = computed(
+  () =>
+    Number.isInteger(taskDownloadThreads.value) &&
+    taskDownloadThreads.value >= 1 &&
+    taskDownloadThreads.value <= 16
+)
 const taskGroups = ref<TgChatItem[]>([])
 const taskGroupKey = ref('')
 const targetGroupKey = ref('')
@@ -231,6 +239,7 @@ const canCreateTask = computed(
   () =>
     taskDialogVisible.value &&
     !taskDialogInitializing.value &&
+    validDownloadThreads.value &&
     !templateMissing.value &&
     !selectedTemplate.value?.unavailable_reason &&
     (!selectedTemplateId.value || !!selectedTemplate.value?.revision) &&
@@ -583,6 +592,7 @@ const openTaskDialog = async (preferredTemplateId?: string, listsReady = false) 
   taskGroupsGeneration += 1
   uploadGroupsGeneration += 1
   taskDialogInitializing.value = true
+  taskDownloadThreads.value = 4
   taskAccountId.value = ''
   taskGroups.value = []
   taskGroupKey.value = ''
@@ -657,6 +667,7 @@ const createTask = async () => {
         needsSender.value && usesAccountSender.value ? effectiveAccountId.value : undefined,
       peer_id: taskSelectedGroup.value.peer_id,
       chat_type: taskSelectedGroup.value.chat_type,
+      download_threads: taskDownloadThreads.value,
       // Without a template the default download task also watches new messages.
       ...(reviewed ? {} : { monitor: true }),
       template_id: reviewed?.id,
@@ -866,6 +877,7 @@ watch(
     taskGroups.value = []
     uploadGroups.value = []
     pendingGroups.clear()
+    taskDownloadThreads.value = 4
     resetBotTargets()
     taskDialogInitializing.value = false
     taskGroupsLoading.value = false
@@ -1195,6 +1207,27 @@ onUnmounted(() => {
               :label="group.title || '未命名'"
               :value="group.peer_id + ':' + group.chat_type" /></ElSelect
         ></div>
+        <div class="tg-download__dialog-field">
+          <label for="task-download-threads" class="tg-download__dialog-label">下载线程</label>
+          <div class="tg-download__dialog-select">
+            <ElInputNumber
+              id="task-download-threads"
+              v-model="taskDownloadThreads"
+              :disabled="taskDialogInitializing || creatingTask"
+              :min="1"
+              :max="16"
+              :step="1"
+              :precision="0"
+              step-strictly
+              controls-position="right"
+              aria-label="下载线程"
+              aria-describedby="task-download-threads-help"
+            />
+            <small id="task-download-threads-help" class="tg-download__dialog-help">
+              单个文件并行下载的分块数，1–16。
+            </small>
+          </div>
+        </div>
         <template v-if="needsSender && usesAccountSender">
           <div class="tg-download__dialog-field">
             <span class="tg-download__dialog-label">{{
@@ -1374,7 +1407,8 @@ onUnmounted(() => {
           </ElTag>
           <span v-if="detailTask"
             >{{ modeLabel(detailTask.rules) }} ·
-            {{ detailTask.monitor ? '持续监听' : '仅历史消息' }}</span
+            {{ detailTask.monitor ? '持续监听' : '仅历史消息' }} · 下载线程
+            {{ detailTask.download_threads ?? 4 }}</span
           >
           <BaseButton
             v-if="
@@ -1765,6 +1799,12 @@ onUnmounted(() => {
 }
 .tg-download__dialog-select {
   width: 280px;
+}
+.tg-download__dialog-help {
+  display: block;
+  margin-top: 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
 }
 .tg-download__source-label {
   display: flex;
