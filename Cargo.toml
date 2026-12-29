@@ -48,7 +48,7 @@ rand = "0.10.1"
 thiserror = "2.0.18"
 captcha_rust = "0.1.3"
 reqwest ={ version = "0.13.2", features = ["json", "multipart", "socks", "stream"] }
-sysinfo = "0.38.4"
+sysinfo = "0.40.5"
 async-trait = "0.1.89"
 time = "0.3.47"
 image = "0.25.10"
